@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 
 import jsonschema
@@ -33,7 +34,11 @@ HELP = """STAN-Befehle:
 • /docs – Dokumentliste · /alias D3 Notenübersicht – Dokument benennen
 • /freigaben – offene Freigaben · ok CODE / nein CODE – entscheiden
 • /aufgaben – aktiver Kontext · /briefing – Open-Loop-Briefing
-• /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)"""
+• /mails – neue Mails · /senden ENT3 – Entwurf zum Senden freigeben
+• /termine – nächste 7 Tage · /wetter · /news
+• /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
+• /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
+Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
 
 
 @dataclass
@@ -78,17 +83,85 @@ class Agent:
                 return Reply(reply)
             return Reply("Leere Nachricht.")
 
+        # Laufende Lernabfrage: die Nachricht ist die Antwort (Befehle und Freigabecodes ausgenommen)
+        if (conv.state or {}).get("quiz") and not attachments and not text.startswith(("/", "!")) and \
+                not re.match(r"^(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$", text, re.I):
+            out = app.learning.answer(conv, text)
+            app.sessions.add(conv.conv_id, "user", text)
+            app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
+            return Reply(out)
+
         ws_prev = conv.working_set
         has_tables = any((app.documents.manifest(conv.scope, d) or {}).get("dataset_ids") for d in ws_prev + new_docs)
-        r = route(text, bool(attachments), has_tables)
+        r = route(text, bool(attachments), has_tables, self.features(conv))
         if r.command:
             out = self._command(conv, r)
+            return Reply(out)
+        if r.task_class == "quiz":
+            out = app.learning.start(conv, self._quiz_docs(conv, r.text))
+            app.sessions.add(conv.conv_id, "user", text)
+            app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
             return Reply(out)
 
         reply = self._turn(conv, r, new_docs, on_token)
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
+
+    def features(self, conv) -> set[str]:
+        """Welche Connector-Regeln der Router anwenden darf (nur eingerichtete, nur für den Owner)."""
+        cfg = self.app.cfg
+        f = {"learning"} if cfg.learning.enabled else set()
+        if conv.role != "owner":
+            return f
+        if cfg.google.enabled:
+            f.add("google")
+        if cfg.online.weather_place or cfg.online.weather_lat is not None:
+            f.add("weather")
+        if cfg.online.news_feeds:
+            f.add("news")
+        if cfg.online.searxng_url or cfg.online.fetch_enabled:
+            f.add("web")
+        return f
+
+    def _quiz_docs(self, conv, text: str) -> list[str] | None:
+        ids = re.findall(r"\bD\d+\b", text.upper())
+        if ids:
+            return ids
+        rows = self.app.db.query("SELECT DISTINCT document_id FROM cards WHERE scope=? AND status='active'", (conv.scope,))
+        best = []
+        for r in rows:
+            m = self.app.documents.manifest(conv.scope, r["document_id"]) or {}
+            if broker.doc_score(text, m) >= 2:
+                best.append(r["document_id"])
+        return best or None
+
+    def _preload(self, conv, task_class: str) -> str:
+        """Daten vorab in den Kontext legen, damit Standardfragen ohne Werkzeugschritt beantwortet werden."""
+        app = self.app
+        try:
+            if task_class == "calendar":
+                from datetime import datetime, timedelta
+                from ..util import BERLIN
+                now = datetime.now(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
+                evs = app.google.events(now, now + timedelta(days=8), max_results=30)
+                lines = [f"- {e['handle']} {e['when']}: {e['title']}" + (f" ({e['location']})" if e["location"] else "")
+                         for e in evs]
+                return "Kalender (heute bis +7 Tage):\n" + ("\n".join(lines) or "- keine Termine")
+            if task_class == "mail":
+                from ..services.mailwatch import mail_overview
+                ov = mail_overview(app)
+                return "Zuletzt gesehene Mails:\n" + ov if ov else ""
+            if task_class == "weather":
+                return "Wetter: " + json.dumps(app.web.weather(3), ensure_ascii=False)
+            if task_class == "news":
+                items = app.web.recent_news(hours=48, limit=10, min_score=0)
+                return "Newsfeeds (48 h):\n" + "\n".join(f"- {n['title']} <{n['link']}>" for n in items)
+            if task_class == "learning":
+                return "Lernstand: " + json.dumps(app.learning.stats(conv.scope), ensure_ascii=False)
+        except Exception as exc:
+            return f"(Daten für {task_class} gerade nicht abrufbar: {exc})"
+        return ""
 
     def _ingest(self, conv, filename: str, data: bytes) -> tuple[str, str | None]:
         app = self.app
@@ -155,6 +228,45 @@ class Agent:
             return "\n\n".join(f"[{a.short_code}] {a.summary}\n{a.preview[:800]}" for a in pend)
         if c in ("ok", "nein"):
             return self._decide(conv, arg.strip().upper(), approve=(c == "ok"))
+        if c == "senden":
+            m = re.search(r"\bENT\d+\b", arg.upper())
+            if not m:
+                return "Nutzung: /senden ENT3"
+            res = app.executor.run("mail.send", {"draft": m.group(0)}, role="runtime")
+            if res.status == "approval_required":
+                a = res.approval
+                return f"🔐 {a.summary}\n\n{a.preview[:1500]}\n\nSenden mit „ok {a.short_code}“, verwerfen mit „nein {a.short_code}“."
+            return res.message or "Nicht möglich."
+        if c == "lernen":
+            return app.learning.start(conv, self._quiz_docs(conv, arg) if arg else None)
+        if c == "karten":
+            st = app.learning.stats(conv.scope)
+            if not st["stapel"]:
+                return "Noch keine Lernkarten. „Erstelle Lernkarten aus D3“."
+            lines = [f"• {s['deck']} ({s['document_id']}): {s['n']} Karten, {s['faellig'] or 0} fällig, {s['sitzt'] or 0} sitzen"
+                     for s in st["stapel"]]
+            return "📚 Lernstand\n" + "\n".join(lines) + \
+                f"\nLetzte 7 Tage: {st['wiederholungen_7_tage']} Wiederholungen, {st['davon_gewusst']} gewusst."
+        try:
+            if c == "mails":
+                ms = app.google.mail_list(app.cfg.google.mail_query, 10)
+                return "\n".join(f"• {m['handle']} {m['from_name']}: {m['subject']}" for m in ms) or "Keine neuen Mails."
+            if c == "termine":
+                from ..connectors.google import TZ
+                from datetime import datetime, timedelta
+                now = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+                evs = app.google.events(now, now + timedelta(days=7))
+                return "\n".join(f"• {e['handle']} {e['when']}: {e['title']}" for e in evs) or "Keine Termine in den nächsten 7 Tagen."
+            if c == "wetter":
+                w = app.web.weather(3)
+                return f"🌤 {w['ort']} jetzt {w['jetzt']['temp']} °C, {w['jetzt']['lage']}\n" + "\n".join(
+                    f"• {t['datum'][8:10]}.{t['datum'][5:7]}.: {t['lage']}, {round(t['min'])}–{round(t['max'])} °C, "
+                    f"Regen {t['regen_wahrsch']} %" for t in w["tage"])
+            if c == "news":
+                items = app.web.recent_news(hours=48, limit=8, min_score=0)
+                return "\n".join(f"• {n['title']}\n  {n['link']}" for n in items) or "Keine neuen Meldungen."
+        except Exception as exc:
+            return f"Nicht verfügbar: {exc}"
         return HELP
 
     def _decide(self, conv, code: str, approve: bool) -> str:
@@ -197,6 +309,9 @@ class Agent:
             system += "\n\nFrühere Unterhaltung (Stichpunkte):\n" + conv.summary
         messages = [{"role": "system", "content": system}] + broker.history_messages(app, conv)
         cblock = broker.context_block(app, conv, r.text, r.task_class, ws, self.cfg.context_tokens)
+        pre = self._preload(conv, r.task_class)
+        if pre:
+            cblock += "\n\n" + pre
         user_content = f"<kontext>\n{cblock}\n</kontext>\n"
         if tools:
             user_content += f"\n{broker.tools_block(tools)}\n\n{broker.STEP_INSTRUCTION}\n"

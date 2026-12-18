@@ -170,9 +170,10 @@ class LLMClient:
             raise LLMError("Zeitüberschreitung beim Sprachmodell") from exc
         return self._completion("".join(parts), last, finish, t0)
 
-    def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512) -> dict:
+    def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
+             priority: str = "interactive") -> dict:
         """Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten)."""
-        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema)
+        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority)
         text = comp.text.strip()
         if text.startswith("```"):
             text = re.sub(r"^```\w*\n?|```$", "", text).strip()

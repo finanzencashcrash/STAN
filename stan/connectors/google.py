@@ -1,0 +1,442 @@
+"""Gmail und Google Kalender über die offiziellen REST-APIs (ohne Google-SDK, nur httpx).
+
+Anmeldung: OAuth 2.0 für Desktop-Apps mit PKCE und Loopback-Redirect (`stan google login`).
+Das Token liegt außerhalb von ROOT in ~/.config/stan/google_token.json (0600) und gelangt nie in
+Prompts, Logs oder Knowledge.
+
+Rechte (minimal für die gewünschten Funktionen):
+- gmail.readonly  – Mails lesen
+- gmail.compose   – Entwürfe anlegen und (nur nach Freigabe) senden
+- calendar.events – Termine lesen und (nur nach Freigabe) anlegen/ändern/löschen
+
+Kurz-IDs: Mails M1, M2 …, Entwürfe ENT1 …, Termine K1 … Das Modell sieht nur diese Kurz-IDs und kann
+deshalb keine fremden IDs erfinden (Enums im Werkzeugschema).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from email.utils import getaddresses, parseaddr
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from zoneinfo import ZoneInfo
+
+from ..util import atomic_write_text, iso
+
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
+CAL = "https://www.googleapis.com/calendar/v3"
+SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
+          "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/calendar.events"]
+TZ = ZoneInfo("Europe/Berlin")
+WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+REFS_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS ext_refs (
+         handle TEXT PRIMARY KEY, kind TEXT NOT NULL, ext_id TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}',
+         created_at TEXT NOT NULL, UNIQUE(kind, ext_id))""",
+    "CREATE INDEX IF NOT EXISTS ext_refs_kind ON ext_refs(kind, created_at)",
+]
+PREFIX = {"mail": "M", "draft": "ENT", "event": "K"}
+
+
+class GoogleError(Exception):
+    """API-Fehler mit verständlicher Meldung."""
+
+
+class GoogleNotConnected(GoogleError):
+    pass
+
+
+def fmt_when(dt: datetime, all_day: bool = False) -> str:
+    """Zeitpunkt für Vorschauen: Wochentag, Datum, Uhrzeit, Zeitzone mit Sommerzeit-Kennung."""
+    if all_day:
+        return f"{WEEKDAYS[dt.weekday()]} {dt.strftime('%d.%m.%Y')} (ganztägig)"
+    local = dt.astimezone(TZ)
+    off = local.utcoffset() or timedelta(0)
+    label = "MESZ" if off == timedelta(hours=2) else "MEZ"
+    return f"{WEEKDAYS[local.weekday()]} {local.strftime('%d.%m.%Y %H:%M')} ({label}, UTC+{int(off.total_seconds() // 3600)})"
+
+
+def build_times(day: str, start: str | None, end: str | None, duration_min: int | None) -> dict:
+    """Termindaten deterministisch nach Europe/Berlin auflösen (inkl. Sommerzeit)."""
+    d = date.fromisoformat(day)
+    if not start:
+        last = date.fromisoformat(end) if end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end) else d
+        if last < d:
+            raise ValueError("Enddatum liegt vor dem Startdatum")
+        return {"start": {"date": d.isoformat()}, "end": {"date": (last + timedelta(days=1)).isoformat()},
+                "_from": datetime(d.year, d.month, d.day, tzinfo=TZ), "_all_day": True}
+    hs, ms = (int(x) for x in start.split(":"))
+    s = datetime(d.year, d.month, d.day, hs, ms, tzinfo=TZ)
+    if end:
+        he, me = (int(x) for x in end.split(":"))
+        e = datetime(d.year, d.month, d.day, he, me, tzinfo=TZ)
+        if e <= s:
+            e += timedelta(days=1)  # z. B. 23:00–01:00
+    else:
+        e = s + timedelta(minutes=duration_min or 60)
+    return {"start": {"dateTime": s.isoformat(), "timeZone": "Europe/Berlin"},
+            "end": {"dateTime": e.isoformat(), "timeZone": "Europe/Berlin"}, "_from": s, "_to": e, "_all_day": False}
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _unb64url(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _html_to_text(s: str) -> str:
+    s = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", s)
+    s = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    s = re.sub(r"[ \t\xa0]+", " ", s)
+    return re.sub(r"\n\s*\n+", "\n\n", s).strip()
+
+
+def _strip_quotes(text: str) -> str:
+    """Zitierte Vorgängermails abschneiden – spart Kontext und verhindert, dass Altes als neu gilt."""
+    cut = re.search(r"(?m)^(Am .{5,80} schrieb .{1,80}:|On .{5,80} wrote:|-----\s*Original Message|Von: .+\nGesendet:)", text)
+    if cut:
+        text = text[:cut.start()]
+    return "\n".join(l for l in text.splitlines() if not l.startswith(">")).strip()
+
+
+class Google:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = app.cfg.google
+        self.client_file = app.cfg.config_dir / "google_client.json"
+        self.token_file = app.cfg.config_dir / "google_token.json"
+        self._lock = threading.Lock()
+        with app.db.tx() as c:
+            for stmt in REFS_SCHEMA:
+                c.execute(stmt)
+
+    # ---------------- Kurz-IDs ----------------
+    def ref(self, kind: str, ext_id: str, data: dict | None = None) -> str:
+        db = self.app.db
+        with db.tx() as c:
+            r = c.execute("SELECT handle FROM ext_refs WHERE kind=? AND ext_id=?", (kind, ext_id)).fetchone()
+            if r:
+                if data:
+                    c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps(data, ensure_ascii=False), r[0]))
+                return r[0]
+            key = f"ref_counter:{kind}"
+            row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            n = int(row[0]) + 1 if row else 1
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, str(n)))
+            handle = f"{PREFIX[kind]}{n}"
+            c.execute("INSERT INTO ext_refs(handle, kind, ext_id, data, created_at) VALUES (?,?,?,?,?)",
+                      (handle, kind, ext_id, json.dumps(data or {}, ensure_ascii=False), iso()))
+        return handle
+
+    def resolve(self, handle: str, kind: str | None = None) -> tuple[str, dict]:
+        r = self.app.db.one("SELECT kind, ext_id, data FROM ext_refs WHERE handle=?", (handle.upper(),))
+        if not r or (kind and r["kind"] != kind):
+            raise GoogleError(f"Unbekannte Kennung {handle}")
+        return r["ext_id"], json.loads(r["data"])
+
+    def recent_handles(self, kind: str, limit: int = 40) -> list[str]:
+        rows = self.app.db.query("SELECT handle FROM ext_refs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                                 (kind, limit))
+        return [r["handle"] for r in rows]
+
+    # ---------------- OAuth ----------------
+    def connected(self) -> bool:
+        return self.cfg.enabled and self.token_file.exists()
+
+    def _client(self) -> dict:
+        if not self.client_file.exists():
+            raise GoogleNotConnected(f"{self.client_file} fehlt – OAuth-Client aus der Google Cloud Console hier ablegen")
+        data = json.loads(self.client_file.read_text(encoding="utf-8"))
+        return data.get("installed") or data.get("web") or data
+
+    def _save_token(self, tok: dict) -> None:
+        atomic_write_text(self.token_file, json.dumps(tok), mode=0o600)
+
+    def _load_token(self) -> dict:
+        if not self.token_file.exists():
+            raise GoogleNotConnected("Google nicht verbunden – auf dem PC `stan google login` ausführen")
+        return json.loads(self.token_file.read_text(encoding="utf-8"))
+
+    def login(self, open_browser: bool = True, port: int = 0) -> dict:
+        """Interaktive Anmeldung (läuft lokal auf dem PC). Gibt die erteilten Scopes zurück."""
+        client = self._client()
+        verifier = _b64url(secrets.token_bytes(48))
+        challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
+        state = secrets.token_urlsafe(16)
+        result: dict = {}
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if q.get("state", [""])[0] == state:
+                    result.update({k: v[0] for k, v in q.items()})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                ok = "code" in result
+                self.wfile.write(("<h2>STAN: " + ("Google verbunden. Du kannst dieses Fenster schließen."
+                                                    if ok else "Anmeldung fehlgeschlagen.") + "</h2>").encode())
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", port), H)
+        redirect = f"http://127.0.0.1:{srv.server_address[1]}"
+        url = AUTH_URL + "?" + urllib.parse.urlencode({
+            "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code",
+            "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent", "state": state,
+            "code_challenge": challenge, "code_challenge_method": "S256"})
+        print("Im Browser anmelden und STAN die Rechte erteilen:\n" + url)
+        if open_browser:
+            import webbrowser
+            webbrowser.open(url)
+        srv.timeout = 300
+        deadline = time.time() + 300
+        while "code" not in result and "error" not in result and time.time() < deadline:
+            srv.handle_request()
+        srv.server_close()
+        if "code" not in result:
+            raise GoogleError(f"Anmeldung abgebrochen: {result.get('error', 'Zeitüberschreitung')}")
+        with self.app.http() as h:
+            r = h.post(TOKEN_URL, data={"code": result["code"], "client_id": client["client_id"],
+                                         "client_secret": client.get("client_secret", ""), "redirect_uri": redirect,
+                                         "grant_type": "authorization_code", "code_verifier": verifier})
+        if r.status_code != 200:
+            raise GoogleError(f"Token-Tausch fehlgeschlagen: {r.text[:200]}")
+        tok = r.json()
+        if "refresh_token" not in tok:
+            raise GoogleError("Google hat kein Refresh-Token geliefert – in den Kontoeinstellungen den Zugriff "
+                              "von STAN entfernen und erneut anmelden")
+        tok["expires_at"] = time.time() + tok.get("expires_in", 3600)
+        self._save_token(tok)
+        return {"scopes": tok.get("scope", "").split()}
+
+    def logout(self) -> None:
+        if self.token_file.exists():
+            try:
+                tok = self._load_token()
+                with self.app.http() as h:
+                    h.post("https://oauth2.googleapis.com/revoke", data={"token": tok.get("refresh_token", "")})
+            except Exception:
+                pass
+            self.token_file.unlink()
+
+    def _access_token(self, force: bool = False) -> str:
+        with self._lock:
+            tok = self._load_token()
+            if not force and tok.get("access_token") and tok.get("expires_at", 0) > time.time() + 60:
+                return tok["access_token"]
+            client = self._client()
+            with self.app.http() as h:
+                r = h.post(TOKEN_URL, data={"client_id": client["client_id"], "client_secret": client.get("client_secret", ""),
+                                             "refresh_token": tok["refresh_token"], "grant_type": "refresh_token"})
+            if r.status_code != 200:
+                if "invalid_grant" in r.text:
+                    raise GoogleNotConnected("Google-Anmeldung abgelaufen oder widerrufen – `stan google login` erneut "
+                                             "ausführen (bei App-Status „Testen“ laufen Tokens nach 7 Tagen ab)")
+                raise GoogleError(f"Token-Erneuerung fehlgeschlagen ({r.status_code})")
+            new = r.json()
+            tok.update(access_token=new["access_token"], expires_at=time.time() + new.get("expires_in", 3600))
+            self._save_token(tok)
+            return tok["access_token"]
+
+    def _req(self, method: str, url: str, **kw):
+        if not self.cfg.enabled:
+            raise GoogleNotConnected("Google ist in stan.yaml nicht aktiviert (google.enabled: true)")
+        for attempt in (0, 1):
+            with self.app.http(timeout=30) as h:
+                r = h.request(method, url, headers={"Authorization": f"Bearer {self._access_token(force=attempt == 1)}"}, **kw)
+            if r.status_code == 401 and attempt == 0:
+                continue
+            break
+        if r.status_code >= 400:
+            try:
+                msg = r.json().get("error", {}).get("message", r.text[:200])
+            except Exception:
+                msg = r.text[:200]
+            raise GoogleError(f"Google-API {r.status_code}: {msg}")
+        return r.json() if r.content else {}
+
+    # ---------------- Gmail ----------------
+    @staticmethod
+    def _headers(payload: dict) -> dict:
+        return {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+
+    def _summary(self, m: dict) -> dict:
+        hd = self._headers(m.get("payload", {}))
+        name, addr = parseaddr(hd.get("from", ""))
+        info = {"id": m["id"], "thread_id": m.get("threadId"), "from": hd.get("from", ""), "from_addr": addr.lower(),
+                "from_name": name or addr, "to": hd.get("to", ""), "cc": hd.get("cc", ""), "subject": hd.get("subject", "(ohne Betreff)"),
+                "date": hd.get("date", ""), "snippet": html.unescape(m.get("snippet", "")), "labels": m.get("labelIds", []),
+                "message_id": hd.get("message-id", ""), "references": hd.get("references", ""),
+                "bulk": bool(hd.get("list-unsubscribe") or hd.get("list-id") or hd.get("precedence", "").lower() in ("bulk", "list")
+                             or re.search(r"no-?reply|newsletter|mailer-daemon|notifications?@", addr, re.I))}
+        info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"]})
+        return info
+
+    def mail_list(self, query: str | None = None, max_results: int = 10) -> list[dict]:
+        data = self._req("GET", f"{GMAIL}/messages", params={"q": query or "in:inbox", "maxResults": min(max_results, 25)})
+        out = []
+        for it in data.get("messages", []):
+            m = self._req("GET", f"{GMAIL}/messages/{it['id']}", params=[
+                ("format", "metadata"), *[("metadataHeaders", h) for h in
+                                          ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id",
+                                           "Precedence", "Message-ID", "References")]])
+            out.append(self._summary(m))
+        return out
+
+    def _walk(self, part: dict, texts: dict, atts: list) -> None:
+        mime = part.get("mimeType", "")
+        body = part.get("body", {})
+        if part.get("filename") and body.get("attachmentId"):
+            atts.append({"filename": part["filename"], "attachment_id": body["attachmentId"], "size": body.get("size", 0),
+                         "mime": mime})
+        elif mime in ("text/plain", "text/html") and body.get("data"):
+            texts.setdefault(mime, _unb64url(body["data"]).decode("utf-8", "replace"))
+        for p in part.get("parts", []) or []:
+            self._walk(p, texts, atts)
+
+    def mail_get(self, handle: str) -> dict:
+        mid, _ = self.resolve(handle, "mail")
+        m = self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "full"})
+        info = self._summary(m)
+        texts: dict = {}
+        atts: list = []
+        self._walk(m.get("payload", {}), texts, atts)
+        body = texts.get("text/plain") or _html_to_text(texts.get("text/html", "")) or info["snippet"]
+        info["body"] = _strip_quotes(body)[:20000]
+        info["attachments"] = atts
+        return info
+
+    def attachment(self, handle: str, attachment_id: str) -> bytes:
+        mid, _ = self.resolve(handle, "mail")
+        d = self._req("GET", f"{GMAIL}/messages/{mid}/attachments/{attachment_id}")
+        return _unb64url(d["data"])
+
+    def build_mime(self, to: str, subject: str, body: str, reply: dict | None = None, cc: str | None = None) -> EmailMessage:
+        msg = EmailMessage()
+        msg["To"] = to
+        if cc:
+            msg["Cc"] = cc
+        if reply:
+            subj = reply.get("subject", "")
+            msg["Subject"] = subject or (subj if re.match(r"(?i)^(re|aw):", subj) else f"Re: {subj}")
+            if reply.get("message_id"):
+                msg["In-Reply-To"] = reply["message_id"]
+                msg["References"] = (reply.get("references", "") + " " + reply["message_id"]).strip()
+        else:
+            msg["Subject"] = subject
+        msg.set_content(body)
+        return msg
+
+    def draft_create(self, to: str, subject: str, body: str, reply_handle: str | None = None, cc: str | None = None) -> dict:
+        reply = None
+        thread_id = None
+        if reply_handle:
+            reply = self.mail_get(reply_handle)
+            thread_id = reply["thread_id"]
+            if not to:
+                to = reply.get("from_addr") or reply["from"]
+        if not to:
+            raise GoogleError("Empfänger fehlt")
+        for _, addr in getaddresses([to] + ([cc] if cc else [])):
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", addr):
+                raise GoogleError(f"Ungültige Adresse: {addr}")
+        mime = self.build_mime(to, subject, body, reply, cc)
+        payload = {"message": {"raw": _b64url(mime.as_bytes())}}
+        if thread_id:
+            payload["message"]["threadId"] = thread_id
+        d = self._req("POST", f"{GMAIL}/drafts", json=payload)
+        info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle}
+        info["handle"] = self.ref("draft", d["id"], info)
+        return info
+
+    def draft_get(self, handle: str) -> dict:
+        did, data = self.resolve(handle, "draft")
+        d = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "full"})
+        m = d.get("message", {})
+        hd = self._headers(m.get("payload", {}))
+        texts: dict = {}
+        self._walk(m.get("payload", {}), texts, [])
+        return {"handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
+                "subject": hd.get("subject", ""), "body": texts.get("text/plain") or _html_to_text(texts.get("text/html", ""))}
+
+    def draft_send(self, handle: str) -> dict:
+        did, _ = self.resolve(handle, "draft")
+        d = self._req("POST", f"{GMAIL}/drafts/send", json={"id": did})
+        return {"message_id": d.get("id"), "thread_id": d.get("threadId")}
+
+    # ---------------- Kalender ----------------
+    def _event_info(self, e: dict) -> dict:
+        st, en = e.get("start", {}), e.get("end", {})
+        all_day = "date" in st
+        if all_day:
+            s = datetime.fromisoformat(st["date"]).replace(tzinfo=TZ)
+            when = fmt_when(s, True)
+        else:
+            s = datetime.fromisoformat(st["dateTime"].replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(en["dateTime"].replace("Z", "+00:00")) if en.get("dateTime") else None
+            when = fmt_when(s) + (f" – {e_dt.astimezone(TZ).strftime('%H:%M')}" if e_dt else "")
+        info = {"id": e["id"], "title": e.get("summary", "(ohne Titel)"), "when": when, "start": s.isoformat(),
+                "all_day": all_day, "location": e.get("location", ""), "description": (e.get("description") or "")[:500],
+                "etag": e.get("etag", "")}
+        info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"]})
+        return info
+
+    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 25) -> list[dict]:
+        params = {"timeMin": start.astimezone(TZ).isoformat(), "timeMax": end.astimezone(TZ).isoformat(),
+                  "singleEvents": "true", "orderBy": "startTime", "maxResults": max_results, "timeZone": "Europe/Berlin"}
+        if query:
+            params["q"] = query
+        cal = urllib.parse.quote(self.cfg.calendar_id)
+        data = self._req("GET", f"{CAL}/calendars/{cal}/events", params=params)
+        return [self._event_info(e) for e in data.get("items", []) if e.get("status") != "cancelled"]
+
+    def event_get(self, handle: str) -> dict:
+        eid, _ = self.resolve(handle, "event")
+        cal = urllib.parse.quote(self.cfg.calendar_id)
+        return self._event_info(self._req("GET", f"{CAL}/calendars/{cal}/events/{eid}"))
+
+    def event_create(self, body: dict) -> dict:
+        cal = urllib.parse.quote(self.cfg.calendar_id)
+        return self._event_info(self._req("POST", f"{CAL}/calendars/{cal}/events", json=body))
+
+    def event_patch(self, handle: str, body: dict) -> dict:
+        eid, _ = self.resolve(handle, "event")
+        cal = urllib.parse.quote(self.cfg.calendar_id)
+        return self._event_info(self._req("PATCH", f"{CAL}/calendars/{cal}/events/{eid}", json=body))
+
+    def event_delete(self, handle: str) -> None:
+        eid, _ = self.resolve(handle, "event")
+        cal = urllib.parse.quote(self.cfg.calendar_id)
+        self._req("DELETE", f"{CAL}/calendars/{cal}/events/{eid}")
+
+    def today_and_tomorrow(self) -> list[dict]:
+        now = datetime.now(TZ)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return self.events(start, start + timedelta(days=2), max_results=20)
+
+
+def secure_permissions(path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass

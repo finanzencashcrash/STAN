@@ -37,6 +37,9 @@ def cmd_init(args) -> int:
     for key in ("STAN_WEB_SECRET", "STAN_SIDECAR_TOKEN"):
         if f"{key}=" not in existing:
             lines.append(f"{key}={secrets.token_urlsafe(32)}")
+    if "STAN_NTFY_TOPIC=" not in existing:
+        # ntfy-Topics sind öffentlich adressierbar – ein zufälliger Name ist das Geheimnis
+        lines.append(f"STAN_NTFY_TOPIC=stan-{secrets.token_hex(12)}")
     if lines:
         with open(sec, "a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -274,6 +277,54 @@ def cmd_reflection(args) -> int:
     return 0
 
 
+def cmd_google(args) -> int:
+    from .connectors.google import GoogleError
+    app = _app(args)
+    g = app.google
+    try:
+        if args.action == "login":
+            if not app.cfg.google.enabled:
+                print("Hinweis: google.enabled ist in stan.yaml noch false – nach dem Login auf true setzen.")
+            res = g.login(open_browser=not args.no_browser)
+            print("✓ Google verbunden. Rechte:", ", ".join(x.rsplit("/", 1)[-1] for x in res["scopes"]))
+        elif args.action == "logout":
+            g.logout()
+            print("Google-Verbindung entfernt.")
+        else:
+            print(f"aktiviert: {app.cfg.google.enabled} · Stufe: {app.cfg.google.stage} · "
+                  f"Client: {'✓' if g.client_file.exists() else '✗ ' + str(g.client_file)} · "
+                  f"Token: {'✓' if g.token_file.exists() else '✗ (stan google login)'}")
+            if g.connected():
+                ms = g.mail_list("in:inbox", 3)
+                print(f"Gmail ✓ ({len(ms)} Mails gelesen)")
+                print(f"Kalender ✓ ({len(g.today_and_tomorrow())} Termine heute/morgen)")
+    except GoogleError as exc:
+        print("Fehler:", exc)
+        return 1
+    return 0
+
+
+def cmd_cards(args) -> int:
+    app = _app(args)
+    if args.action == "make":
+        if not args.document_id:
+            print("Nutzung: stan cards make D3")
+            return 1
+        ids = app.learning.generate(args.scope, args.document_id.upper(), args.max)
+        print(f"{len(ids)} Karten erstellt: {', '.join(ids[:20])}{' …' if len(ids) > 20 else ''}")
+    elif args.action == "export":
+        out = Path(args.file or "lernkarten.tsv")
+        docs = [args.document_id.upper()] if args.document_id else None
+        out.write_text(app.learning.export_tsv(args.scope, docs), encoding="utf-8")
+        print(f"Exportiert nach {out} (Tab-getrennt, z. B. in Anki importierbar)")
+    else:
+        st = app.learning.stats(args.scope)
+        for d in st["stapel"]:
+            print(f"{d['document_id']:>5}  {d['deck'][:40]:40}  {d['n']:4} Karten  {d['faellig'] or 0:4} fällig")
+        print(f"fällig gesamt: {st['fällig_gesamt']}")
+    return 0
+
+
 QUESTIONS = [
     ("name", "Wie soll STAN dich nennen?"),
     ("current_situation", "Aktuelle Situation in 1–2 Sätzen (Studium/Job/Wohnort …)?"),
@@ -314,6 +365,11 @@ def cmd_doctor(args) -> int:
     print(f"Secrets: {'✓' if app.cfg.secrets.get('STAN_WEB_SECRET') else '✗ (stan init)'}")
     for tool, why in (("tesseract", "OCR für Scans/Bilder"), ("borg", "Backup"), ("node", "WhatsApp-Sidecar")):
         print(f"{tool}: {'✓' if shutil.which(tool) else '– nicht installiert'} ({why})")
+    g = app.cfg.google
+    print(f"Google (Gmail/Kalender): {'aus' if not g.enabled else ('✓ verbunden, Stufe ' + g.stage) if app.google.connected() else '✗ nicht angemeldet (stan google login)'}")
+    o = app.cfg.online
+    print(f"Websuche: {o.searxng_url or 'aus'} · Wetter: {o.weather_place or 'aus'} · Newsfeeds: {len(o.news_feeds)}")
+    print(f"Handy-Push (ntfy): {'✓ ' + app.cfg.notify.ntfy_url if app.push.enabled else 'aus'}")
     print(f"Audit-Kette: {'✓' if app.audit.verify_chain()[0] else '✗ gebrochen'}")
     print(f"STOP: {'AKTIV' if app.stop.active() else 'aus'}")
     return 0 if ok else 1
@@ -419,6 +475,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("reflection", help="Monatsreflexion schreiben").set_defaults(fn=cmd_reflection)
     sub.add_parser("identity", help="Identität im Frage-Antwort-Verfahren aufbauen").set_defaults(fn=cmd_identity)
     sub.add_parser("doctor", help="Installation prüfen").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("google", help="Gmail/Kalender: login | logout | status")
+    s.add_argument("action", choices=["login", "logout", "status"])
+    s.add_argument("--no-browser", action="store_true", help="Link nur anzeigen")
+    s.set_defaults(fn=cmd_google)
+    s = sub.add_parser("cards", help="Lernkarten: list | make D3 | export [D3] --file x.tsv")
+    s.add_argument("action", choices=["list", "make", "export"])
+    s.add_argument("document_id", nargs="?")
+    s.add_argument("--scope", default="owner")
+    s.add_argument("--max", type=int)
+    s.add_argument("--file")
+    s.set_defaults(fn=cmd_cards)
     s = sub.add_parser("bench", help="LLM-/Agenten-Benchmark")
     s.add_argument("--runs", type=int, default=3)
     s.set_defaults(fn=cmd_bench)

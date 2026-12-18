@@ -25,7 +25,25 @@ class Route:
 
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
-            "freigaben", "briefing", "aufgaben"}
+            "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news"}
+
+# Ansprache „Stan, …“ / „Hey Stan …“ wird entfernt – der Name ist fest, der Rest ist die eigentliche Nachricht.
+ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hallo|moin|servus|ok|okay|sag mal)[\s,]+)?stan\b[\s,:!.?-]*", re.I)
+
+# Regeln, die nur greifen, wenn der passende Connector eingerichtet ist (feature, muster, klasse)
+FEATURE_RULES: list[tuple[str, str, str]] = [
+    ("learning", r"^(lernen|lern mit mir|frag mich ab|abfrage|quiz)\b|\b(frag mich\b.{0,40}\bab|lass uns lernen|"
+                 r"(lern|kartei)karten abfragen|abfragen bitte)\b", "quiz"),
+    ("learning", r"\b(lernkarte|karteikarte|lernstand|lernfortschritt)\w*", "learning"),
+    ("google", r"\b(e-?mails?|mails?|gmail|posteingang|postfach|entw[uü]rfe?|antwortentwurf|ent\d+|m\d+)\b", "mail"),
+    ("google", r"\b(kalender|termine?|meeting|verabredung|eintragen|trag\w*\b.{0,60}\bein|was (hab|habe) ich (heute|morgen|"
+               r"übermorgen|am|diese woche|nächste woche)|wann (ist|hab|habe)|was steht\b.{0,25}\ban|tagesplan|k\d+)\b", "calendar"),
+    ("weather", r"\b(wetter|regen\w*|regnet|schnee\w*|temperatur|sonnig|regenschirm|schirm|gewitter|wie warm|wie kalt)\b",
+     "weather"),
+    ("news", r"\b(news|schlagzeilen|neuigkeiten|was gibt'?s neues)\b", "news"),
+    ("web", r"\b(such\w*\b.{0,40}\b(im netz|im internet|im web|online)|im internet|im netz|recherchier\w*|google mal|"
+            r"websuche|webseite)\b|https?://", "web"),
+]
 
 RULES: list[tuple[str, str]] = [
     (r"\b(sende|schick|schreib)\w*\b.*\b(an|whatsapp|nachricht)\b", "message"),
@@ -36,7 +54,7 @@ RULES: list[tuple[str, str]] = [
     (r"\b(npv|kapitalwert|irr|zins|rendite|annuität|tilgung|positionsgröße|position size|rechne|berechne|was wäre wenn|szenario)\w*\b|\d\s*[\+\*/×]\s*\d|\d\s+-\s+\d", "calc"),
     (r"\b(note|noten|ects|schnitt|durchschnitt|summe|tabelle|excel|spalte|zeile|zelle|sheet|budget|ausgaben|kalorien|csv|wie viele|anzahl|maximal|minimal)\w*\b", "table"),
     (r"\b(merk dir|notier|vermerk|erinner|aufgabe|deadline|frist|termin|ereignis|event|entschied|entscheidung|bestanden|beworben)\w*\b", "memory"),
-    (r"\b(plan|priorisier|wochenplan|lernplan|was steht an|was muss ich|todo|projekt)\w*\b", "planning"),
+    (r"\b(plan|priorisier|wochenplan|lernplan|was steht\b.{0,25}\ban\b|was muss ich|todo|projekt)\w*\b", "planning"),
     (r"\b(mein profil|über mich|identität|meine ziele|kommunikationsstil)\b", "identity"),
     (r"\b(was steht|laut|quelle|seite|dokument|skript|pdf|vertrag|zeig die stelle|definition|erklär|was ist|was sind|wie funktioniert|zusammenfass)\w*\b", "knowledge"),
 ]
@@ -45,8 +63,11 @@ SMALLTALK = re.compile(r"^\s*(hi|hallo|hey|moin|servus|guten (morgen|tag|abend)|
                        r"alles klar|gute nacht|wie geht'?s( dir)?)\W*$", re.I)
 
 
-def route(text: str, has_attachment: bool = False, working_set_has_tables: bool = False) -> Route:
+def route(text: str, has_attachment: bool = False, working_set_has_tables: bool = False,
+          features: set[str] | frozenset[str] = frozenset()) -> Route:
     raw = text.strip()
+    stripped = ADDRESS.sub("", raw, count=1).strip()
+    raw = stripped if stripped else ("hallo" if ADDRESS.match(raw) else raw)
     mode, hint, max_tokens = None, "", None
     m = re.match(r"^(kurz|schnell|detail)\s*:\s*", raw, re.I)
     if m:
@@ -63,6 +84,9 @@ def route(text: str, has_attachment: bool = False, working_set_has_tables: bool 
     if SMALLTALK.match(raw) and not has_attachment:
         return Route(raw, "chat", mode, hint, max_tokens)
     low = raw.lower()
+    for feat, pat, cls in FEATURE_RULES:
+        if feat in features and re.search(pat, low):
+            return Route(raw, cls, mode, hint, max_tokens)
     for pat, cls in RULES:
         if re.search(pat, low):
             if cls == "knowledge" and working_set_has_tables and re.search(r"\b(note|tabelle|excel|wert)\w*", low):

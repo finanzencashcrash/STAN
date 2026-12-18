@@ -1,0 +1,13 @@
+# Minimalkonfiguration: JSON-Ausgabe für STAN, keine Bildersuche, deutsche Ergebnisse bevorzugt.
+use_default_settings: true
+server:
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 1
+  default_lang: de
+  formats:
+    - html
+    - json
+ui:
+  default_locale: de

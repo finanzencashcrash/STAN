@@ -70,11 +70,17 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 - **Rechnen:** deterministisch mit Decimal: NPV, IRR, Annuität, Zinseszins, Positionsgröße, gewichteter Schnitt, Prozent, sichere Ausdrücke, Was-wäre-wenn mit Szenarien und Sensitivität.
 - **Governance:** Freigaben (Revision, Payload-Hash, 15 min TTL, Kurzcode, nur Owner-Kanäle, einmalig einlösbar), Audit als Hash-Kette (SQLite + JSONL), Leases mit Fencing-Tokens, Outbox, STOP-Schalter, Abgleich nach Neustart.
 - **Hintergrund:** Inbox-Ordner, Knowledge-Kompilierung mit Zahlenprüfung, Open-Loop-Briefing, Monatsreflexion, Änderungsradar für neue Dokumentversionen, Ressourcen-Admission (RAM/Last), Backup mit Borg und Restore-Test.
+- **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen nur mit Freigabe, Vorschau in Europe/Berlin mit MEZ/MESZ. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
+- **Lernen:** Lernkarten aus deinen Skripten, jede mit Fundstelle. Antworten mit unbelegten Zahlen werden verworfen. Geführte Abfrage per WhatsApp: STAN fragt, bewertet deine Antwort und zeigt die Musterlösung. Wiederholungen nach festem Plan (wie Karteikarten-Apps), Export als TSV.
+- **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
+- **Handy-Push:** ntfy mit neutralem Text auf dem Sperrbildschirm („Freigabe erforderlich“, „Termin in Kürze“). Inhalte gibt es nur in WhatsApp oder der Web-UI.
 - **Trading:** nur lesende Statistik aus Journalen (Netto, Profit Factor, Drawdown, Trefferquote). Keine Order-Funktionen.
+
+Ansprache: STAN heißt fest STAN. „Stan, …“ oder „Hey Stan“ am Anfang wird erkannt und entfernt.
 
 ## Bewusst nicht drin
 
-GPU-Pfade, Graph-Datenbank, Skill-Inkubator (E09) und NAS-/Geräte-Inbox (E10, nur lokaler Inbox-Ordner) sind nicht gebaut oder stehen auf `proposed`. Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Browser-Automation, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
+GPU-Pfade, Graph-Datenbank (P7), Skill-Inkubator/MCP (E09), NAS-/Geräte-Sync (E10, es gibt nur den lokalen Inbox-Ordner), Wakeword/Sprachausgabe (Sprachnachrichten werden aber transkribiert), Paketverfolgung und automatischer Trading-Log-Import sind nicht gebaut oder stehen auf `proposed`. Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Browser-Automation, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
 
 ## Entwicklung
 

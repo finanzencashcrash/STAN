@@ -31,6 +31,9 @@ def compute_code_version() -> str:
 
 
 class App:
+    # Tests setzen hier einen httpx.MockTransport ein; produktiv None = echtes Netz.
+    http_transport = None
+
     def __init__(self, cfg: Config, *, run_reconcile: bool = True):
         self.cfg = cfg
         self.layout = Layout(cfg.root)
@@ -52,7 +55,9 @@ class App:
         from .tables import ops as table_ops
         from .channels import ops as channel_ops
         from .services import ops as service_ops
-        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops):
+        from .connectors import ops as connector_ops
+        from .learning import ops as learning_ops
+        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, connector_ops, learning_ops):
             mod.register(self.executor)
 
         self.outbox.handlers["index_knowledge"] = lambda scope, ref, rev: self.search(scope).index_knowledge(ref)
@@ -66,6 +71,13 @@ class App:
     @classmethod
     def from_config(cls, path: str | None = None, root: str | None = None, **kw) -> "App":
         return cls(load_config(path, root), **kw)
+
+    def http(self, timeout: float = 20.0):
+        """HTTP-Client für Connectoren (keine automatischen Redirects, fester User-Agent)."""
+        import httpx
+        from . import __version__
+        return httpx.Client(timeout=timeout, transport=self.http_transport, follow_redirects=False,
+                            headers={"User-Agent": f"STAN/{__version__}"})
 
     # -------- Fachdienste (lazy) --------
     @cached_property
@@ -113,3 +125,23 @@ class App:
     def channels(self):
         from .channels.base import ChannelHub
         return ChannelHub(self)
+
+    @cached_property
+    def google(self):
+        from .connectors.google import Google
+        return Google(self)
+
+    @cached_property
+    def web(self):
+        from .connectors.web import Web
+        return Web(self)
+
+    @cached_property
+    def learning(self):
+        from .learning.cards import Learning
+        return Learning(self)
+
+    @cached_property
+    def push(self):
+        from .channels.push import Push
+        return Push(self)

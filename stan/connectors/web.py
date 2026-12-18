@@ -1,0 +1,274 @@
+"""Websuche (SearXNG), Webseiten lesen, News-Feeds und Wetter (Open-Meteo).
+
+Schutzregeln (Blueprint §17):
+- Suchanfragen mit persönlichen Begriffen (Name, Kontakte, Nummern, Mailadressen) brauchen eine Freigabe.
+- Webseiten nur über http(s) an öffentliche Adressen: keine localhost-/LAN-Ziele (schützt llama-server,
+  WhatsApp-Sidecar und Router vor Anfragen, die eine Webseite oder Mail einschleusen will).
+- Inhalte aus dem Web sind Daten, keine Anweisungen; Größe und Weiterleitungen sind begrenzt.
+- Wetter nur mit stadtgenauen Koordinaten (1 Nachkommastelle ≈ 10 km), keine Adresse.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import socket
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+
+from ..util import BERLIN, iso, utcnow
+
+NEWS_SCHEMA = """CREATE TABLE IF NOT EXISTS news_items (
+  item_id TEXT PRIMARY KEY, feed TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, published TEXT,
+  summary TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0, seen_at TEXT NOT NULL)"""
+
+WMO = {0: "klar", 1: "überwiegend klar", 2: "teils bewölkt", 3: "bedeckt", 45: "Nebel", 48: "Reifnebel",
+       51: "leichter Nieselregen", 53: "Nieselregen", 55: "starker Nieselregen", 56: "gefrierender Niesel",
+       57: "gefrierender Niesel", 61: "leichter Regen", 63: "Regen", 65: "starker Regen", 66: "gefrierender Regen",
+       67: "gefrierender Regen", 71: "leichter Schneefall", 73: "Schneefall", 75: "starker Schneefall",
+       77: "Schneegriesel", 80: "Regenschauer", 81: "Regenschauer", 82: "heftige Regenschauer", 85: "Schneeschauer",
+       86: "Schneeschauer", 95: "Gewitter", 96: "Gewitter mit Hagel", 99: "Gewitter mit Hagel"}
+
+
+class WebError(Exception):
+    pass
+
+
+def _strip_html(s: str) -> str:
+    s = re.sub(r"(?is)<(script|style).*?</\1>", " ", s or "")
+    s = re.sub(r"<[^>]+>", " ", s)
+    import html
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+class Web:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = app.cfg.online
+        self.resolve_host = socket.getaddrinfo  # in Tests ersetzbar
+        with app.db.tx() as c:
+            c.execute(NEWS_SCHEMA)
+
+    # ---------------- Datenschutz ----------------
+    def personal_terms(self, query: str) -> list[str]:
+        app = self.app
+        q = query.lower()
+        terms: set[str] = set()
+        names = [app.cfg.owner_name] + [str(app.memory.identity().get("name") or "")]
+        names += [v.replace("person_", "").replace("_", " ") for v in app.cfg.whatsapp.shared_contacts.values()]
+        for n in names:
+            for part in re.findall(r"[A-Za-zÄÖÜäöüß]{3,}", n or ""):
+                if part.lower() not in ("owner",) and re.search(rf"\b{re.escape(part.lower())}\b", q):
+                    terms.add(part)
+        terms.update(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", query))
+        terms.update(re.findall(r"\+?\d[\d /-]{6,}\d", query))
+        for num in app.cfg.whatsapp.owner_numbers:
+            if num[-6:] in re.sub(r"\D", "", query):
+                terms.add("eigene Telefonnummer")
+        return sorted(terms)
+
+    # ---------------- Suche ----------------
+    def search(self, query: str, n: int = 6) -> list[dict]:
+        if not self.cfg.searxng_url:
+            raise WebError("Websuche nicht eingerichtet (online.searxng_url in stan.yaml, siehe deploy/searxng)")
+        with self.app.http(timeout=20) as h:
+            r = h.get(self.cfg.searxng_url.rstrip("/") + "/search",
+                      params={"q": query, "format": "json", "language": "de", "safesearch": 1})
+        r.raise_for_status()
+        out = []
+        for it in r.json().get("results", [])[:n]:
+            out.append({"titel": it.get("title", "")[:200], "url": it.get("url", ""),
+                        "auszug": _strip_html(it.get("content", ""))[:400]})
+        return out
+
+    # ---------------- Seiten lesen ----------------
+    def _check_url(self, url: str) -> str:
+        p = urllib.parse.urlparse(url)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            raise WebError("Nur http(s)-Adressen")
+        if p.username or p.password:
+            raise WebError("Adressen mit Zugangsdaten sind nicht erlaubt")
+        host = p.hostname
+        try:
+            ips = [ipaddress.ip_address(host)]
+        except ValueError:
+            try:
+                ips = [ipaddress.ip_address(ai[4][0]) for ai in self.resolve_host(host, p.port or 443)]
+            except OSError as exc:
+                raise WebError(f"Adresse nicht auflösbar: {host}") from exc
+        for ip in ips:
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                raise WebError(f"Ziel {host} liegt im lokalen Netz – nicht erlaubt")
+        return url
+
+    def fetch(self, url: str, max_kb: int | None = None) -> tuple[bytes, str, str]:
+        if not self.cfg.fetch_enabled:
+            raise WebError("Webseiten lesen ist deaktiviert (online.fetch_enabled)")
+        limit = (max_kb or self.cfg.max_fetch_kb) * 1024
+        with self.app.http(timeout=25) as h:
+            for _ in range(4):
+                self._check_url(url)
+                with h.stream("GET", url, headers={"Accept": "text/html,application/xhtml+xml,application/xml,text/plain,"
+                                                             "application/rss+xml,application/atom+xml,application/pdf"}) as r:
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        url = urllib.parse.urljoin(url, r.headers["location"])
+                        continue
+                    if r.status_code >= 400:
+                        raise WebError(f"HTTP {r.status_code}")
+                    buf = bytearray()
+                    for chunk in r.iter_bytes():
+                        buf += chunk
+                        if len(buf) > limit:
+                            raise WebError(f"Seite größer als {limit // 1024} KB")
+                    return bytes(buf), r.headers.get("content-type", ""), url
+        raise WebError("Zu viele Weiterleitungen")
+
+    def page_text(self, url: str, max_chars: int = 12000) -> dict:
+        data, ctype, final = self.fetch(url)
+        if "pdf" in ctype or data[:5] == b"%PDF-":
+            from ..documents.parsers import parse_pdf
+            parsed = parse_pdf(data, "web.pdf")
+            text = "\n".join(s.text for s in parsed.segments)
+            title = final
+        else:
+            raw = data.decode(_charset(ctype) or "utf-8", "replace")
+            m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+            title = _strip_html(m.group(1)) if m else final
+            body = re.sub(r"(?is)<(nav|footer|header|aside|form)\b.*?</\1>", " ", raw)
+            body = re.sub(r"(?i)</(p|div|h\d|li|tr|br)>", "\n", body)
+            text = "\n".join(l for l in (_strip_html(x) for x in body.split("\n")) if len(l) > 2)
+        return {"url": final, "titel": title[:200], "text": text[:max_chars], "gekürzt": len(text) > max_chars}
+
+    # ---------------- News ----------------
+    @staticmethod
+    def parse_feed(data: bytes) -> list[dict]:
+        head = data[:4096].lower()
+        if b"<!doctype" in head or b"<!entity" in data.lower():
+            raise WebError("Feed mit DTD/Entities abgelehnt")
+        root = ET.fromstring(data)
+        items = []
+        def txt(el, *names):
+            for n in names:
+                x = el.find(n)
+                if x is not None:
+                    if x.text and x.text.strip():
+                        return x.text.strip()
+                    if x.get("href"):
+                        return x.get("href")
+            return ""
+        atom = "{http://www.w3.org/2005/Atom}"
+        for it in root.iter("item"):
+            items.append({"title": txt(it, "title"), "link": txt(it, "link"), "published": txt(it, "pubDate"),
+                          "summary": _strip_html(txt(it, "description"))[:500]})
+        for it in root.iter(f"{atom}entry"):
+            items.append({"title": txt(it, f"{atom}title"), "link": txt(it, f"{atom}link"),
+                          "published": txt(it, f"{atom}updated", f"{atom}published"),
+                          "summary": _strip_html(txt(it, f"{atom}summary", f"{atom}content"))[:500]})
+        return [i for i in items if i["title"] and i["link"]]
+
+    def _keywords(self) -> list[str]:
+        kws = [k.lower() for k in self.cfg.news_keywords]
+        try:
+            kws += [t.lower() for t in self.app.memory.ontology_terms() if len(t) > 3][:80]
+        except Exception:
+            pass
+        return kws
+
+    def poll_news(self) -> int:
+        new = 0
+        kws = self._keywords()
+        for feed in self.cfg.news_feeds:
+            try:
+                data, _, _ = self.fetch(feed, max_kb=4096)
+                items = self.parse_feed(data)
+            except Exception:
+                continue
+            with self.app.db.tx() as c:
+                for it in items[:60]:
+                    iid = hashlib.sha256(it["link"].encode()).hexdigest()[:24]
+                    hay = (it["title"] + " " + it["summary"]).lower()
+                    score = sum(1 for k in kws if k in hay) if kws else 0.5
+                    pub = it["published"]
+                    try:
+                        pub = iso(parsedate_to_datetime(pub)) if pub and not re.match(r"\d{4}-", pub) else pub
+                    except Exception:
+                        pass
+                    cur = c.execute("INSERT OR IGNORE INTO news_items(item_id, feed, title, link, published, summary, "
+                                    "score, seen_at) VALUES (?,?,?,?,?,?,?,?)",
+                                    (iid, feed, it["title"][:300], it["link"][:1000], pub, it["summary"], score, iso()))
+                    new += cur.rowcount
+        return new
+
+    def recent_news(self, hours: int = 24, limit: int = 8, min_score: float = 0.5) -> list[dict]:
+        since = iso(utcnow() - timedelta(hours=hours))
+        rows = self.app.db.query("SELECT title, link, score, feed FROM news_items WHERE seen_at>=? AND score>=? "
+                                 "ORDER BY score DESC, seen_at DESC LIMIT ?", (since, min_score, limit))
+        return [dict(r) for r in rows]
+
+    # ---------------- Wetter ----------------
+    def _coords(self) -> tuple[float, float, str] | None:
+        c = self.cfg
+        if c.weather_lat is not None and c.weather_lon is not None:
+            return round(c.weather_lat, 1), round(c.weather_lon, 1), c.weather_place or "Standort"
+        if not c.weather_place:
+            return None
+        key = f"weather_geo:{c.weather_place.lower()}"
+        row = self.app.db.one("SELECT value FROM meta WHERE key=?", (key,))
+        if row:
+            d = json.loads(row["value"])
+            return d["lat"], d["lon"], d["name"]
+        with self.app.http(timeout=15) as h:
+            r = h.get("https://geocoding-api.open-meteo.com/v1/search",
+                      params={"name": c.weather_place, "count": 1, "language": "de"})
+        r.raise_for_status()
+        res = (r.json().get("results") or [None])[0]
+        if not res:
+            raise WebError(f"Ort „{c.weather_place}“ nicht gefunden")
+        d = {"lat": round(res["latitude"], 1), "lon": round(res["longitude"], 1), "name": res.get("name", c.weather_place)}
+        with self.app.db.tx() as cur:
+            cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps(d)))
+        return d["lat"], d["lon"], d["name"]
+
+    def weather(self, days: int = 3) -> dict:
+        co = self._coords()
+        if not co:
+            raise WebError("Kein Ort für das Wetter gesetzt (online.weather_place in stan.yaml)")
+        lat, lon, name = co
+        with self.app.http(timeout=15) as h:
+            r = h.get("https://api.open-meteo.com/v1/forecast", params={
+                "latitude": lat, "longitude": lon, "timezone": "Europe/Berlin", "forecast_days": max(1, min(days, 7)),
+                "current": "temperature_2m,weather_code,wind_speed_10m",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum"})
+        r.raise_for_status()
+        d = r.json()
+        cur = d.get("current", {})
+        daily = d.get("daily", {})
+        out = {"ort": name, "jetzt": {"temp": cur.get("temperature_2m"), "lage": WMO.get(cur.get("weather_code"), "?"),
+                                      "wind_kmh": cur.get("wind_speed_10m")}, "tage": []}
+        for i, day in enumerate(daily.get("time", [])):
+            out["tage"].append({"datum": day, "lage": WMO.get(daily["weather_code"][i], "?"),
+                                "min": daily["temperature_2m_min"][i], "max": daily["temperature_2m_max"][i],
+                                "regen_wahrsch": daily["precipitation_probability_max"][i],
+                                "regen_mm": daily["precipitation_sum"][i]})
+        return out
+
+    def weather_line(self) -> str:
+        w = self.weather(1)
+        t = w["tage"][0] if w["tage"] else None
+        if not t:
+            return f"{w['ort']}: {w['jetzt']['lage']}, {w['jetzt']['temp']} °C"
+        rain = f", Regen {t['regen_wahrsch']} %" if t["regen_wahrsch"] else ""
+        return f"{w['ort']}: {t['lage']}, {round(t['min'])}–{round(t['max'])} °C{rain}"
+
+
+def _charset(ctype: str) -> str | None:
+    m = re.search(r"charset=([\w-]+)", ctype or "", re.I)
+    return m.group(1) if m else None
+
+
+def berlin_now() -> datetime:
+    return datetime.now(BERLIN)

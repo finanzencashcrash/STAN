@@ -64,6 +64,40 @@ def open_loops(app, horizon_days: int = 14) -> dict:
     return out
 
 
+def _extras(app) -> list[str]:
+    """Kalender, Wetter, Lernen, News – nur wenn eingerichtet; Ausfälle blockieren das Briefing nie."""
+    out: list[str] = []
+    try:
+        if app.cfg.google.enabled and app.google.connected():
+            evs = app.google.today_and_tomorrow()
+            if evs:
+                out.append("\n📆 Kalender heute/morgen")
+                out += [f"• {e['when']}: {e['title']}" for e in evs[:10]]
+    except Exception as exc:
+        out.append(f"\n📆 Kalender nicht abrufbar ({exc.__class__.__name__})")
+    try:
+        if app.cfg.online.weather_place or app.cfg.online.weather_lat is not None:
+            out.append(f"\n🌤 {app.web.weather_line()}")
+    except Exception:
+        pass
+    try:
+        if app.cfg.learning.enabled:
+            n = app.learning.stats("owner")["fällig_gesamt"]
+            if n:
+                out.append(f"\n📚 {n} Lernkarten fällig – „lernen“")
+    except Exception:
+        pass
+    try:
+        if app.cfg.online.news_feeds:
+            items = app.web.recent_news(hours=24, limit=5)
+            if items:
+                out.append("\n📰 News")
+                out += [f"• {n['title']}" for n in items]
+    except Exception:
+        pass
+    return out
+
+
 def build_briefing(app) -> str:
     loops = open_loops(app)
     titles = {"überfällig": "⏰ Überfällig", "bald_fällig": "📅 Bald fällig", "entscheidungen_review": "🧭 Entscheidungsreviews",
@@ -74,9 +108,10 @@ def build_briefing(app) -> str:
         if items:
             lines.append(f"\n{titles[k]}")
             lines += [f"• {x}" for x in items[:10]]
-    if len(lines) == 1:
+    extras = _extras(app)
+    if len(lines) == 1 and not extras:
         lines.append("Nichts Offenes. 👍")
-    return "\n".join(lines)
+    return "\n".join(lines + extras)
 
 
 def write_briefing(app):

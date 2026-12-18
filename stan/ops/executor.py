@@ -106,11 +106,18 @@ class Executor:
         except jsonschema.ValidationError as exc:
             return ExecResult("blocked", message=f"Argumente ungültig: {exc.message}")
 
-        target_ref, before = (op.target_state(app, args, scope) if op.target_state else (None, None))
+        try:
+            target_ref, before = (op.target_state(app, args, scope) if op.target_state else (None, None))
+            if approval_id is None and self.needs_approval(op, args, scope, role):
+                summary, preview = (op.describe(app, args, scope) if op.describe
+                                    else (name, json.dumps(args, ensure_ascii=False, indent=2)))
+            else:
+                summary = None
+        except Exception as exc:  # Ziel/Vorschau nicht ermittelbar -> nichts ausführen, nichts freigeben
+            msg = str(exc) if isinstance(exc, OperationError) else f"{type(exc).__name__}: {exc}"
+            return ExecResult("failed", message=f"Vorprüfung fehlgeschlagen: {msg}")
 
-        if approval_id is None and self.needs_approval(op, args, scope, role):
-            summary, preview = (op.describe(app, args, scope) if op.describe
-                                else (name, json.dumps(args, ensure_ascii=False, indent=2)))
+        if summary is not None:
             appr = app.approvals.request(operation=name, args=args, scope=scope, summary=summary, preview=preview,
                                          target_state_sha256=before)
             return ExecResult("approval_required", approval=appr,

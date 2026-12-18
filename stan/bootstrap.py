@@ -77,8 +77,13 @@ BACKUP = {"schema_version": 1, "tool": "borg", "enabled": False, "note": "Ziel, 
                       "shared", "implementation", "audit", "relations", "backup/db-snapshots"],
           "exclude": ["tmp", "staging", "documents/incoming", "db"]}
 
-WEB_TOOLS = {"schema_version": 1, "web_search": {"status": "disabled"}, "weather": {"status": "disabled",
-             "provider": "open-meteo", "granularity": "city"}, "package_tracking": {"status": "disabled"}}
+WEB_TOOLS = {"schema_version": 1,
+             "web_search": {"status": "configurable", "provider": "searxng (selbst gehostet)",
+                            "personal_terms": "nur mit Freigabe"},
+             "web_fetch": {"status": "configurable", "local_targets": "blockiert"},
+             "news": {"status": "configurable", "provider": "RSS/Atom-Feeds"},
+             "weather": {"status": "configurable", "provider": "open-meteo", "granularity": "city"},
+             "package_tracking": {"status": "disabled"}}
 
 MODEL_REGISTRY = {"schema_version": 1, "models": [{
     "id": "local_default", "role": "general_and_tools", "exact_tag": None, "source": None, "license": None,
@@ -94,13 +99,15 @@ FEATURES = {"schema_version": 1, "features": {
     "E03_time_conflict_memory": {"status": "implemented", "tests": ["T25"]},
     "E04_context_broker_capabilities": {"status": "implemented", "tests": ["T16"]},
     "E05_open_loop_radar_briefing": {"status": "implemented", "tests": ["T23"]},
-    "E06_evidence_to_action_learning": {"status": "implemented", "tests": []},
+    "E06_evidence_to_action_learning": {"status": "implemented", "tests": ["cards", "quiz"]},
     "E07_system_cockpit": {"status": "implemented", "tests": []},
     "E08_whatif_workbench": {"status": "implemented", "tests": []},
     "E09_skill_incubator": {"status": "proposed", "tests": []},
     "E10_device_nas_inbox": {"status": "proposed", "tests": ["T24"]},
-    "E11_mobile_approvals": {"status": "implemented", "tests": ["T05", "T06"]},
+    "E11_mobile_approvals": {"status": "implemented", "tests": ["T05", "T06", "ntfy"]},
     "E12_document_change_radar": {"status": "implemented", "tests": ["T25"]},
+    "C01_gmail": {"status": "implemented", "stage": "drafts_auto, send_with_approval", "tests": ["mail"]},
+    "C02_google_calendar": {"status": "implemented", "stage": "read, writes_with_approval", "tests": ["calendar"]},
     "graph_backend": {"status": "disabled", "note": "erst ab 100 Events + 100 Knowledge + mehrere Projekte"},
     "gpu_offload": {"status": "disabled"},
 }}

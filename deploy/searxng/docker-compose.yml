@@ -1,0 +1,14 @@
+# Selbst gehostete Websuche für STAN – nur lokal erreichbar (127.0.0.1:8888).
+# Start:  docker compose up -d   (oder: podman compose up -d)
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: stan-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://127.0.0.1:8888/
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?SEARXNG_SECRET setzen, z. B. openssl rand -hex 32}

@@ -51,6 +51,8 @@ class Conversation:
     role: str
     summary: str
     working_set: list[str] = field(default_factory=list)
+    # Zustand laufender geführter Abläufe (z. B. Lernabfrage); kein Wissen
+    state: dict = field(default_factory=dict)
 
     def slot(self, n_slots: int) -> int:
         return zlib.crc32(self.conv_id.encode()) % max(1, n_slots)
@@ -63,6 +65,10 @@ class SessionStore:
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(conversations)")}
+        if "state" not in cols:
+            self.conn.execute("ALTER TABLE conversations ADD COLUMN state TEXT NOT NULL DEFAULT '{}'")
+            self.conn.commit()
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
         with self._lock, self.conn:
@@ -82,7 +88,7 @@ class SessionStore:
     @staticmethod
     def _conv(r) -> Conversation:
         return Conversation(r["conv_id"], r["channel"], r["peer"], r["scope"], r["role"], r["summary"],
-                            json.loads(r["working_set"]))
+                            json.loads(r["working_set"]), json.loads(r["state"] or "{}"))
 
     def get(self, conv_id: str) -> Conversation | None:
         r = self.conn.execute("SELECT * FROM conversations WHERE conv_id=?", (conv_id,)).fetchone()
@@ -122,7 +128,13 @@ class SessionStore:
         with self._lock, self.conn:
             self.conn.execute("UPDATE conversations SET working_set=? WHERE conv_id=?", (json.dumps(ids[-8:]), conv_id))
 
+    def set_state(self, conv_id: str, state: dict) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE conversations SET state=? WHERE conv_id=?",
+                              (json.dumps(state, ensure_ascii=False), conv_id))
+
     def reset(self, conv_id: str) -> None:
         with self._lock, self.conn:
             self.conn.execute("UPDATE messages SET archived=1 WHERE conv_id=?", (conv_id,))
-            self.conn.execute("UPDATE conversations SET summary='', working_set='[]' WHERE conv_id=?", (conv_id,))
+            self.conn.execute("UPDATE conversations SET summary='', working_set='[]', state='{}' WHERE conv_id=?",
+                              (conv_id,))

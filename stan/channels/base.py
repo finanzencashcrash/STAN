@@ -103,11 +103,21 @@ class ChannelHub:
                 except Exception:
                     pass
 
-    def notify_owner(self, text: str) -> None:
+    def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders") -> bool:
+        """Owner benachrichtigen: vollständiger Text per WhatsApp, optional neutraler Push (ohne Inhalt).
+
+        Ist WhatsApp nicht erreichbar, wird immer ein neutraler Push versucht, damit nichts verloren geht."""
+        delivered = False
         wa = self.get("whatsapp")
         for num in self.app.cfg.whatsapp.owner_numbers[:1]:
             if wa:
                 try:
                     wa.send_text(num, text)
+                    delivered = True
                 except Exception as exc:
                     log.warning("Owner-Benachrichtigung fehlgeschlagen: %s", exc)
+        pusher = self.app.push
+        if pusher.enabled and (push or not delivered) and getattr(pusher.cfg, push_kind, True):
+            pusher.send(push or "STAN: Neue Nachricht", "Details in WhatsApp oder in der STAN-Web-UI.",
+                        click=pusher.cfg.review_url.split("#")[0])
+        return delivered

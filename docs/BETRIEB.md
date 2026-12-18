@@ -133,6 +133,13 @@ Im Chat (WhatsApp, Web, CLI):
 | `ok K7P2Q` / `nein K7P2Q` | Freigabe erteilen/ablehnen (nur Owner) |
 | `/stop`, `/weiter` | STOP setzen/aufheben |
 | `/status` | Cockpit |
+| `/mails`, `/senden ENT3` | neue Mails, Entwurf zum Senden freigeben |
+| `/termine` | Kalender der nächsten 7 Tage |
+| `/lernen`, `/lernen D3`, „frag mich ab“ | Lernabfrage starten. „weiß nicht“ zeigt die Lösung, „doch richtig“ korrigiert die Bewertung, „Karte falsch“ meldet eine Karte, „fertig“ beendet |
+| `/karten` | Lernstand je Stapel |
+| `/wetter`, `/news` | Wetter, gesammelte Meldungen |
+
+Ansprechen geht auch natürlich: „Stan, was hab ich morgen?“, „Stan, erstelle Lernkarten aus D3“.
 
 Am zuverlässigsten fragst du mit Dokument-ID oder Namen: „Was ist mein Schnitt laut D2?“ oder
 „In der Notenübersicht …“. Ohne Angabe nimmt STAN das zuletzt hochgeladene bzw. besprochene Dokument
@@ -170,6 +177,65 @@ stan status
 ```bash
 stan bench --runs 3
 ```
+
+## Gmail und Kalender
+
+Einrichtung Schritt für Schritt: [GOOGLE.md](GOOGLE.md).
+
+## Lernkarten
+
+1. Skript schicken (PDF, Folien, Word).
+2. „Stan, erstelle Lernkarten aus D3“. Das läuft im Hintergrund, STAN meldet sich, wenn die Karten fertig sind. Am PC geht es direkt mit `stan cards make D3`.
+3. „frag mich ab“ oder `/lernen D3`.
+
+Fällig sind Karten nach einem festen Plan: nicht gewusst → heute nochmal, gewusst → 1 Tag, 3 Tage, dann
+immer länger. Mit `learning.daily_reminder: true` erinnert STAN abends per WhatsApp.
+
+Lädst du eine neue Version des Skripts hoch, gelten die alten Karten als veraltet, und in der
+Review-Inbox steht ein Hinweis.
+
+Export für andere Programme (Anki o. Ä.):
+
+```bash
+stan cards export D3 --file statistik.tsv
+```
+
+## Websuche, News, Wetter
+
+Websuche braucht einen lokalen SearXNG-Server (Docker oder Podman):
+
+```bash
+cd ~/stan/deploy/searxng && SEARXNG_SECRET=$(openssl rand -hex 32) docker compose up -d
+```
+
+Dann in `stan.yaml`:
+
+```yaml
+online:
+  searxng_url: http://127.0.0.1:8888
+  weather_place: Köln
+  news_feeds:
+    - https://www.tagesschau.de/xml/rss2
+  news_keywords: ["Projektmanagement", "Werkstudent", "DAX"]
+```
+
+Suchanfragen mit deinem Namen, Kontakten, Telefonnummern oder Mailadressen brauchen eine Freigabe, weil
+sie an externe Suchmaschinen gehen. Webseiten im lokalen Netz (Router, llama-server, Sidecar) ruft STAN nie auf.
+
+## Handy-Push (ntfy)
+
+1. App **ntfy** installieren (Android/iOS).
+2. In der App das Topic aus `~/.config/stan/secrets.env` abonnieren (`STAN_NTFY_TOPIC=stan-…`; `stan init` hat es zufällig erzeugt). Server: `https://ntfy.sh` oder ein eigener.
+3. In `stan.yaml`:
+
+```yaml
+notify:
+  ntfy_url: https://ntfy.sh
+  review_url: http://127.0.0.1:8770/#appr
+```
+
+Auf dem Sperrbildschirm erscheint nur „Freigabe erforderlich“, „Neue wichtige Mail“ oder „Termin in
+Kürze“, ohne Inhalt. Ist WhatsApp gerade getrennt, kommt der Hinweis trotzdem per Push.
 
 ## Freigaben und Sicherheit
 

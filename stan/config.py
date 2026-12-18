@@ -99,6 +99,54 @@ class ResourceConfig:
 
 
 @dataclass
+class GoogleConfig:
+    """Gmail + Google Kalender (Blueprint §17). Stufen: disconnected | read_only | drafts | confirmed_writes."""
+    enabled: bool = False
+    stage: str = "confirmed_writes"   # Senden/Kalender schreiben weiterhin nur mit Freigabe (ok CODE)
+    mail_watch: bool = True           # neue Mails automatisch einordnen
+    poll_minutes: int = 5
+    mail_query: str = "in:inbox is:unread newer_than:2d -category:promotions -category:social -category:forums"
+    auto_drafts: bool = True          # Antwortentwürfe selbstständig im Gmail-Entwürfe-Ordner anlegen
+    notify_new_mail: bool = True      # wichtige neue Mails per WhatsApp melden
+    calendar_id: str = "primary"
+    reminder_minutes: int = 60        # Erinnerung vor Terminen (0 = aus)
+
+
+@dataclass
+class LearningConfig:
+    enabled: bool = True
+    session_cards: int = 10           # Karten pro Abfragerunde
+    llm_grading: bool = True          # Antwort vom Modell bewerten lassen (sonst Selbstbewertung 1–4)
+    daily_reminder: bool = False      # Erinnerung „N Karten fällig“ per WhatsApp
+    reminder_hour: int = 18
+    cards_per_document: int = 30
+
+
+@dataclass
+class OnlineConfig:
+    """Websuche (selbst gehostetes SearXNG), Webseiten lesen, News-Feeds, Wetter (Open-Meteo)."""
+    searxng_url: str | None = None    # z. B. http://127.0.0.1:8888
+    fetch_enabled: bool = True
+    max_fetch_kb: int = 2048
+    news_feeds: list[str] = field(default_factory=list)
+    news_keywords: list[str] = field(default_factory=list)
+    news_poll_hours: int = 3
+    weather_place: str | None = None  # z. B. "Köln" – nur Stadtgenauigkeit
+    weather_lat: float | None = None
+    weather_lon: float | None = None
+
+
+@dataclass
+class NotifyConfig:
+    """Handy-Push über ntfy. Topic/Token stehen in secrets.env (STAN_NTFY_TOPIC, STAN_NTFY_TOKEN)."""
+    ntfy_url: str | None = None       # z. B. https://ntfy.sh oder eigener Server
+    review_url: str = "http://127.0.0.1:8770/#appr"
+    approvals: bool = True
+    reminders: bool = True
+    mail: bool = True
+
+
+@dataclass
 class Config:
     root: Path
     config_path: Path
@@ -111,7 +159,15 @@ class Config:
     web: WebConfig = field(default_factory=WebConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
     resources: ResourceConfig = field(default_factory=ResourceConfig)
+    google: GoogleConfig = field(default_factory=GoogleConfig)
+    learning: LearningConfig = field(default_factory=LearningConfig)
+    online: OnlineConfig = field(default_factory=OnlineConfig)
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def config_dir(self) -> Path:
+        return self.config_path.parent
 
     @property
     def secrets_path(self) -> Path:
@@ -153,6 +209,10 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         web=_merge(WebConfig, data.get("web")),
         backup=_merge(BackupConfig, data.get("backup")),
         resources=_merge(ResourceConfig, data.get("resources")),
+        google=_merge(GoogleConfig, data.get("google")),
+        learning=_merge(LearningConfig, data.get("learning")),
+        online=_merge(OnlineConfig, data.get("online")),
+        notify=_merge(NotifyConfig, data.get("notify")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
     return cfg
@@ -212,4 +272,32 @@ resources:
   pause_mem_pct: 10
   disk_warn_pct: 15
   disk_block_pct: 10
+
+# Gmail + Google Kalender: einmalig `stan google login` (siehe docs/GOOGLE.md)
+google:
+  enabled: false
+  stage: confirmed_writes  # read_only | drafts | confirmed_writes (Senden/Termine immer mit ok CODE)
+  mail_watch: true         # neue Mails selbst einordnen
+  auto_drafts: true        # Antwortentwürfe selbst im Gmail-Entwürfe-Ordner anlegen
+  notify_new_mail: true
+  poll_minutes: 5
+  reminder_minutes: 60     # Erinnerung vor Kalenderterminen
+
+learning:
+  enabled: true
+  session_cards: 10
+  llm_grading: true
+  daily_reminder: false    # true = „N Karten fällig“ per WhatsApp
+  reminder_hour: 18
+
+online:
+  searxng_url: null        # z. B. http://127.0.0.1:8888 (deploy/searxng)
+  fetch_enabled: true
+  news_feeds: []           # RSS/Atom-URLs
+  news_keywords: []        # z. B. ["Projektmanagement", "DAX", "Werkstudent"]
+  weather_place: null      # z. B. Köln
+
+notify:
+  ntfy_url: null           # z. B. https://ntfy.sh – Topic in secrets.env: STAN_NTFY_TOPIC
+  review_url: http://127.0.0.1:8770/#appr
 """

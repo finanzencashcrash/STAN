@@ -1,0 +1,243 @@
+"""Schreibende Connector-Operationen – alle über den Executor (Audit, STOP, Freigaben).
+
+Stufen (google.stage): read_only < drafts < confirmed_writes.
+- mail.draft            ab „drafts“, ohne Freigabe (Entwurf liegt nur im eigenen Postfach)
+- mail.send             ab „confirmed_writes“, IMMER mit Freigabe, Vorschau zeigt Empfänger + vollständigen Inhalt
+- calendar.create/update/delete  ab „confirmed_writes“, IMMER mit Freigabe, Vorschau mit Europe/Berlin-Zeit
+- mail.import_attachment lokal (Quarantäne-Pipeline), ohne Freigabe
+- web.search            Freigabe nur, wenn die Suchanfrage persönliche Begriffe enthält (Blueprint §17)
+"""
+
+from __future__ import annotations
+
+import httpx
+
+from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..util import payload_hash
+from .google import GoogleError, build_times, fmt_when
+
+STAGES = ["disconnected", "read_only", "drafts", "confirmed_writes"]
+HANDLE = {"type": "string", "pattern": r"^(M|ENT|K)\d{1,7}$"}
+HHMM = {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"}
+DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+
+
+def _need(app, stage: str) -> None:
+    cur = app.cfg.google.stage if app.cfg.google.enabled else "disconnected"
+    if STAGES.index(cur) < STAGES.index(stage):
+        raise OperationError(f"Google-Stufe „{cur}“ erlaubt das nicht (benötigt „{stage}“, stan.yaml google.stage)")
+
+
+def _call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        raise ExternalUncertain(f"Verbindung zu Google unterbrochen: {exc}") from exc
+    except GoogleError as exc:
+        raise OperationError(str(exc)) from exc
+
+
+# ---------------- Mail ----------------
+def _draft(app, a, scope):
+    _need(app, "drafts")
+    info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a["body"], a.get("reply_to"), a.get("cc"))
+    return OpResult({"entwurf": info["handle"], "an": info["to"], "betreff": info["subject"]},
+                    target_ref=f"gmail:draft:{info['handle']}")
+
+
+def _draft_describe(app, a, scope):
+    tgt = a.get("to") or (f"Antwort auf {a['reply_to']}" if a.get("reply_to") else "?")
+    return f"Gmail-Entwurf an {tgt}", f"An: {tgt}\nBetreff: {a.get('subject', '')}\n\n{a['body']}"
+
+
+def _send_describe(app, a, scope):
+    try:
+        d = app.google.draft_get(a["draft"])
+    except Exception as exc:  # Vorschau muss den echten Inhalt zeigen – sonst keine Freigabe
+        raise OperationError(f"Entwurf {a['draft']} nicht lesbar: {exc}") from exc
+    cc = f"\nCc: {d['cc']}" if d["cc"] else ""
+    return (f"Mail senden an {d['to']}: {d['subject']}",
+            f"An: {d['to']}{cc}\nBetreff: {d['subject']}\n\n{d['body'][:3000]}")
+
+
+def _send_state(app, a, scope):
+    d = app.google.draft_get(a["draft"])
+    return f"gmail:draft:{a['draft']}", payload_hash({k: d[k] for k in ("to", "cc", "subject", "body")})
+
+
+def _send(app, a, scope):
+    _need(app, "confirmed_writes")
+    res = _call(app.google.draft_send, a["draft"])
+    return OpResult({"gesendet": True, **res}, target_ref=f"gmail:sent:{res.get('message_id')}")
+
+
+def _import_att(app, a, scope):
+    info = _call(app.google.mail_get, a["mail"])
+    att = next((x for x in info["attachments"] if x["filename"] == a["filename"]), None)
+    if not att:
+        raise OperationError(f"Anhang {a['filename']} nicht in {a['mail']}")
+    if att["size"] > app.cfg.whatsapp.max_media_mb * 1024 * 1024:
+        raise OperationError("Anhang zu groß")
+    data = _call(app.google.attachment, a["mail"], att["attachment_id"])
+    qref = app.documents.receive(scope, att["filename"], data, {"channel": "gmail", "mail": a["mail"],
+                                                                "from": info["from"]})
+    res = app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=scope, role="system")
+    if not res.ok:
+        raise OperationError(res.message)
+    return OpResult(res.data, target_ref=f"document:{res.data['document_id']}")
+
+
+# ---------------- Kalender ----------------
+def _event_body(a: dict) -> tuple[dict, dict]:
+    t = build_times(a["date"], a.get("start"), a.get("end"), a.get("duration_min"))
+    body = {"summary": a["title"], "start": t["start"], "end": t["end"]}
+    if a.get("location"):
+        body["location"] = a["location"]
+    if a.get("description"):
+        body["description"] = a["description"]
+    if a.get("reminder_min") is not None:
+        body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": a["reminder_min"]}]}
+    return body, t
+
+
+def _when_text(t: dict) -> str:
+    if t["_all_day"]:
+        return fmt_when(t["_from"], True)
+    return f"{fmt_when(t['_from'])} bis {t['_to'].strftime('%H:%M')}" + (
+        f" (am {t['_to'].strftime('%d.%m.')})" if t["_to"].date() != t["_from"].date() else "")
+
+
+def _create_describe(app, a, scope):
+    try:
+        _, t = _event_body(a)
+    except ValueError as exc:
+        raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
+    extra = "".join(f"\n{k}: {a[f]}" for k, f in (("Ort", "location"), ("Notiz", "description")) if a.get(f))
+    return f"Termin eintragen: {a['title']} – {_when_text(t)}", f"Titel: {a['title']}\nWann: {_when_text(t)}{extra}"
+
+
+def _create(app, a, scope):
+    _need(app, "confirmed_writes")
+    try:
+        body, _ = _event_body(a)
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    info = _call(app.google.event_create, body)
+    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]},
+                    target_ref=f"gcal:{info['handle']}")
+
+
+def _update_describe(app, a, scope):
+    cur = _call(app.google.event_get, a["event"])
+    changes = {k: v for k, v in a.items() if k != "event"}
+    new_when = ""
+    if "date" in changes:
+        try:
+            _, t = _event_body({"title": changes.get("title", cur["title"]), **changes})
+            new_when = _when_text(t)
+        except ValueError as exc:
+            raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
+    lines = [f"Termin {a['event']}: {cur['title']} ({cur['when']})"]
+    if new_when:
+        lines.append(f"Neu: {new_when}")
+    for k in ("title", "location", "description"):
+        if k in changes:
+            lines.append(f"{ {'title': 'Titel', 'location': 'Ort', 'description': 'Notiz'}[k]}: {changes[k]}")
+    return f"Termin ändern: {cur['title']}", "\n".join(lines)
+
+
+def _event_state(app, a, scope):
+    cur = app.google.event_get(a["event"])
+    return f"gcal:{a['event']}", payload_hash({"etag": cur["etag"]})
+
+
+def _update(app, a, scope):
+    _need(app, "confirmed_writes")
+    cur = _call(app.google.event_get, a["event"])
+    body: dict = {}
+    if a.get("title"):
+        body["summary"] = a["title"]
+    if "location" in a:
+        body["location"] = a["location"]
+    if "description" in a:
+        body["description"] = a["description"]
+    if a.get("date"):
+        try:
+            b, _ = _event_body({"title": a.get("title") or cur["title"], **a})
+        except ValueError as exc:
+            raise OperationError(str(exc)) from exc
+        body["start"], body["end"] = b["start"], b["end"]
+    if not body:
+        raise OperationError("Keine Änderung angegeben")
+    info = _call(app.google.event_patch, a["event"], body)
+    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]}, target_ref=f"gcal:{a['event']}")
+
+
+def _delete_describe(app, a, scope):
+    cur = _call(app.google.event_get, a["event"])
+    return f"Termin löschen: {cur['title']} ({cur['when']})", f"Löschen: {cur['title']}\nWann: {cur['when']}"
+
+
+def _delete(app, a, scope):
+    _need(app, "confirmed_writes")
+    _call(app.google.event_delete, a["event"])
+    return OpResult({"gelöscht": a["event"]}, target_ref=f"gcal:{a['event']}")
+
+
+# ---------------- Websuche ----------------
+def _search_needs_approval(app, a, scope, role):
+    return bool(app.web.personal_terms(a["query"]))
+
+
+def _search_describe(app, a, scope):
+    terms = app.web.personal_terms(a["query"])
+    return (f"Websuche mit persönlichen Begriffen: {a['query']}",
+            f"Suchanfrage: {a['query']}\nPersönliche Begriffe: {', '.join(terms)}\n"
+            "Die Anfrage geht über SearXNG an externe Suchmaschinen.")
+
+
+def _search(app, a, scope):
+    try:
+        return OpResult({"treffer": app.web.search(a["query"], a.get("max", 6))})
+    except httpx.HTTPError as exc:
+        raise OperationError(f"Websuche nicht erreichbar: {exc}") from exc
+
+
+def register(ex) -> None:
+    ex.register(Operation("mail.draft", {
+        "type": "object", "additionalProperties": False, "required": ["body"],
+        "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},
+                       "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
+                       "reply_to": HANDLE}},
+        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe,
+        side_effects=["Entwurf im eigenen Gmail-Postfach"]))
+    ex.register(Operation("mail.send", {
+        "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
+        _send, roles={"owner", "runtime", "system"}, approval="always", external=True, describe=_send_describe,
+        target_state=_send_state, side_effects=["externe E-Mail"]))
+    ex.register(Operation("mail.import_attachment", {
+        "type": "object", "additionalProperties": False, "required": ["mail", "filename"],
+        "properties": {"mail": HANDLE, "filename": {"type": "string", "minLength": 1, "maxLength": 255}}},
+        _import_att, roles={"owner", "runtime"}, side_effects=["Dokument-Import"]))
+    ev = {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "date": DATE, "start": HHMM, "end": {
+        "type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
+        "duration_min": {"type": "integer", "minimum": 5, "maximum": 1440},
+        "location": {"type": "string", "maxLength": 300}, "description": {"type": "string", "maxLength": 4000},
+        "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080}}
+    ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
+                                              "required": ["title", "date"], "properties": ev},
+                          _create, roles={"owner", "runtime", "system"}, approval="always", external=True,
+                          describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
+    ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
+                                              "properties": {"event": HANDLE, **ev}},
+                          _update, roles={"owner", "runtime"}, approval="always", external=True,
+                          describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
+    ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],
+                                              "properties": {"event": HANDLE}},
+                          _delete, roles={"owner", "runtime"}, approval="always", external=True,
+                          describe=_delete_describe, target_state=_event_state, side_effects=["Google-Kalender löschen"]))
+    ex.register(Operation("web.search", {"type": "object", "additionalProperties": False, "required": ["query"],
+                                         "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 300},
+                                                        "max": {"type": "integer", "minimum": 1, "maximum": 10}}},
+                          _search, roles={"owner", "runtime"}, approval=_search_needs_approval, external=False,
+                          describe=_search_describe, side_effects=["Suchanfrage an externe Suchdienste"]))

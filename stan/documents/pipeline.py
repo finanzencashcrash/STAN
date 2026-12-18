@@ -245,6 +245,7 @@ class DocumentService:
         if prev:
             from ..services.radar import record_document_change
             record_document_change(self.app, scope, prev, m)
+            self.app.learning.mark_stale(scope, prev["document_id"], doc_id)
 
         # Suchindex über Outbox (idempotent, Indexfehler zerstört nichts)
         self.app.outbox.enqueue("index_document", scope, doc_id, 1)

@@ -54,9 +54,11 @@ class Worker:
         self.schedule()
         if not app.stop.active():
             self.scan_inbox()
+            self.connectors()
         if app.resources.background_paused():
             return
-        got = app.ledger.acquire(self.owner, kinds=["compile_document", "reflection", "briefing"], lease_s=1800)
+        got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "reflection",
+                                                    "briefing"], lease_s=1800)
         if got:
             self.run_task(*got)
 
@@ -75,6 +77,24 @@ class Worker:
                 kids = compile_document(app, task.scope, task.payload["document_id"])
                 app.ledger.check_fence(lease)
                 app.ledger.finish(lease, "done", result={"knowledge_ids": kids})
+            elif task.kind == "mail_triage":
+                from .mailwatch import triage
+                res = triage(app, task.payload["mail"], task.task_id, lease)
+                app.ledger.check_fence(lease)
+                app.ledger.finish(lease, "done", result=res)
+            elif task.kind == "make_cards":
+                ok, why = app.resources.admit_heavy()
+                if not ok:
+                    app.ledger.finish(lease, "retry_wait", error=why, retry_after_s=300)
+                    return
+                ids = app.learning.generate(task.scope, task.payload["document_id"], task.payload.get("max_cards"))
+                app.ledger.check_fence(lease)
+                app.ledger.finish(lease, "done", result={"cards": ids})
+                if task.scope == "owner":
+                    did = task.payload["document_id"]
+                    app.channels.notify_owner(
+                        f"📚 {len(ids)} Lernkarten aus {did} erstellt. „lernen {did}“ startet die Abfrage." if ids
+                        else f"📚 Aus {did} konnte ich keine belegbaren Lernkarten erstellen.", push_kind="reminders")
             elif task.kind == "reflection":
                 from .reflection import write_reflection
                 app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
@@ -95,6 +115,34 @@ class Worker:
             log.exception("Task %s fehlgeschlagen", task.task_id)
             status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
             app.ledger.finish(lease, status, error=f"{type(exc).__name__}: {exc}", retry_after_s=60 * task.attempts)
+
+    # ---------------- Connectoren (je eigener Takt, Fehler bleiben lokal) ----------------
+    def connectors(self) -> None:
+        from .mailwatch import calendar_reminders, due, poll
+        app = self.app
+        jobs = []
+        if app.cfg.google.enabled and app.google.connected():
+            jobs.append(("mail_poll", app.cfg.google.poll_minutes, lambda: poll(app)))
+            jobs.append(("cal_reminder", 5, lambda: calendar_reminders(app)))
+        if app.cfg.online.news_feeds:
+            jobs.append(("news_poll", app.cfg.online.news_poll_hours * 60, lambda: app.web.poll_news()))
+        for key, minutes, fn in jobs:
+            if due(app, key, minutes):
+                try:
+                    fn()
+                except Exception as exc:
+                    log.warning("%s fehlgeschlagen: %s", key, exc)
+        lc = app.cfg.learning
+        now = datetime.now(BERLIN)
+        if lc.enabled and lc.daily_reminder and now.hour >= lc.reminder_hour:
+            key = f"learn_reminder:{now.date().isoformat()}"
+            if not app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):
+                with app.db.tx() as c:
+                    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+                n = app.learning.stats("owner")["fällig_gesamt"]
+                if n:
+                    app.channels.notify_owner(f"📚 Heute sind {n} Lernkarten fällig. Schreib „lernen“ zum Starten.",
+                                              push="STAN: Lernkarten fällig", push_kind="reminders")
 
     # ---------------- Zeitplan ----------------
     def schedule(self) -> None:
