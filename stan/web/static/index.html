@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STAN</title>
+<style>
+  :root{--bg:#101418;--panel:#1a2027;--line:#2a323b;--fg:#e8eaed;--mute:#9aa4ad;--acc:#2f6fde;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);height:100vh;display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:1rem;padding:.6rem 1rem;border-bottom:1px solid var(--line)}
+  header h1{font-size:1.1rem;margin:0}
+  nav button{background:none;border:none;color:var(--mute);font:inherit;padding:.4rem .7rem;cursor:pointer;border-radius:6px}
+  nav button.on{color:var(--fg);background:var(--panel)}
+  #stopflag{margin-left:auto;font-size:.85rem}
+  main{flex:1;overflow:hidden}
+  section{display:none;height:100%;overflow:auto;padding:1rem}
+  section.on{display:block}
+  #chat.on{display:flex;flex-direction:column;padding:0}
+  #msgs{flex:1;overflow:auto;padding:1rem;display:flex;flex-direction:column;gap:.7rem}
+  .m{max-width:78ch;padding:.6rem .8rem;border-radius:10px;white-space:pre-wrap;line-height:1.45}
+  .user{align-self:flex-end;background:#23395d}
+  .assistant{align-self:flex-start;background:var(--panel)}
+  .meta{font-size:.75rem;color:var(--mute);margin-top:.3rem}
+  form#f{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid var(--line)}
+  textarea{flex:1;resize:none;height:3.2rem;font:inherit;padding:.5rem;border-radius:8px;border:1px solid var(--line);background:#0f1317;color:inherit}
+  button.p{background:var(--acc);color:#fff;border:none;border-radius:8px;padding:.5rem 1rem;cursor:pointer;font:inherit}
+  button.s{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:.4rem .8rem;cursor:pointer;font:inherit}
+  table{border-collapse:collapse;width:100%;font-size:.9rem}
+  td,th{border-bottom:1px solid var(--line);padding:.35rem .5rem;text-align:left;vertical-align:top}
+  .card{background:var(--panel);border-radius:10px;padding:1rem;margin-bottom:1rem}
+  pre{white-space:pre-wrap;background:#0f1317;padding:.7rem;border-radius:8px;font-size:.85rem;max-height:50vh;overflow:auto}
+  .tag{font-size:.75rem;padding:.1rem .4rem;border-radius:4px;background:#24303c;color:var(--mute)}
+  a{color:#7aa7ff;cursor:pointer}
+</style>
+</head>
+<body>
+<header>
+  <h1>STAN</h1>
+  <nav>
+    <button data-t="chat" class="on">Chat</button>
+    <button data-t="docs">Dokumente</button>
+    <button data-t="appr">Freigaben <span id="apprn"></span></button>
+    <button data-t="status">Status</button>
+    <button data-t="wa">WhatsApp</button>
+  </nav>
+  <span id="stopflag"></span>
+  <form method="post" action="/logout"><button class="s">Abmelden</button></form>
+</header>
+<main>
+  <section id="chat" class="on">
+    <div id="msgs"></div>
+    <form id="f">
+      <input type="file" id="file" multiple style="max-width:14rem">
+      <textarea id="t" placeholder="Nachricht … (kurz: / schnell: / detail:, /hilfe)"></textarea>
+      <button class="p">Senden</button>
+      <button class="s" type="button" id="reset" title="Unterhaltung zurücksetzen">Neu</button>
+    </form>
+  </section>
+  <section id="docs"><div id="doclist"></div><div id="docview"></div></section>
+  <section id="appr"><div id="apprlist"></div></section>
+  <section id="status"><div class="card"><button class="s" id="stopbtn">STOP umschalten</button></div><pre id="statustxt"></pre></section>
+  <section id="wa"><div class="card" id="wabox">…</div></section>
+</main>
+<script>
+let CSRF = "";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({"x-csrf": CSRF}, opts.headers || {});
+  const r = await fetch(path, opts);
+  if (r.status === 401) { location.href = "/login"; throw new Error("401"); }
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("on", x === b));
+  document.querySelectorAll("section").forEach((s) => s.classList.toggle("on", s.id === b.dataset.t));
+  ({docs: loadDocs, appr: loadAppr, status: loadStatus, wa: loadWa})[b.dataset.t]?.();
+});
+function add(role, text, meta) {
+  const d = document.createElement("div");
+  d.className = "m " + role;
+  d.innerHTML = esc(text).replace(/\[(D\d+)(@[^\]]+)?\]/g, (m, id, loc) => `<a onclick="openDoc('${id}','${(loc||"").slice(1)}')">${m}</a>`)
+    + (meta ? `<div class="meta">${esc(meta)}</div>` : "");
+  $("#msgs").appendChild(d); $("#msgs").scrollTop = 1e9; return d;
+}
+async function loadHistory() {
+  const h = await api("/api/history");
+  $("#msgs").innerHTML = "";
+  h.messages.forEach((m) => add(m.role, m.content, m.meta?.stats));
+}
+$("#f").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("#t").value.trim(); const files = $("#file").files;
+  if (!text && !files.length) return;
+  add("user", text + (files.length ? `\n📎 ${[...files].map((f) => f.name).join(", ")}` : ""));
+  const fd = new FormData(); fd.append("text", text); [...files].forEach((f) => fd.append("files", f));
+  $("#t").value = ""; $("#file").value = "";
+  const bubble = add("assistant", "…");
+  const r = await fetch("/api/chat", {method: "POST", body: fd, headers: {"x-csrf": CSRF}});
+  const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "", acc = "";
+  while (true) {
+    const {value, done} = await reader.read(); if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const ev = /event: (\w+)/.exec(chunk)?.[1]; const data = JSON.parse(/data: (.*)/s.exec(chunk)?.[1] || "null");
+      if (ev === "token") { acc += data; bubble.textContent = acc; }
+      if (ev === "done") { bubble.remove(); add("assistant", data.text, data.stats); }
+    }
+    $("#msgs").scrollTop = 1e9;
+  }
+  refreshBadges();
+};
+$("#t").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#f").requestSubmit(); } });
+$("#reset").onclick = async () => { await api("/api/reset", {method: "POST"}); loadHistory(); };
+async function loadDocs() {
+  const d = await api("/api/documents");
+  $("#doclist").innerHTML = `<div class="card"><table><tr><th>ID</th><th>Titel</th><th>Typ</th><th>Tabellen</th><th>Status</th><th>Alias</th></tr>${
+    d.documents.map((m) => `<tr style="${m.superseded_by ? "opacity:.5" : ""}"><td><a onclick="openDoc('${m.document_id}')">${m.document_id}</a></td><td>${esc(m.title)}</td><td>${esc(m.doc_type || m.source_kind)}</td><td>${(m.dataset_ids || []).join(", ")}</td><td><span class="tag">${esc(m.superseded_by ? "ersetzt durch " + m.superseded_by : m.status)}</span></td><td>${esc((m.aliases || []).join(", "))} <a onclick="setAlias('${m.document_id}')">+</a></td></tr>`).join("")
+  }</table></div>`;
+}
+async function setAlias(id) {
+  const a = prompt("Alias für " + id + " (z. B. Notenübersicht):"); if (!a) return;
+  await api(`/api/documents/${id}/alias`, {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({alias: a})});
+  loadDocs();
+}
+async function openDoc(id, loc) {
+  document.querySelector('nav button[data-t="docs"]').click();
+  const d = await api(`/api/documents/${id}` + (loc ? `?locator=${encodeURIComponent(loc)}` : ""));
+  $("#docview").innerHTML = `<div class="card"><h3>${esc(d.manifest.document_id)} – ${esc(d.manifest.title)}</h3>
+    <div class="meta">${esc(d.manifest.original_path)} · sha256 ${esc(d.manifest.original_sha256.slice(0, 16))}…</div>
+    ${d.tables.map((t) => `<h4>${t.id}</h4><pre>${esc(t.describe)}</pre><table>${t.sample.length ? "<tr>" + Object.keys(t.sample[0]).map((k) => `<th>${esc(k)}</th>`).join("") + "</tr>" : ""}${t.sample.map((r) => "<tr>" + Object.values(r).map((v) => `<td>${esc(v)}</td>`).join("") + "</tr>").join("")}</table>`).join("")}
+    <h4>Quelle${loc ? " – " + esc(loc) : ""}</h4><pre>${esc(d.source.text)}</pre></div>`;
+}
+async function loadAppr() {
+  const d = await api("/api/approvals");
+  $("#apprlist").innerHTML = d.pending.length ? d.pending.map((a) => `<div class="card"><b>[${a.short_code}] ${esc(a.summary)}</b>
+    <div class="meta">läuft ab ${esc(a.expires_at)} · Revision ${a.revision}</div><pre>${esc(a.preview)}</pre>
+    <button class="p" onclick="decide('${a.approval_id}','${a.payload_sha256}',true)">Freigeben</button>
+    <button class="s" onclick="decide('${a.approval_id}','${a.payload_sha256}',false)">Ablehnen</button></div>`).join("") : "<p>Keine offenen Freigaben.</p>";
+}
+async function decide(id, hash, approve) {
+  try {
+    const r = await api(`/api/approvals/${id}`, {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({approve, payload_sha256: hash})});
+    alert(approve ? `Ergebnis: ${r.status} ${r.message || ""}` : "Abgelehnt");
+  } catch (e) { alert("Fehler: " + e.message); }
+  loadAppr(); refreshBadges();
+}
+async function loadStatus() { const s = await api("/api/status"); $("#statustxt").textContent = JSON.stringify(s, null, 2); }
+$("#stopbtn").onclick = async () => {
+  const s = await api("/api/status"); const active = !s.stop;
+  const reason = active ? prompt("Grund für STOP:") || "Web-UI" : "";
+  await api("/api/stop", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({active, reason})});
+  loadStatus(); refreshBadges();
+};
+async function loadWa() {
+  const q = await api("/api/whatsapp/qr");
+  $("#wabox").innerHTML = `<p>Status: <b>${esc(q.state)}</b></p>` + (q.qr ? `<p>In WhatsApp: Einstellungen → Verknüpfte Geräte → Gerät hinzufügen</p><img src="${q.qr}" style="background:#fff;padding:8px;border-radius:8px">` : "");
+}
+async function refreshBadges() {
+  try {
+    const [a, s] = await Promise.all([api("/api/approvals"), api("/api/status")]);
+    $("#apprn").textContent = a.pending.length ? `(${a.pending.length})` : "";
+    $("#stopflag").innerHTML = s.stop ? `<span style="color:var(--bad)">⛔ STOP aktiv</span>` : (s.llm?.ok ? `<span style="color:var(--ok)">● LLM bereit</span>` : `<span style="color:var(--warn)">● LLM nicht erreichbar</span>`);
+  } catch {}
+}
+(async () => { CSRF = (await api("/api/session")).csrf; loadHistory(); refreshBadges(); setInterval(refreshBadges, 30000); })();
+</script>
+</body>
+</html>

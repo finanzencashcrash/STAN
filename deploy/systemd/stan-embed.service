@@ -1,0 +1,14 @@
+[Unit]
+Description=STAN Embeddings (llama.cpp server, CPU)
+After=network.target
+
+[Service]
+EnvironmentFile=%h/.config/stan/llama.env
+ExecStart=/bin/sh -c 'exec "$LLAMA_BIN" -m "$EMBED_MODEL" --host 127.0.0.1 --port "$EMBED_PORT" \
+  --embedding --pooling mean -c 2048 -t 2 -ngl 0 --no-webui'
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,369 @@
+"""Dokumentenpipeline (Blueprint §11).
+
+received -> quarantined -> validated -> archived -> parsed -> indexed -> (compile) -> ready
+
+Jedes Dokument bekommt eine kurze, stabile ID je Scope (D1, D2, …), einen Titel und optionale Aliase
+("Notenübersicht"). Tabellen werden zu Datensätzen (T1, T2, …). Neue Versionen derselben Datei
+(gleicher Dateiname) ersetzen die alte im Katalog; die alte bleibt archiviert und als "ersetzt" markiert.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from .. import PIPELINE_VERSION, schemas
+from ..paths import check_scope, safe_read_bytes, safe_write_bytes
+from ..util import dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from .parsers import ParseError, parse, sniff_kind
+
+MAX_BYTES = 200 * 1024 * 1024
+ALLOWED_KINDS = {"text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
+
+
+def safe_filename(name: str) -> str:
+    name = unicodedata.normalize("NFC", Path(str(name)).name)
+    name = re.sub(r"[^\w.\- ()äöüÄÖÜß]", "_", name).strip(" .") or "datei"
+    return name[:120]
+
+
+def norm_name(name: str) -> str:
+    stem = Path(name).stem.lower()
+    stem = re.sub(r"[\s_\-]*(\(\d+\)|v\d+|final|neu|kopie|copy|\d{4}[-_.]\d{2}[-_.]\d{2})$", "", stem)
+    return re.sub(r"[^a-z0-9äöüß]+", "", stem)
+
+
+def title_from(filename: str, hint: str | None) -> str:
+    base = re.sub(r"(?i)[\s_\-]*(\(\d+\)|kopie|copy)$", "", Path(filename).stem)
+    base = base.replace("_", " ").replace("-", " ").strip()
+    if hint and 3 <= len(hint) <= 120 and hint.lower() != base.lower():
+        return f"{base} – {hint}" if len(base) < 40 else hint
+    return base or "Dokument"
+
+
+DOC_TYPE_RULES = [
+    (r"note|zeugnis|transcript|leistungs(übersicht|nachweis)|grade|ects", "notenübersicht"),
+    (r"rechnung|invoice", "rechnung"),
+    (r"vertrag|contract|agb", "vertrag"),
+    (r"lebenslauf|cv\b|resume", "lebenslauf"),
+    (r"skript|vorlesung|lecture|folien|kapitel", "skript"),
+    (r"kontoauszug|depot|trade|journal|mt5|orders?", "trading/finanzen"),
+    (r"budget|haushalt|kalorien", "budget/tracking"),
+]
+
+
+def guess_doc_type(filename: str, title: str, table_columns: list[str]) -> str | None:
+    hay = " ".join([filename, title] + table_columns).lower()
+    for pat, t in DOC_TYPE_RULES:
+        if re.search(pat, hay):
+            return t
+    return None
+
+
+@dataclass
+class IngestResult:
+    document_id: str
+    status: str
+    duplicate: bool
+    title: str
+    kind: str
+    dataset_ids: list[str]
+    warnings: list[str]
+    supersedes: str | None = None
+
+
+class DocumentService:
+    def __init__(self, app):
+        self.app = app
+        self.L = app.layout
+
+    # ---------- Empfang ----------
+    def receive(self, scope: str, filename: str, data: bytes, source: dict) -> str:
+        """Upload vollständig in Quarantäne ablegen. Gibt eine Quarantäne-Referenz zurück."""
+        check_scope(scope)
+        if len(data) > MAX_BYTES:
+            raise ParseError(f"Datei zu groß ({len(data) // 1_048_576} MB)")
+        qref = new_id("q")
+        base = self.L.quarantine_dir(scope)
+        base.mkdir(parents=True, exist_ok=True)
+        safe_write_bytes(base, f"{qref}.bin", data, exclusive=True, mode=0o600)
+        safe_write_bytes(base, f"{qref}.json", json.dumps({"filename": safe_filename(filename), "source": source,
+                                                           "received_at": iso(), "size": len(data)}).encode(),
+                         exclusive=True, mode=0o600)
+        return qref
+
+    # ---------- Katalog ----------
+    def manifest_path(self, scope: str, document_id: str) -> Path:
+        if not re.fullmatch(r"D\d{1,7}", document_id):
+            raise ValueError("ungültige document_id")
+        return self.L.manifests_dir(scope) / f"{document_id}.yaml"
+
+    def manifest(self, scope: str, document_id: str) -> dict | None:
+        return read_yaml(self.manifest_path(scope, document_id.upper()))
+
+    def list(self, scope: str = "owner", include_superseded: bool = False) -> list[dict]:
+        d = self.L.manifests_dir(scope)
+        out = []
+        if d.exists():
+            for p in d.glob("D*.yaml"):
+                m = read_yaml(p, {})
+                if m and (include_superseded or not m.get("superseded_by")):
+                    out.append(m)
+        out.sort(key=lambda m: int(m["document_id"][1:]))
+        return out
+
+    def find(self, scope: str, reference: str) -> list[dict]:
+        """Löst eine Nutzerreferenz (ID, Alias, Titel, Dateiname, Dokumenttyp) auf."""
+        ref = reference.strip().lower()
+        if re.fullmatch(r"d\d+", ref):
+            m = self.manifest(scope, ref.upper())
+            return [m] if m else []
+        hits = []
+        for m in self.list(scope):
+            names = [m.get("title", ""), m.get("filename", ""), m.get("doc_type") or ""] + (m.get("aliases") or [])
+            score = 0
+            for n in names:
+                n = n.lower()
+                if not n:
+                    continue
+                if ref == n or norm_name(ref) == norm_name(n):
+                    score = max(score, 3)
+                elif ref in n or n in ref:
+                    score = max(score, 2)
+                elif set(re.findall(r"\w{4,}", ref)) & set(re.findall(r"\w{4,}", n)):
+                    score = max(score, 1)
+            if score:
+                hits.append((score, int(m["document_id"][1:]), m))
+        hits.sort(key=lambda x: (-x[0], -x[1]))
+        return [h[2] for h in hits]
+
+    def _next_doc_id(self, scope: str) -> str:
+        key = f"doc_counter:{scope}"
+        with self.app.db.tx() as c:
+            c.execute("INSERT INTO meta(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET "
+                      "value=CAST(value AS INTEGER)+1", (key,))
+            n = int(c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()["value"])
+        return f"D{n}"
+
+    def _find_by_hash(self, scope: str, sha: str) -> dict | None:
+        for m in self.list(scope, include_superseded=True):
+            if m.get("original_sha256") == sha:
+                return m
+        return None
+
+    def _write_manifest(self, scope: str, m: dict) -> None:
+        core = {k: m[k] for k in schemas.bundle()["$defs"]["manifest"]["properties"] if k in m}
+        schemas.validate("manifest", core)
+        p = self.manifest_path(scope, m["document_id"])
+        safe_write_bytes(self.L.root, p.relative_to(self.L.root), dump_yaml(m).encode())
+
+    # ---------- Verarbeitung (wird von der Operation document.ingest aufgerufen) ----------
+    def process(self, scope: str, qref: str, *, title: str | None = None, aliases: list[str] | None = None) -> IngestResult:
+        check_scope(scope)
+        qdir = self.L.quarantine_dir(scope)
+        meta = json.loads(safe_read_bytes(qdir, f"{qref}.json"))
+        data = safe_read_bytes(qdir, f"{qref}.bin", max_bytes=MAX_BYTES)
+        filename = meta["filename"]
+        sha = sha256_bytes(data)
+
+        dup = self._find_by_hash(scope, sha)
+        if dup:
+            prov = dup.setdefault("provenance", [])
+            prov.append({"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]})
+            if aliases:
+                dup["aliases"] = sorted(set((dup.get("aliases") or []) + aliases))
+            self._write_manifest(scope, dup)
+            self._cleanup_quarantine(qdir, qref)
+            return IngestResult(dup["document_id"], dup["status"], True, dup["title"], dup["source_kind"],
+                                dup.get("dataset_ids", []), [], dup.get("supersedes"))
+
+        kind = sniff_kind(data, filename)
+        if kind not in ALLOWED_KINDS:
+            raise ParseError(f"Dateityp {kind} nicht unterstützt")
+
+        doc_id = self._next_doc_id(scope)
+        # Original byteidentisch archivieren (Endung bleibt erhalten)
+        orig_rel = Path("documents") / "originals" / scope / sha / filename
+        base = self.L.scope_root(scope)
+        if not (base / orig_rel).exists():
+            safe_write_bytes(base, orig_rel, data, exclusive=True, mode=0o440)
+        m = {
+            "schema_version": 1, "document_id": doc_id, "scope": scope, "original_sha256": sha,
+            "original_path": str(orig_rel), "source_kind": kind, "received_at": meta["received_at"],
+            "parser_name": None, "parser_version": None, "pipeline_version": PIPELINE_VERSION,
+            "status": "archived", "knowledge_ids": [], "filename": filename, "size_bytes": len(data),
+            "title": title or Path(filename).stem, "aliases": aliases or [], "doc_type": None,
+            "provenance": [{"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]}],
+            "dataset_ids": [], "segment_count": 0, "warnings": [], "supersedes": None, "superseded_by": None,
+        }
+        self._write_manifest(scope, m)
+
+        try:
+            parsed = parse(data, filename, kind)
+        except ParseError as exc:
+            m["status"] = "needs_review"
+            m["warnings"].append(str(exc))
+            self._write_manifest(scope, m)
+            self._cleanup_quarantine(qdir, qref)
+            return IngestResult(doc_id, "needs_review", False, m["title"], kind, [], m["warnings"])
+
+        m["parser_name"], m["parser_version"] = parsed.parser_name, str(parsed.parser_version)
+        if not title:
+            m["title"] = title_from(filename, parsed.title_hint)
+        # abgeleiteten Text speichern (noch kein kuratiertes Memory)
+        derived_rel = Path("documents") / "derived" / doc_id
+        seg_json = [{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments]
+        safe_write_bytes(base, derived_rel / "segments.json", json.dumps(seg_json, ensure_ascii=False).encode())
+        md = "\n\n".join(f"<!-- {s.locator} -->\n{s.text}" for s in parsed.segments)
+        safe_write_bytes(base, derived_rel / "text.md", md.encode())
+        m["segment_count"] = len(parsed.segments)
+
+        # Tabellen -> Datensätze
+        cols_all: list[str] = []
+        for t in parsed.tables:
+            if not t.rows:
+                continue
+            ds = self.app.tables.import_table(scope, doc_id, t)
+            m["dataset_ids"].append(ds.dataset_id)
+            cols_all += t.columns
+        m["doc_type"] = guess_doc_type(filename, m["title"], [str(c) for c in cols_all])
+        m["warnings"] += parsed.warnings
+        m["status"] = "needs_review" if parsed.needs_review and not parsed.segments and not m["dataset_ids"] else "parsed"
+
+        # Versionserkennung: gleiche Datei (normalisierter Name) => neue Version ersetzt alte im Katalog
+        prev = self._previous_version(scope, filename, doc_id, kind)
+        if prev:
+            m["supersedes"] = prev["document_id"]
+            prev["superseded_by"] = doc_id
+            self._write_manifest(scope, prev)
+            self.app.tables.retire_document(scope, prev["document_id"])
+            m["aliases"] = sorted(set(m["aliases"] + (prev.get("aliases") or [])))
+        self._write_manifest(scope, m)
+        if prev:
+            from ..services.radar import record_document_change
+            record_document_change(self.app, scope, prev, m)
+
+        # Suchindex über Outbox (idempotent, Indexfehler zerstört nichts)
+        self.app.outbox.enqueue("index_document", scope, doc_id, 1)
+        self.app.outbox.process()
+        m = self.manifest(scope, doc_id) or m
+        m["search_indexed"] = True
+        # Tabellen: deterministisches (non_llm) Knowledge-Item je Datensatz – keine LLM-Zusammenfassung nötig
+        if m["dataset_ids"] and m["status"] == "parsed":
+            for ds_id in m["dataset_ids"]:
+                kid = self._table_knowledge(scope, m, ds_id)
+                if kid and kid not in m["knowledge_ids"]:
+                    m["knowledge_ids"].append(kid)
+            if m["knowledge_ids"]:
+                m["status"] = "ready"
+            self.app.outbox.process()
+        self._write_manifest(scope, m)
+        # Knowledge-Kompilierung im Hintergrund (LLM, sequenziell)
+        if parsed.segments and kind not in ("csv",):
+            self.app.ledger.add("compile_document", {"document_id": doc_id}, scope=scope, priority=7,
+                                dedupe_key=f"compile:{scope}:{doc_id}:{PIPELINE_VERSION}")
+        self._cleanup_quarantine(qdir, qref)
+        return IngestResult(doc_id, m["status"], False, m["title"], kind, m["dataset_ids"], m["warnings"],
+                            m.get("supersedes"))
+
+    def _table_knowledge(self, scope: str, m: dict, ds_id: str) -> str | None:
+        ds = self.app.tables.get(scope, ds_id)
+        if not ds:
+            return None
+        try:
+            sample = self.app.tables.sample(scope, ds, 5)
+        except Exception:
+            sample = []
+        numeric = [c for c in ds.columns if c["type"] in ("INTEGER", "REAL")]
+        stats = []
+        for c in numeric[:12]:
+            try:
+                r = self.app.tables.query(scope, [ds_id], f'SELECT MIN("{c["sql"]}") mn, MAX("{c["sql"]}") mx, '
+                                                          f'COUNT("{c["sql"]}") n FROM "{ds.sql_table}"')["rows"][0]
+                stats.append(f"- {c['label']}: {r['n']} Werte, min {r['mn']}, max {r['mx']}")
+            except Exception:
+                continue
+        kid = f"know_{scope}_{m['document_id'].lower()}_{ds_id.lower()}"
+        meta = {
+            "knowledge_id": kid, "title": f"{m['title']} – Tabelle {ds.name} ({ds_id})",
+            "domain": m.get("doc_type") or "tabelle", "pipeline_version": PIPELINE_VERSION,
+            "extraction_model_digest": "non_llm", "claims_status": "extracted", "relations": [],
+            "source_refs": [{"source_type": "document", "source_id": m["document_id"], "locator": ds.origin}],
+            "source_anchors": [{"document_id": m["document_id"], "locator": ds.origin}],
+            "dataset_id": ds_id,
+        }
+        sections = {
+            "Definitionen": "\n".join(f"- `{c['sql']}` = „{c['label']}“ ({c['type']})" for c in ds.columns),
+            "Rechenlogik, Parameter und Einheiten":
+                f"Werte liegen als SQL-Tabelle `{ds.sql_table}` vor (Datensatz {ds_id}, {ds.row_count} Zeilen). "
+                f"Berechnungen per SQL/Python, nicht per Sprachmodell. Spalte `_row` = Excel-Zeilennummer.\n"
+                + "\n".join(stats),
+            "Unsicherheiten, Widersprüche und konkrete Belege":
+                (f"{ds.formulas} Formelzellen: Werte stammen aus dem Excel-Cache. " if ds.formulas else "")
+                + "Beispielzeilen: " + json.dumps(sample, ensure_ascii=False, default=str)[:1500],
+        }
+        r = self.app.executor.run("knowledge.publish", {"meta": meta, "sections": sections}, scope=scope, role="system")
+        return kid if r.ok else None
+
+    def _previous_version(self, scope: str, filename: str, doc_id: str, kind: str) -> dict | None:
+        nn = norm_name(filename)
+        if len(nn) < 4:
+            return None
+        cands = [x for x in self.list(scope) if x["document_id"] != doc_id and x.get("source_kind") == kind
+                 and norm_name(x.get("filename", "")) == nn]
+        return max(cands, key=lambda x: int(x["document_id"][1:])) if cands else None
+
+    @staticmethod
+    def _cleanup_quarantine(qdir: Path, qref: str) -> None:
+        # Quarantänekopie ist nach byteidentischer Archivierung redundant (keine Nutzerquelle)
+        for ext in (".bin", ".json"):
+            try:
+                (qdir / f"{qref}{ext}").unlink()
+            except FileNotFoundError:
+                pass
+
+    # ---------- Lesen ----------
+    def segments(self, scope: str, document_id: str) -> list[dict]:
+        base = self.L.scope_root(scope)
+        try:
+            return json.loads(safe_read_bytes(base, Path("documents") / "derived" / document_id.upper() / "segments.json"))
+        except FileNotFoundError:
+            return []
+
+    def read_locator(self, scope: str, document_id: str, locator: str | None = None, max_chars: int = 6000) -> dict:
+        """Quelleninspektor: Originalstelle (Seite/Abschnitt/Zeit) aus dem abgeleiteten Text."""
+        segs = self.segments(scope, document_id)
+        if locator:
+            hits = [s for s in segs if s["locator"] == locator] or \
+                   [s for s in segs if s["locator"].startswith(locator) or locator in s["locator"]]
+        else:
+            hits = segs
+        text, used = "", []
+        for s in hits:
+            chunk = f"[{s['locator']}]\n{s['text']}\n\n"
+            if len(text) + len(chunk) > max_chars:
+                break
+            text += chunk
+            used.append(s["locator"])
+        m = self.manifest(scope, document_id) or {}
+        return {"document_id": document_id.upper(), "title": m.get("title"), "locators": used, "text": text,
+                "available_locators": [s["locator"] for s in segs][:60],
+                "original_path": m.get("original_path"), "truncated": len(used) < len(hits)}
+
+    def catalog_line(self, m: dict) -> str:
+        bits = [f"[{m['document_id']}] {m.get('title')}", f"({m.get('source_kind')}"]
+        if m.get("doc_type"):
+            bits[-1] += f", {m['doc_type']}"
+        bits[-1] += f", {m.get('received_at', '')[:10]})"
+        if m.get("aliases"):
+            bits.append("alias: " + ", ".join(m["aliases"]))
+        if m.get("dataset_ids"):
+            bits.append("Tabellen: " + ", ".join(m["dataset_ids"]))
+        if m.get("supersedes"):
+            bits.append(f"ersetzt {m['supersedes']}")
+        if m.get("status") in ("needs_review", "failed"):
+            bits.append(f"Status {m['status']}")
+        return " ".join(bits)

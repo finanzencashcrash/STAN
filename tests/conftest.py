@@ -1,0 +1,111 @@
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from stan.app import App  # noqa: E402
+from stan.config import load_config  # noqa: E402
+from stan.llm.client import Completion  # noqa: E402
+
+
+class FakeLLM:
+    """Skriptbares LLM: `steps` liefert JSON-Schrittentscheidungen, `answers` die freien Antworten."""
+
+    def __init__(self):
+        self.steps: list = []
+        self.answers: list = []
+        self.calls: list = []
+        self.last = None
+
+    def json(self, messages, schema, slot=None, max_tokens=512):
+        self.calls.append(("json", messages, schema))
+        if not self.steps:
+            return {"action": "answer"}
+        nxt = self.steps.pop(0)
+        return nxt(messages) if callable(nxt) else nxt
+
+    def chat(self, messages, slot=None, max_tokens=None, json_schema=None, on_token=None, **kw):
+        self.calls.append(("chat", messages, None))
+        text = self.answers.pop(0) if self.answers else "OK"
+        if callable(text):
+            text = text(messages)
+        if on_token:
+            on_token(text)
+        self.last = Completion(text=text, prompt_tokens=100, cached_tokens=80, completion_tokens=10)
+        return self.last
+
+    def health(self):
+        return {"ok": True, "status": "fake", "n_ctx": 16384}
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "cfg" / "stan.yaml"
+    cfg_path.parent.mkdir()
+    cfg_path.write_text(f"root: {tmp_path / 'root'}\nwhatsapp:\n  owner_numbers: ['491700000001']\n"
+                        f"  shared_contacts: {{'491700000002': anna}}\n", encoding="utf-8")
+    (cfg_path.parent / "secrets.env").write_text("STAN_WEB_SECRET=test-secret-123456789\n"
+                                                 "STAN_SIDECAR_TOKEN=sidecar-token-abcdefghijklmnop\n")
+    a = App(load_config(cfg_path))
+    a.__dict__["llm"] = FakeLLM()
+    return a
+
+
+def make_xlsx(sheets: dict[str, list[list]]) -> bytes:
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, rows in sheets.items():
+        ws = wb.create_sheet(name)
+        for r in rows:
+            ws.append(r)
+    b = io.BytesIO()
+    wb.save(b)
+    return b.getvalue()
+
+
+def make_pdf(pages: list[str]) -> bytes:
+    import pymupdf
+    doc = pymupdf.open()
+    for text in pages:
+        page = doc.new_page()
+        y = 72
+        for line in text.split("\n"):
+            page.insert_text((72, y), line, fontsize=11)
+            y += 16
+    return doc.tobytes()
+
+
+def make_docx(paragraphs: list[tuple[str, str]]) -> bytes:
+    import zipfile
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    body = ""
+    for style, text in paragraphs:
+        ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+        body += f"<w:p>{ppr}<w:r><w:t>{text}</w:t></w:r></w:p>"
+    xml = f'<?xml version="1.0"?><w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>'
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", xml)
+    return b.getvalue()
+
+
+def ingest(app, name: str, data: bytes, scope: str = "owner", role: str = "runtime"):
+    q = app.documents.receive(scope, name, data, {"channel": "test"})
+    res = app.executor.run("document.ingest", {"quarantine_ref": q}, scope=scope, role=role)
+    assert res.ok, res.message
+    return res.data
+
+
+NOTEN = {"Noten": [["Notenübersicht WS25"], [], ["Modul", "Note", "ECTS"], ["Statistik", 1.7, 6],
+                   ["Mikroökonomie", 2.3, 6], ["Leadership", 1.3, 5]]}
+BUDGET = {"Budget": [["Monat", "Ausgaben", "Kategorie"], ["Jan", 1200, "Miete"], ["Feb", 310.5, "Essen"]]}
+
+
+def dumps(x):
+    return json.dumps(x, ensure_ascii=False)

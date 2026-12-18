@@ -1,0 +1,376 @@
+"""Executor-Operationen für Memory-Schreibzugriffe (Blueprint §6.3 Aktionsmatrix)."""
+
+from __future__ import annotations
+
+import difflib
+
+from .. import schemas
+from ..ops.executor import Operation, OperationError, OpResult
+from ..paths import safe_write_bytes
+from ..util import dump_yaml, iso, read_yaml, sha256_bytes, split_frontmatter
+from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
+
+SOURCE_REF = {"type": "object", "properties": {"source_type": {"enum": ["document", "knowledge", "event", "decision"]},
+                                              "source_id": {"type": "string"}, "locator": {"type": "string"}},
+              "required": ["source_type", "source_id", "locator"]}
+
+
+def _rel(app, path):
+    return path.relative_to(app.layout.root)
+
+
+def _write(app, path, text: str, exclusive: bool = False) -> str:
+    data = text.encode("utf-8")
+    safe_write_bytes(app.layout.root, _rel(app, path), data, exclusive=exclusive)
+    return sha256_bytes(data)
+
+
+def not_owner(app, args, scope, role):
+    return role != "owner"
+
+
+def _diff(a: str, b: str, name: str) -> str:
+    return "".join(difflib.unified_diff(a.splitlines(True), b.splitlines(True), f"{name} (alt)", f"{name} (neu)"))
+
+
+# ---------------- Events ----------------
+def _event_append(app, args, scope):
+    """Neues Event anhängen (Append-only, alte Einträge bleiben byteidentisch geschützt)."""
+    ev = new_event(scope, **{k: args[k] for k in ("date", "type", "domain", "description") },
+                   outcome=args.get("outcome", ""), lessons=args.get("lessons", ""),
+                   connections=args.get("connections"), source_refs=args.get("source_refs"))
+    year = int(args["date"][:4])
+    path = app.memory.events_file(scope, year)
+    old = (read_yaml(path, {}) or {}).get("events") or []
+    new = old + [ev]
+    app.memory.check_append_only(old, new)
+    h = _write(app, path, app.memory.serialize_events(new))
+    return OpResult({"event_id": ev["event_id"]}, target_ref=str(_rel(app, path)), after_hash=h)
+
+
+def _event_amend(app, args, scope):
+    """Bestehendes Event ändern – nur nach konkreter Diff-Bestätigung; neue Revision."""
+    found = app.memory.find_event(scope, args["event_id"])
+    if not found:
+        raise OperationError("Event nicht gefunden")
+    path, ev = found
+    events = (read_yaml(path, {}) or {}).get("events") or []
+    new_events = []
+    for e in events:
+        if e["event_id"] == args["event_id"]:
+            e = {**e, **args["changes"], "event_id": e["event_id"], "revision": int(e.get("revision", 1)) + 1,
+                 "amended_at": iso()}
+        new_events.append(e)
+    app.memory.check_append_only(events, new_events, allow_change=args["event_id"])
+    h = _write(app, path, app.memory.serialize_events(new_events))
+    return OpResult({"event_id": args["event_id"]}, target_ref=str(_rel(app, path)), after_hash=h)
+
+
+def _event_target(app, args, scope):
+    found = app.memory.find_event(scope, args["event_id"])
+    return (str(_rel(app, found[0])), event_hash(found[1])) if found else (None, None)
+
+
+def _event_amend_describe(app, args, scope):
+    found = app.memory.find_event(scope, args["event_id"])
+    old = dump_yaml(found[1]) if found else ""
+    new = dump_yaml({**(found[1] if found else {}), **args["changes"]})
+    return f"Event {args['event_id']} ändern", _diff(old, new, args["event_id"])
+
+
+# ---------------- Decisions ----------------
+def _decision_create(app, args, scope):
+    """Neue Entscheidung strukturiert festhalten."""
+    from ..util import new_id
+    did = new_id("dec").lower()
+    doc = {"schema_version": 1, "decision_id": did, "scope": scope, "date": args["date"], "domain": args["domain"],
+           "title": args["title"], "reason": args.get("reason", ""), "context": args.get("context", ""),
+           "options": args.get("options", []), "assumptions": args.get("assumptions", []),
+           "evidence": args.get("evidence", []), "result": args.get("result", ""), "result_status": "open",
+           "rating": None, "lessons": "", "review_date": args.get("review_date"), "revision": 1,
+           "created_at": iso()}
+    path = app.memory.decision_path(scope, did)
+    h = _write(app, path, dump_yaml(doc), exclusive=True)
+    return OpResult({"decision_id": did}, target_ref=str(_rel(app, path)), after_hash=h)
+
+
+def _decision_update(app, args, scope):
+    """Bestehende Entscheidung ergänzen (Ergebnis, Rating, Lessons) – neue Revision."""
+    path = app.memory.decision_path(scope, args["decision_id"])
+    doc = read_yaml(path)
+    if not doc:
+        raise OperationError("Decision nicht gefunden")
+    doc.update({k: v for k, v in args["changes"].items() if k not in ("decision_id", "scope", "schema_version")})
+    doc["revision"] = int(doc.get("revision", 1)) + 1
+    doc["updated_at"] = iso()
+    h = _write(app, path, dump_yaml(doc))
+    return OpResult({"decision_id": args["decision_id"]}, target_ref=str(_rel(app, path)), after_hash=h)
+
+
+def _decision_target(app, args, scope):
+    p = app.memory.decision_path(scope, args["decision_id"])
+    return str(_rel(app, p)), file_hash(p)
+
+
+# ---------------- Identity / Ontology ----------------
+def _set_dotted(d: dict, dotted: str, value):
+    keys = dotted.split(".")
+    cur = d
+    for k in keys[:-1]:
+        cur = cur.setdefault(k, {})
+        if not isinstance(cur, dict):
+            raise OperationError(f"{k} ist kein Objekt")
+    cur[keys[-1]] = value
+
+
+def _identity_set(app, args, scope):
+    """identity.yaml ändern – nur mit ausdrücklicher Owner-Bestätigung."""
+    p = app.layout.identity
+    doc = read_yaml(p, {}) or {}
+    _set_dotted(doc, args["key"], args["value"])
+    doc["updated_at"] = iso()
+    h = _write(app, p, dump_yaml(doc))
+    return OpResult({"key": args["key"]}, target_ref="identity/identity.yaml", after_hash=h)
+
+
+def _identity_describe(app, args, scope):
+    old = dump_yaml(app.memory.identity())
+    doc = app.memory.identity()
+    _set_dotted(doc, args["key"], args["value"])
+    return f"Identität ändern: {args['key']}", _diff(old, dump_yaml(doc), "identity.yaml")
+
+
+def _ontology_add(app, args, scope):
+    """Bestätigten Begriff in die Ontologie aufnehmen (neue ontology_revision)."""
+    p = app.layout.ontology
+    doc = read_yaml(p, {}) or {}
+    doms = doc.setdefault("core_domains", {})
+    items = doms.setdefault(args["domain"], [])
+    if args["term"] not in items:
+        items.append(args["term"])
+    doc["ontology_revision"] = int(doc.get("ontology_revision", 0)) + 1
+    h = _write(app, p, dump_yaml(doc))
+    _drop_proposal(app, args["domain"], args["term"])
+    return OpResult({"ontology_revision": doc["ontology_revision"]}, target_ref="identity/ontology.yaml", after_hash=h)
+
+
+def _proposals_path(app):
+    return app.layout.root / "staging" / "ontology_proposals.yaml"
+
+
+def _drop_proposal(app, domain, term):
+    p = _proposals_path(app)
+    data = read_yaml(p, {"proposals": []})
+    data["proposals"] = [x for x in data.get("proposals", []) if not (x["domain"] == domain and x["term"] == term)]
+    _write(app, p, dump_yaml(data))
+
+
+def _ontology_propose(app, args, scope):
+    """Unbekannten Begriff als proposed in Staging vormerken (keine Ontologieänderung)."""
+    p = _proposals_path(app)
+    data = read_yaml(p, {"proposals": []}) or {"proposals": []}
+    if not any(x["domain"] == args["domain"] and x["term"] == args["term"] for x in data["proposals"]):
+        data["proposals"].append({"domain": args["domain"], "term": args["term"], "reason": args.get("reason", ""),
+                                  "proposed_at": iso(), "status": "proposed"})
+    h = _write(app, p, dump_yaml(data))
+    return OpResult({"status": "proposed"}, target_ref="staging/ontology_proposals.yaml", after_hash=h)
+
+
+# ---------------- Active / Projects / Contacts ----------------
+def _active_add(app, args, scope):
+    """Eintrag in active_context.md unter einer Sektion anhängen (keine Ziel-/Strategieänderung)."""
+    p = app.layout.active_context
+    text = p.read_text(encoding="utf-8") if p.exists() else "# Aktiver Kontext\n"
+    header = f"## {args['section']}"
+    line = f"- {args['text'].strip()}" + (f" (bis {args['due']})" if args.get("due") else "")
+    if header in text:
+        idx = text.index(header) + len(header)
+        nxt = text.find("\n## ", idx)
+        nxt = len(text) if nxt == -1 else nxt
+        text = text[:nxt].rstrip("\n") + "\n" + line + "\n" + text[nxt:]
+    else:
+        text = text.rstrip("\n") + f"\n\n{header}\n{line}\n"
+    h = _write(app, p, text)
+    return OpResult({"ok": True}, target_ref="active_context.md", after_hash=h)
+
+
+def _active_replace(app, args, scope):
+    """active_context.md komplett ersetzen (Owner-Bestätigung)."""
+    h = _write(app, app.layout.active_context, args["content"])
+    return OpResult({"ok": True}, target_ref="active_context.md", after_hash=h)
+
+
+def _active_target(app, args, scope):
+    return "active_context.md", file_hash(app.layout.active_context)
+
+
+def _active_describe(app, args, scope):
+    return "Aktiven Kontext ersetzen", _diff(app.memory.active_context(), args["content"], "active_context.md")
+
+
+def _project_note(app, args, scope):
+    """Datierte Statusnotiz an ein Projekt anhängen."""
+    p = app.memory.project_path(args["project_id"])
+    text = p.read_text(encoding="utf-8") if p.exists() else f"# {args['project_id']}\n"
+    if "## Log" not in text:
+        text = text.rstrip("\n") + "\n\n## Log\n"
+    text = text.rstrip("\n") + f"\n- {iso()[:10]}: {args['text'].strip()}\n"
+    h = _write(app, p, text)
+    return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+def _project_write(app, args, scope):
+    """Projektdatei ersetzen (Owner-Bestätigung)."""
+    p = app.memory.project_path(args["project_id"])
+    h = _write(app, p, args["content"])
+    return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+def _project_target(app, args, scope):
+    p = app.memory.project_path(args["project_id"])
+    return str(_rel(app, p)), file_hash(p)
+
+
+def _project_describe(app, args, scope):
+    p = app.memory.project_path(args["project_id"])
+    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    return f"Projekt {args['project_id']} ersetzen", _diff(old, args["content"], p.name)
+
+
+def _contact_upsert(app, args, scope):
+    """Kontakt anlegen/aktualisieren."""
+    if not ID_RE.match(args["contact_id"]):
+        raise OperationError("ungültige contact_id")
+    p = app.layout.contacts / f"{args['contact_id']}.yaml"
+    doc = read_yaml(p, {}) or {}
+    doc.update(args["data"])
+    doc["contact_id"] = args["contact_id"]
+    doc["updated_at"] = iso()
+    h = _write(app, p, dump_yaml(doc))
+    return OpResult({"contact_id": args["contact_id"]}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+# ---------------- Knowledge ----------------
+def _knowledge_publish(app, args, scope):
+    """Validiertes Knowledge-Item kanonisch publizieren; alte Revision bleibt erhalten, Index-Update via Outbox."""
+    meta = dict(args["meta"])
+    kid = meta["knowledge_id"]
+    p = app.memory.knowledge_path(scope, kid)
+    existing = app.memory.knowledge(scope, kid)
+    if existing:
+        old_meta, _old_body = existing
+        meta["revision"] = int(old_meta.get("revision", 1)) + 1
+        meta.setdefault("supersedes_revision", old_meta.get("revision", 1))
+        rev_dir = p.parent / ".revisions" / kid
+        _write(app, rev_dir / f"{old_meta.get('revision', 1)}.md", p.read_text(encoding="utf-8"))
+    else:
+        meta["revision"] = 1
+    meta["scope"] = scope
+    meta["schema_version"] = 1
+    errs = schemas.errors("knowledge", {k: v for k, v in meta.items() if k in schemas.bundle()["$defs"]["knowledge"]["properties"]})
+    if errs:
+        raise OperationError("Knowledge-Frontmatter ungültig: " + "; ".join(errs[:3]))
+    text = knowledge_doc(meta, args["sections"])
+    h = _write(app, p, text)
+    app.outbox.enqueue("index_knowledge", scope, kid, meta["revision"])
+    return OpResult({"knowledge_id": kid, "revision": meta["revision"]}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+def _knowledge_status(app, args, scope):
+    """claims_status eines Knowledge-Items setzen (z. B. user_confirmed, disputed)."""
+    p = app.memory.knowledge_path(scope, args["knowledge_id"])
+    if not p.exists():
+        raise OperationError("Knowledge nicht gefunden")
+    meta, body = split_frontmatter(p.read_text(encoding="utf-8"))
+    meta["claims_status"] = args["claims_status"]
+    from ..util import join_frontmatter
+    h = _write(app, p, join_frontmatter(meta, body))
+    return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+def _index_rebuild(app, args, scope):
+    """memory/index.md aus kanonischen Dateien neu erzeugen."""
+    h = _write(app, app.layout.memory_index, app.memory.render_index())
+    return OpResult({"ok": True}, target_ref="memory/index.md", after_hash=h)
+
+
+STR = {"type": "string", "minLength": 1}
+DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+
+
+def register(ex) -> None:
+    allr = {"owner", "runtime", "shared", "system"}
+    ex.register(Operation("event.append", {
+        "type": "object", "required": ["date", "type", "domain", "description"], "additionalProperties": False,
+        "properties": {"date": DATE, "type": STR, "domain": STR, "description": STR, "outcome": {"type": "string"},
+                       "lessons": {"type": "string"}, "connections": {"type": "array", "items": {"type": "string"}},
+                       "source_refs": {"type": "array", "items": SOURCE_REF}}},
+        _event_append, roles=allr, side_effects=["events/<year>.yaml append"]))
+    ex.register(Operation("event.amend", {
+        "type": "object", "required": ["event_id", "changes"], "additionalProperties": False,
+        "properties": {"event_id": STR, "changes": {"type": "object", "minProperties": 1}}},
+        _event_amend, roles={"owner", "runtime"}, approval="always", describe=_event_amend_describe,
+        target_state=_event_target, side_effects=["events/<year>.yaml change"]))
+    ex.register(Operation("decision.create", {
+        "type": "object", "required": ["date", "domain", "title"], "additionalProperties": False,
+        "properties": {"date": DATE, "domain": STR, "title": STR, "reason": {"type": "string"},
+                       "context": {"type": "string"}, "options": {"type": "array"}, "assumptions": {"type": "array"},
+                       "evidence": {"type": "array"}, "result": {"type": "string"},
+                       "review_date": {"type": ["string", "null"]}}},
+        _decision_create, roles=allr, side_effects=["decisions/<id>.yaml create"]))
+    ex.register(Operation("decision.update", {
+        "type": "object", "required": ["decision_id", "changes"], "additionalProperties": False,
+        "properties": {"decision_id": STR, "changes": {"type": "object", "minProperties": 1}}},
+        _decision_update, roles={"owner", "runtime"}, approval=not_owner, target_state=_decision_target,
+        side_effects=["decisions/<id>.yaml change"]))
+    ex.register(Operation("identity.set", {
+        "type": "object", "required": ["key", "value"], "additionalProperties": False,
+        "properties": {"key": {"type": "string", "pattern": r"^[a-z_][a-z0-9_.]{0,80}$"}, "value": {}}},
+        _identity_set, roles={"owner", "runtime"}, approval=not_owner, describe=_identity_describe,
+        target_state=lambda app, a, s: ("identity/identity.yaml", file_hash(app.layout.identity)),
+        side_effects=["identity/identity.yaml change"]))
+    ex.register(Operation("ontology.add", {
+        "type": "object", "required": ["domain", "term"], "additionalProperties": False,
+        "properties": {"domain": {"type": "string", "pattern": r"^[a-z][a-z0-9_]{1,40}$"},
+                       "term": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_]{1,60}$"}}},
+        _ontology_add, roles={"owner", "runtime"}, approval=not_owner,
+        target_state=lambda app, a, s: ("identity/ontology.yaml", file_hash(app.layout.ontology)),
+        side_effects=["identity/ontology.yaml change"]))
+    ex.register(Operation("ontology.propose", {
+        "type": "object", "required": ["domain", "term"], "additionalProperties": False,
+        "properties": {"domain": STR, "term": STR, "reason": {"type": "string"}}},
+        _ontology_propose, roles={"owner", "runtime", "system"}, side_effects=["staging proposal"]))
+    ex.register(Operation("active.add", {
+        "type": "object", "required": ["section", "text"], "additionalProperties": False,
+        "properties": {"section": {"enum": ["Fokus", "Aufgaben", "Deadlines", "Notizen"]}, "text": STR,
+                       "due": {"type": ["string", "null"]}}},
+        _active_add, roles={"owner", "runtime"}, side_effects=["active_context.md append"]))
+    ex.register(Operation("active.replace", {
+        "type": "object", "required": ["content"], "additionalProperties": False, "properties": {"content": STR}},
+        _active_replace, roles={"owner", "runtime"}, approval=not_owner, describe=_active_describe,
+        target_state=_active_target, side_effects=["active_context.md replace"]))
+    ex.register(Operation("project.note", {
+        "type": "object", "required": ["project_id", "text"], "additionalProperties": False,
+        "properties": {"project_id": STR, "text": STR}},
+        _project_note, roles={"owner", "runtime"}, side_effects=["projects/<id>.md append"]))
+    ex.register(Operation("project.write", {
+        "type": "object", "required": ["project_id", "content"], "additionalProperties": False,
+        "properties": {"project_id": STR, "content": STR}},
+        _project_write, roles={"owner", "runtime"}, approval=not_owner, describe=_project_describe,
+        target_state=_project_target, side_effects=["projects/<id>.md replace"]))
+    ex.register(Operation("contact.upsert", {
+        "type": "object", "required": ["contact_id", "data"], "additionalProperties": False,
+        "properties": {"contact_id": STR, "data": {"type": "object"}}},
+        _contact_upsert, roles={"owner", "runtime"}, approval=not_owner, side_effects=["contacts/<id>.yaml"]))
+    ex.register(Operation("knowledge.publish", {
+        "type": "object", "required": ["meta", "sections"], "additionalProperties": False,
+        "properties": {"meta": {"type": "object", "required": ["knowledge_id", "title", "domain"]},
+                       "sections": {"type": "object", "additionalProperties": {"type": "string"}}}},
+        _knowledge_publish, roles={"owner", "system", "shared"}, side_effects=["knowledge/<id>.md", "outbox"]))
+    ex.register(Operation("knowledge.set_status", {
+        "type": "object", "required": ["knowledge_id", "claims_status"], "additionalProperties": False,
+        "properties": {"knowledge_id": STR,
+                       "claims_status": {"enum": ["extracted", "source_checked", "user_confirmed", "disputed"]}}},
+        _knowledge_status, roles={"owner", "runtime"}, approval=not_owner))
+    ex.register(Operation("index.rebuild", {"type": "object", "additionalProperties": False, "properties": {}},
+                          _index_rebuild, roles={"owner", "system", "maintenance"}, allowed_during_stop=True))

@@ -1,0 +1,153 @@
+"""Task-Ledger mit Leases und monotonen Fencing-Tokens (Blueprint §8.1).
+
+Zustände: planned -> ready -> running -> done | blocked | cancelled | waiting_approval |
+retry_wait -> ready | outcome_unknown.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import timedelta
+
+from ..util import iso, new_id, utcnow
+from .db import Database
+
+STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "blocked", "done", "cancelled",
+          "outcome_unknown"}
+
+
+class LeaseLost(Exception):
+    pass
+
+
+@dataclass
+class Task:
+    task_id: str
+    kind: str
+    scope: str
+    status: str
+    payload: dict
+    attempts: int
+    max_attempts: int
+    approval_id: str | None
+    last_error: str | None
+    result: dict | None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, r) -> "Task":
+        return cls(r["task_id"], r["kind"], r["scope"], r["status"], json.loads(r["payload"]), r["attempts"],
+                   r["max_attempts"], r["approval_id"], r["last_error"],
+                   json.loads(r["result"]) if r["result"] else None, r["created_at"])
+
+
+@dataclass
+class Lease:
+    task_id: str
+    owner: str
+    fencing_token: int
+
+
+class Ledger:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def add(self, kind: str, payload: dict, *, scope: str = "owner", priority: int = 5, status: str = "ready",
+            dedupe_key: str | None = None, max_attempts: int = 3, not_before: str | None = None) -> str | None:
+        now = iso()
+        task_id = new_id("task")
+        with self.db.tx() as c:
+            if dedupe_key:
+                row = c.execute("SELECT task_id FROM tasks WHERE dedupe_key=?", (dedupe_key,)).fetchone()
+                if row:
+                    return row["task_id"]
+            c.execute("INSERT INTO tasks(task_id, kind, scope, status, payload, priority, max_attempts, not_before, "
+                      "dedupe_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (task_id, kind, scope, status, json.dumps(payload, ensure_ascii=False), priority,
+                       max_attempts, not_before, dedupe_key, now, now))
+        return task_id
+
+    def get(self, task_id: str) -> Task | None:
+        r = self.db.one("SELECT * FROM tasks WHERE task_id=?", (task_id,))
+        return Task.from_row(r) if r else None
+
+    def list(self, status: str | None = None, limit: int = 100) -> list[Task]:
+        if status:
+            rows = self.db.query("SELECT * FROM tasks WHERE status=? ORDER BY created_at DESC LIMIT ?", (status, limit))
+        else:
+            rows = self.db.query("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))
+        return [Task.from_row(r) for r in rows]
+
+    def counts(self) -> dict[str, int]:
+        return {r["status"]: r["n"] for r in self.db.query("SELECT status, COUNT(*) n FROM tasks GROUP BY status")}
+
+    def acquire(self, owner: str, kinds: list[str] | None = None, lease_s: int = 300) -> tuple[Task, Lease] | None:
+        """Nimmt die nächste fällige ready-Task, vergibt neuen Fencing-Token."""
+        now = utcnow()
+        with self.db.tx() as c:
+            # retry_wait mit abgelaufenem not_before wieder bereitstellen
+            c.execute("UPDATE tasks SET status='ready', updated_at=? WHERE status='retry_wait' AND "
+                      "(not_before IS NULL OR not_before<=?)", (iso(now), iso(now)))
+            # abgelaufene Leases: Task zurück auf ready (alter Worker wird über Token gefenced)
+            for lr in c.execute("SELECT task_id FROM leases WHERE expires_at<=?", (iso(now),)).fetchall():
+                c.execute("UPDATE tasks SET status='ready', updated_at=? WHERE task_id=? AND status='running'",
+                          (iso(now), lr["task_id"]))
+                c.execute("DELETE FROM leases WHERE task_id=?", (lr["task_id"],))
+            q = "SELECT * FROM tasks WHERE status='ready' AND (not_before IS NULL OR not_before<=?)"
+            params: list = [iso(now)]
+            if kinds:
+                q += f" AND kind IN ({','.join('?' * len(kinds))})"
+                params += kinds
+            q += " ORDER BY priority, created_at LIMIT 1"
+            r = c.execute(q, params).fetchone()
+            if not r:
+                return None
+            c.execute("UPDATE fencing SET last=last+1 WHERE id=1")
+            token = c.execute("SELECT last FROM fencing WHERE id=1").fetchone()["last"]
+            c.execute("INSERT OR REPLACE INTO leases(task_id, owner, fencing_token, expires_at, heartbeat_at) "
+                      "VALUES (?,?,?,?,?)", (r["task_id"], owner, token, iso(now + timedelta(seconds=lease_s)), iso(now)))
+            c.execute("UPDATE tasks SET status='running', attempts=attempts+1, updated_at=? WHERE task_id=?",
+                      (iso(now), r["task_id"]))
+            r = c.execute("SELECT * FROM tasks WHERE task_id=?", (r["task_id"],)).fetchone()
+        return Task.from_row(r), Lease(r["task_id"], owner, token)
+
+    def check_fence(self, lease: Lease) -> None:
+        r = self.db.one("SELECT fencing_token, expires_at FROM leases WHERE task_id=?", (lease.task_id,))
+        if not r or r["fencing_token"] != lease.fencing_token:
+            raise LeaseLost(f"Lease für {lease.task_id} verloren (Token {lease.fencing_token})")
+
+    def heartbeat(self, lease: Lease, lease_s: int = 300) -> None:
+        now = utcnow()
+        with self.db.tx() as c:
+            cur = c.execute("UPDATE leases SET heartbeat_at=?, expires_at=? WHERE task_id=? AND fencing_token=?",
+                            (iso(now), iso(now + timedelta(seconds=lease_s)), lease.task_id, lease.fencing_token))
+            if cur.rowcount != 1:
+                raise LeaseLost(lease.task_id)
+
+    def finish(self, lease: Lease, status: str, *, result: dict | None = None, error: str | None = None,
+               retry_after_s: int | None = None, approval_id: str | None = None) -> None:
+        assert status in STATES
+        now = utcnow()
+        with self.db.tx() as c:
+            lr = c.execute("SELECT fencing_token FROM leases WHERE task_id=?", (lease.task_id,)).fetchone()
+            if not lr or lr["fencing_token"] != lease.fencing_token:
+                raise LeaseLost(lease.task_id)
+            nb = iso(now + timedelta(seconds=retry_after_s)) if retry_after_s else None
+            c.execute("UPDATE tasks SET status=?, result=?, last_error=?, not_before=COALESCE(?, not_before), "
+                      "approval_id=COALESCE(?, approval_id), updated_at=? WHERE task_id=?",
+                      (status, json.dumps(result, ensure_ascii=False) if result is not None else None, error, nb,
+                       approval_id, iso(now), lease.task_id))
+            c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
+
+    def set_status(self, task_id: str, status: str, error: str | None = None) -> None:
+        assert status in STATES
+        with self.db.tx() as c:
+            c.execute("UPDATE tasks SET status=?, last_error=COALESCE(?, last_error), updated_at=? WHERE task_id=?",
+                      (status, error, iso(), task_id))
+
+    def release_approved(self, approval_id: str) -> None:
+        """Nach Owner-Freigabe wartende Task wieder bereitstellen."""
+        with self.db.tx() as c:
+            c.execute("UPDATE tasks SET status='ready', updated_at=? WHERE approval_id=? AND status='waiting_approval'",
+                      (iso(), approval_id))

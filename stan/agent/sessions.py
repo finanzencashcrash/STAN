@@ -1,0 +1,128 @@
+"""Sitzungszustand (Blueprint §3: Session ist kein Wissen und keine Freigabequelle).
+
+Pro Konversation: fester Slot (Prompt-Cache), kompakte Zusammenfassung älterer Turns und das
+"Arbeitsset" – die Dokumente, um die es in dieser Unterhaltung geht. Das Arbeitsset ist der Kern
+gegen Dokumentverwechslungen: Referenzen werden aufgelöst und bleiben über Turns stabil.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..util import iso, new_id
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversations (
+  conv_id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  role TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  working_set TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(channel, peer)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conv_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
+"""
+
+
+@dataclass
+class Conversation:
+    conv_id: str
+    channel: str
+    peer: str
+    scope: str
+    role: str
+    summary: str
+    working_set: list[str] = field(default_factory=list)
+
+    def slot(self, n_slots: int) -> int:
+        return zlib.crc32(self.conv_id.encode()) % max(1, n_slots)
+
+
+class SessionStore:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+
+    def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
+        with self._lock, self.conn:
+            r = self.conn.execute("SELECT * FROM conversations WHERE channel=? AND peer=?", (channel, peer)).fetchone()
+            if not r:
+                cid = new_id("conv")
+                self.conn.execute("INSERT INTO conversations(conv_id, channel, peer, scope, role, created_at, updated_at) "
+                                  "VALUES (?,?,?,?,?,?,?)", (cid, channel, peer, scope, role, iso(), iso()))
+                r = self.conn.execute("SELECT * FROM conversations WHERE conv_id=?", (cid,)).fetchone()
+            elif r["scope"] != scope or r["role"] != role:
+                # Scopewechsel eines Absenders: neue, leere Konversation statt Kontextübernahme
+                self.conn.execute("DELETE FROM conversations WHERE conv_id=?", (r["conv_id"],))
+                self.conn.execute("UPDATE messages SET archived=1 WHERE conv_id=?", (r["conv_id"],))
+                return self.get_or_create(channel, peer, scope, role)
+        return self._conv(r)
+
+    @staticmethod
+    def _conv(r) -> Conversation:
+        return Conversation(r["conv_id"], r["channel"], r["peer"], r["scope"], r["role"], r["summary"],
+                            json.loads(r["working_set"]))
+
+    def get(self, conv_id: str) -> Conversation | None:
+        r = self.conn.execute("SELECT * FROM conversations WHERE conv_id=?", (conv_id,)).fetchone()
+        return self._conv(r) if r else None
+
+    def list(self) -> list[Conversation]:
+        return [self._conv(r) for r in self.conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC")]
+
+    def add(self, conv_id: str, role: str, content: str, meta: dict | None = None) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("INSERT INTO messages(conv_id, role, content, meta, created_at) VALUES (?,?,?,?,?)",
+                              (conv_id, role, content, json.dumps(meta or {}, ensure_ascii=False), iso()))
+            self.conn.execute("UPDATE conversations SET updated_at=? WHERE conv_id=?", (iso(), conv_id))
+
+    def history(self, conv_id: str, limit: int = 40) -> list[dict]:
+        rows = self.conn.execute("SELECT role, content, meta, created_at FROM messages WHERE conv_id=? AND archived=0 "
+                                 "ORDER BY id DESC LIMIT ?", (conv_id, limit)).fetchall()
+        return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"]), "ts": r["created_at"]}
+                for r in reversed(rows)]
+
+    def archive_oldest(self, conv_id: str, keep: int) -> list[dict]:
+        """Ältere Turns aus dem aktiven Verlauf nehmen (bleiben gespeichert). Gibt die archivierten zurück."""
+        with self._lock, self.conn:
+            rows = self.conn.execute("SELECT id, role, content FROM messages WHERE conv_id=? AND archived=0 ORDER BY id",
+                                     (conv_id,)).fetchall()
+            drop = rows[:-keep] if keep else rows
+            if drop:
+                self.conn.execute(f"UPDATE messages SET archived=1 WHERE id IN ({','.join('?' * len(drop))})",
+                                  [r["id"] for r in drop])
+        return [{"role": r["role"], "content": r["content"]} for r in drop]
+
+    def set_summary(self, conv_id: str, summary: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE conversations SET summary=? WHERE conv_id=?", (summary, conv_id))
+
+    def set_working_set(self, conv_id: str, ids: list[str]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE conversations SET working_set=? WHERE conv_id=?", (json.dumps(ids[-8:]), conv_id))
+
+    def reset(self, conv_id: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE messages SET archived=1 WHERE conv_id=?", (conv_id,))
+            self.conn.execute("UPDATE conversations SET summary='', working_set='[]' WHERE conv_id=?", (conv_id,))

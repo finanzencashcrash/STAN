@@ -1,0 +1,15 @@
+[Unit]
+Description=STAN WhatsApp-Sidecar (Baileys)
+After=network-online.target stan.service
+
+[Service]
+EnvironmentFile=%h/.config/stan/secrets.env
+Environment=STAN_URL=http://127.0.0.1:8770
+WorkingDirectory=%h/.local/share/stan/sidecar/whatsapp
+ExecStart=/usr/bin/node index.mjs
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

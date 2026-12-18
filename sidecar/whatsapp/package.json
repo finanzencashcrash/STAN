@@ -1,0 +1,15 @@
+{
+  "name": "stan-whatsapp-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimaler WhatsApp-Web-Sidecar für STAN (Baileys). Leitet Nachrichten an STAN weiter, sendet Antworten.",
+  "type": "module",
+  "main": "index.mjs",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node index.mjs" },
+  "dependencies": {
+    "baileys": "7.2.4",
+    "pino": "10.4.0",
+    "qrcode": "1.5.4"
+  }
+}

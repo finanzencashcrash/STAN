@@ -1,0 +1,442 @@
+"""Lokale Parser ohne Netzwerk, ohne Makro-/Codeausführung (Blueprint §11.2).
+
+Jeder Parser liefert Segmente mit echtem Quellenanker (Seite, Abschnitt, Sheet/Zelle, Audiozeit)
+und – für Tabellen – strukturierte Tabellen, die als SQL-Tabellen gespeichert werden.
+Keine erfundenen Seitenzahlen: Formate ohne Seiten bekommen Abschnitts-/Absatzanker.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as _dt
+import html
+import io
+import re
+import shutil
+import zipfile
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+MAX_PDF_PAGES = 2000
+MAX_SHEET_ROWS = 200_000
+MAX_ZIP_EXPANSION = 300 * 1024 * 1024
+
+
+class ParseError(Exception):
+    pass
+
+
+@dataclass
+class Segment:
+    locator: str
+    text: str
+    heading: str = ""
+
+
+@dataclass
+class Table:
+    name: str            # z. B. "Noten" (Sheetname) oder Dateiname
+    columns: list[str]
+    rows: list[list]
+    origin: str          # z. B. "sheet:Noten!A1:F25"
+    header_row: int = 1
+    formulas: dict[str, str] = field(default_factory=dict)  # Zelle -> Formel
+
+
+@dataclass
+class Parsed:
+    kind: str
+    parser_name: str
+    parser_version: str
+    segments: list[Segment] = field(default_factory=list)
+    tables: list[Table] = field(default_factory=list)
+    title_hint: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    needs_review: bool = False
+
+
+# ---------------- Typerkennung über Inhalt ----------------
+def sniff_kind(data: bytes, filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    head = data[:16]
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        except zipfile.BadZipFile as exc:
+            raise ParseError("defektes ZIP/Office-Dokument") from exc
+        if any(n.startswith("xl/") for n in names):
+            return "xlsx"
+        if any(n.startswith("word/") for n in names):
+            return "docx"
+        if any(n.startswith("ppt/") for n in names):
+            return "pptx"
+        return "zip"
+    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return "ole"  # altes .xls/.doc – nicht unterstützt, Makrorisiko
+    if head.startswith(b"\x89PNG") or head[:3] == b"\xff\xd8\xff" or head[:4] in (b"II*\x00", b"MM\x00*") \
+            or head[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image"
+    if head[:4] in (b"OggS", b"fLaC", b"RIFF") or head[:3] == b"ID3" or head[4:8] == b"ftyp" \
+            or ext in (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac"):
+        return "audio"
+    if ext in (".csv", ".tsv"):
+        return "csv"
+    if ext in (".html", ".htm"):
+        return "html"
+    try:
+        data[:65536].decode("utf-8")
+        return "text"
+    except UnicodeDecodeError:
+        try:
+            data[:65536].decode("cp1252")
+            return "csv" if ext in (".csv", ".tsv") else "text"
+        except UnicodeDecodeError:
+            return "binary"
+
+
+def _decode(data: bytes) -> str:
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+# ---------------- Text / Markdown / HTML ----------------
+def _split_markdown(text: str) -> list[Segment]:
+    segs: list[Segment] = []
+    heading = ""
+    buf: list[str] = []
+    n = 0
+
+    def flush():
+        nonlocal n
+        body = "\n".join(buf).strip()
+        if body:
+            n += 1
+            segs.append(Segment(f"section:{heading or 'Anfang'}#{n}", body, heading))
+        buf.clear()
+
+    for line in text.splitlines():
+        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if m:
+            flush()
+            heading = m.group(2).strip()
+            continue
+        buf.append(line)
+        if sum(len(x) for x in buf) > 2400 and not line.strip():
+            flush()
+    flush()
+    return segs
+
+
+def parse_text(data: bytes, filename: str) -> Parsed:
+    text = _decode(data)
+    p = Parsed("text", "stan-text", "1", _split_markdown(text))
+    m = re.search(r"^#\s+(.+)$", text, re.M)
+    p.title_hint = m.group(1).strip() if m else None
+    return p
+
+
+def parse_html(data: bytes, filename: str) -> Parsed:
+    raw = _decode(data)
+    raw = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+    title = re.search(r"(?is)<title>(.*?)</title>", raw)
+    for lvl in range(1, 7):
+        raw = re.sub(rf"(?is)<h{lvl}[^>]*>(.*?)</h{lvl}>", lambda m: f"\n{'#' * lvl} {m.group(1)}\n", raw)
+    raw = re.sub(r"(?is)<(br|/p|/div|/li|/tr)[^>]*>", "\n", raw)
+    text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
+    text = re.sub(r"[ \t]+", " ", text)
+    p = Parsed("html", "stan-html", "1", _split_markdown(text))
+    p.title_hint = html.unescape(title.group(1)).strip() if title else None
+    return p
+
+
+# ---------------- PDF ----------------
+def parse_pdf(data: bytes, filename: str) -> Parsed:
+    import pymupdf
+
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as exc:
+        raise ParseError(f"PDF nicht lesbar: {exc}") from exc
+    if doc.needs_pass:
+        raise ParseError("PDF ist passwortgeschützt")
+    if doc.page_count > MAX_PDF_PAGES:
+        raise ParseError(f"PDF hat {doc.page_count} Seiten (Limit {MAX_PDF_PAGES})")
+    p = Parsed("pdf", "pymupdf", pymupdf.VersionBind)
+    empty_pages = 0
+    for i, page in enumerate(doc, start=1):
+        text = page.get_text("text").strip()
+        if len(text) < 20:
+            empty_pages += 1
+            ocr = _ocr_page(page)
+            if ocr:
+                p.segments.append(Segment(f"page:{i}", ocr, "OCR"))
+                p.needs_review = True
+            continue
+        # Tabellen der Seite zusätzlich strukturiert erfassen
+        try:
+            for t_i, tab in enumerate(page.find_tables().tables, start=1):
+                rows = tab.extract()
+                if rows and len(rows) > 1:
+                    cols = [str(c or f"spalte_{j+1}") for j, c in enumerate(rows[0])]
+                    p.tables.append(Table(f"Seite {i} Tabelle {t_i}", cols, rows[1:], f"page:{i}/table:{t_i}"))
+        except Exception:
+            pass
+        p.segments.append(Segment(f"page:{i}", text))
+    meta_title = (doc.metadata or {}).get("title")
+    p.title_hint = meta_title.strip() if meta_title else None
+    if empty_pages and empty_pages == doc.page_count and not p.segments:
+        p.warnings.append("Scan-PDF ohne Textlayer und ohne verfügbare OCR")
+        p.needs_review = True
+    elif empty_pages:
+        p.warnings.append(f"{empty_pages} Seite(n) ohne Textlayer")
+    return p
+
+
+def _ocr_page(page) -> str | None:
+    if not shutil.which("tesseract"):
+        return None
+    try:
+        import pytesseract
+        from PIL import Image
+        pix = page.get_pixmap(dpi=250)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+        return pytesseract.image_to_string(img, lang="deu+eng").strip() or None
+    except Exception:
+        return None
+
+
+# ---------------- DOCX / PPTX (ohne Zusatzpakete, ohne Makros) ----------------
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def _safe_zip(data: bytes) -> zipfile.ZipFile:
+    z = zipfile.ZipFile(io.BytesIO(data))
+    total = sum(i.file_size for i in z.infolist())
+    if total > MAX_ZIP_EXPANSION:
+        raise ParseError("Archiv expandiert zu stark (Zip-Bomb-Schutz)")
+    for i in z.infolist():
+        if i.filename.startswith("/") or ".." in i.filename.split("/"):
+            raise ParseError("Archiv enthält unzulässige Pfade")
+    return z
+
+
+def parse_docx(data: bytes, filename: str) -> Parsed:
+    z = _safe_zip(data)
+    root = ET.fromstring(z.read("word/document.xml"))
+    md_lines: list[str] = []
+    p = Parsed("docx", "stan-docx", "1")
+    t_count = 0
+    body = root.find(f"{W}body")
+    for el in (body if body is not None else []):
+        if el.tag == f"{W}p":
+            style = el.find(f"{W}pPr/{W}pStyle")
+            sval = style.get(f"{W}val", "") if style is not None else ""
+            text = "".join(t.text or "" for t in el.iter(f"{W}t")).strip()
+            if not text:
+                md_lines.append("")
+                continue
+            m = re.match(r"(?i)(heading|überschrift|title)\s*(\d?)", sval)
+            if m:
+                lvl = int(m.group(2) or 1)
+                md_lines.append(f"{'#' * min(lvl, 6)} {text}")
+                if p.title_hint is None:
+                    p.title_hint = text
+            else:
+                md_lines.append(text)
+        elif el.tag == f"{W}tbl":
+            t_count += 1
+            rows = []
+            for tr in el.iter(f"{W}tr"):
+                rows.append(["".join(t.text or "" for t in tc.iter(f"{W}t")).strip() for tc in tr.iter(f"{W}tc")])
+            if len(rows) > 1:
+                p.tables.append(Table(f"Tabelle {t_count}", rows[0], rows[1:], f"table:{t_count}"))
+                md_lines.append(f"[Tabelle {t_count}: {len(rows)-1} Zeilen, Spalten: {', '.join(rows[0])}]")
+    p.segments = _split_markdown("\n".join(md_lines))
+    return p
+
+
+def parse_pptx(data: bytes, filename: str) -> Parsed:
+    z = _safe_zip(data)
+    slides = sorted([n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)],
+                    key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[1]).group(1)))
+    p = Parsed("pptx", "stan-pptx", "1")
+    for n in slides:
+        num = int(re.search(r"slide(\d+)", n).group(1))
+        root = ET.fromstring(z.read(n))
+        paras = []
+        for para in root.iter(f"{A}p"):
+            t = "".join(x.text or "" for x in para.iter(f"{A}t")).strip()
+            if t:
+                paras.append(t)
+        if paras:
+            p.segments.append(Segment(f"slide:{num}", "\n".join(paras), paras[0][:80]))
+            if p.title_hint is None:
+                p.title_hint = paras[0][:120]
+    return p
+
+
+# ---------------- XLSX / CSV ----------------
+def _cell_value(v):
+    if isinstance(v, (_dt.datetime, _dt.date, _dt.time)):
+        return v.isoformat()
+    return v
+
+
+def _detect_header(rows: list[list]) -> int:
+    """Index der Kopfzeile: erste Zeile mit >=2 nichtleeren Textzellen innerhalb der ersten 15 Zeilen."""
+    for i, r in enumerate(rows[:15]):
+        texts = [c for c in r if isinstance(c, str) and c.strip()]
+        filled = [c for c in r if c not in (None, "")]
+        if len(texts) >= 2 and len(texts) >= 0.6 * len(filled):
+            return i
+    return 0
+
+
+def parse_xlsx(data: bytes, filename: str) -> Parsed:
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+
+    _safe_zip(data)
+    try:
+        wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+        wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+    except Exception as exc:
+        raise ParseError(f"Excel nicht lesbar: {exc}") from exc
+    p = Parsed("xlsx", "openpyxl", openpyxl.__version__)
+    for ws in wb_v.worksheets:
+        rows = []
+        for i, r in enumerate(ws.iter_rows(values_only=True)):
+            if i >= MAX_SHEET_ROWS:
+                p.warnings.append(f"Blatt {ws.title}: auf {MAX_SHEET_ROWS} Zeilen gekürzt")
+                break
+            rows.append([_cell_value(v) for v in r])
+        while rows and all(v in (None, "") for v in rows[-1]):
+            rows.pop()
+        if not rows:
+            continue
+        h = _detect_header(rows)
+        header = rows[h]
+        width = max(len(r) for r in rows)
+        cols = [str(header[j]).strip() if j < len(header) and header[j] not in (None, "") else f"spalte_{get_column_letter(j+1)}"
+                for j in range(width)]
+        body = [r + [None] * (width - len(r)) for r in rows[h + 1:] if any(v not in (None, "") for v in r)]
+        formulas: dict[str, str] = {}
+        ws_f = wb_f[ws.title]
+        for i, r in enumerate(ws_f.iter_rows(values_only=True)):
+            if i >= MAX_SHEET_ROWS:
+                break
+            for j, v in enumerate(r):
+                if isinstance(v, str) and v.startswith("="):
+                    formulas[f"{get_column_letter(j+1)}{i+1}"] = v
+        origin = f"sheet:{ws.title}!A{h+1}:{get_column_letter(width)}{len(rows)}"
+        p.tables.append(Table(ws.title, cols, body, origin, header_row=h + 1, formulas=formulas))
+        if h > 0:
+            pre = " | ".join(str(v) for r in rows[:h] for v in r if v not in (None, ""))
+            if pre:
+                p.segments.append(Segment(f"sheet:{ws.title}!A1", pre, ws.title))
+    if any(t.formulas for t in p.tables):
+        p.warnings.append("Formeln vorhanden: Werte stammen aus dem Excel-Cache und können veraltet sein")
+    return p
+
+
+def _parse_number(s: str):
+    t = s.strip().replace("\u00a0", "").replace(" ", "")
+    if not t:
+        return None
+    if re.fullmatch(r"-?\d{1,3}(\.\d{3})+(,\d+)?", t) or re.fullmatch(r"-?\d+,\d+", t):
+        t = t.replace(".", "").replace(",", ".")
+    try:
+        d = Decimal(t)
+        return int(d) if d == d.to_integral_value() and "." not in t else float(d)
+    except InvalidOperation:
+        return s
+
+
+def parse_csv(data: bytes, filename: str) -> Parsed:
+    text = _decode(data)
+    try:
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=";,\t|")
+    except csv.Error:
+        class dialect(csv.excel):  # noqa: N801 – lokale Variante, globales csv.excel bleibt unverändert
+            delimiter = ";" if text.count(";") > text.count(",") else ","
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not rows:
+        raise ParseError("leere CSV")
+    width = max(len(r) for r in rows)
+    header = [c.strip() or f"spalte_{j+1}" for j, c in enumerate(rows[0] + [""] * (width - len(rows[0])))]
+    body = [[_parse_number(c) for c in r + [""] * (width - len(r))] for r in rows[1:MAX_SHEET_ROWS]]
+    p = Parsed("csv", "stan-csv", "1")
+    p.tables.append(Table(Path(filename).stem, header, body, f"csv:A1:{len(rows)}"))
+    return p
+
+
+# ---------------- Bild / Audio ----------------
+def parse_image(data: bytes, filename: str) -> Parsed:
+    p = Parsed("image", "tesseract", "n/a", needs_review=True)
+    if not shutil.which("tesseract"):
+        p.warnings.append("Keine OCR installiert (apt install tesseract-ocr tesseract-ocr-deu; pip install stan[ocr])")
+        return p
+    try:
+        import pytesseract
+        from PIL import Image
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        if img.width * img.height > 80_000_000:
+            raise ParseError("Bild zu groß")
+        text = pytesseract.image_to_string(img, lang="deu+eng").strip()
+        p.parser_version = str(pytesseract.get_tesseract_version())
+        if text:
+            p.segments.append(Segment("image:ocr", text, "OCR"))
+        p.warnings.append("OCR-Text: Zahlen vor Verwendung prüfen")
+    except ParseError:
+        raise
+    except Exception as exc:
+        p.warnings.append(f"OCR fehlgeschlagen: {exc}")
+    return p
+
+
+def parse_audio(data: bytes, filename: str, tmp_dir: Path | None = None) -> Parsed:
+    p = Parsed("audio", "faster-whisper", "n/a")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        p.warnings.append("Keine lokale Transkription installiert (pip install stan[stt])")
+        p.needs_review = True
+        return p
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix or ".audio", dir=tmp_dir) as fh:
+        fh.write(data)
+        fh.flush()
+        model = WhisperModel("small", device="cpu", compute_type="int8")
+        segments, info = model.transcribe(fh.name, vad_filter=True)
+        for s in segments:
+            mm, ss = divmod(int(s.start), 60)
+            p.segments.append(Segment(f"time:{mm:02d}:{ss:02d}", s.text.strip()))
+        p.parser_version = f"small/{info.language}"
+    return p
+
+
+PARSERS = {
+    "text": parse_text, "html": parse_html, "pdf": parse_pdf, "docx": parse_docx, "pptx": parse_pptx,
+    "xlsx": parse_xlsx, "csv": parse_csv, "image": parse_image, "audio": parse_audio,
+}
+
+
+def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
+    kind = kind or sniff_kind(data, filename)
+    if kind == "ole":
+        raise ParseError("Altes Office-Format (.xls/.doc) wird aus Sicherheitsgründen nicht geöffnet – bitte als .xlsx/.docx speichern")
+    fn = PARSERS.get(kind)
+    if not fn:
+        raise ParseError(f"Format nicht unterstützt: {kind}")
+    return fn(data, filename)

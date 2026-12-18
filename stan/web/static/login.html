@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STAN – Anmeldung</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#101418;color:#e8eaed;display:grid;place-items:center;height:100vh;margin:0}
+  form{background:#1a2027;padding:2rem;border-radius:12px;min-width:280px;display:grid;gap:.8rem}
+  input,button{font:inherit;padding:.6rem .8rem;border-radius:8px;border:1px solid #333c46;background:#0f1317;color:inherit}
+  button{background:#2f6fde;border:none;cursor:pointer}
+  .err{color:#ff8a80;display:none}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h2 style="margin:0">STAN</h2>
+  <input type="password" name="password" placeholder="Passwort" autofocus required>
+  <button type="submit">Anmelden</button>
+  <div class="err" id="err">Passwort falsch.</div>
+</form>
+<script>if(location.search.includes("fehler"))document.getElementById("err").style.display="block"</script>
+</body>
+</html>

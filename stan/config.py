@@ -1,0 +1,215 @@
+"""Systemkonfiguration.
+
+Die Konfigurationsdatei liegt bewusst AUSSERHALB von ROOT (Standard: ~/.config/stan/stan.yaml),
+damit der Agent sie nicht über seine eigenen Dateioperationen verändern kann. Secrets liegen in
+~/.config/stan/secrets.env (Rechte 0600) und werden nie in Prompts, Knowledge oder Logs geschrieben.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .util import read_yaml
+
+CONFIG_ENV = "STAN_CONFIG"
+DEFAULT_CONFIG = Path.home() / ".config" / "stan" / "stan.yaml"
+
+
+@dataclass
+class LLMConfig:
+    # OpenAI-kompatibler llama-server (llama.cpp). Ein generatives Modell zur Zeit.
+    base_url: str = "http://127.0.0.1:8080"
+    model_id: str = "local_default"
+    # Kontext, den der Server mit -c bereitstellt (pro Slot). Broker plant darunter.
+    context_tokens: int = 16384
+    # Reserve für die Antwort.
+    max_answer_tokens: int = 1024
+    temperature: float = 0.4
+    request_timeout_s: float = 600.0
+    # Qwen3 & Co: Thinking-Modus erzeugt auf CPU minutenlange Gedankenschleifen. Standard aus.
+    disable_thinking: bool = True
+    # Anzahl Slots des Servers (--parallel). Jede Konversation bekommt einen festen Slot für Prompt-Cache.
+    slots: int = 2
+
+
+@dataclass
+class EmbedConfig:
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:8081"
+    model_id: str = "embedding"
+    query_prefix: str = "query: "
+    doc_prefix: str = "passage: "
+    batch_size: int = 16
+
+
+@dataclass
+class AgentConfig:
+    max_steps: int = 5
+    turn_timeout_s: float = 900.0
+    history_tokens: int = 3000
+    context_tokens: int = 5000
+    tool_result_tokens: int = 1500
+
+
+@dataclass
+class WhatsAppConfig:
+    enabled: bool = False
+    sidecar_url: str = "http://127.0.0.1:8790"
+    # E.164 ohne + (z. B. 491701234567). Nur diese Nummer ist Owner.
+    owner_numbers: list[str] = field(default_factory=list)
+    # Weitere erlaubte Absender -> person_id (Shared-Scope). Alle anderen werden ignoriert.
+    shared_contacts: dict[str, str] = field(default_factory=dict)
+    allow_groups: list[str] = field(default_factory=list)
+    max_media_mb: int = 40
+    # Tägliches Briefing per WhatsApp an Owner (ausdrückliche Ausnahme, Standard aus)
+    daily_briefing: bool = False
+    briefing_hour: int = 7
+
+
+@dataclass
+class WebConfig:
+    host: str = "127.0.0.1"
+    port: int = 8770
+    # pbkdf2-Hash des Owner-Passworts; mit `stan passwd` setzen.
+    password_hash: str | None = None
+    session_hours: int = 12
+
+
+@dataclass
+class BackupConfig:
+    enabled: bool = False
+    repo: str | None = None  # z. B. /mnt/stan-backup/borg
+    mount: str | None = None  # erwarteter Mountpunkt
+    device_uuid: str | None = None  # erwartete Filesystem-UUID des Backupmediums
+    keep_daily: int = 30
+    keep_weekly: int = 12
+    keep_monthly: int = -1  # -1 = unbegrenzt
+
+
+@dataclass
+class ResourceConfig:
+    heavy_min_mem_pct: float = 20.0
+    pause_mem_pct: float = 10.0
+    disk_warn_pct: float = 15.0
+    disk_block_pct: float = 10.0
+    max_attempts: int = 3
+
+
+@dataclass
+class Config:
+    root: Path
+    config_path: Path
+    owner_name: str = "Owner"
+    timezone: str = "Europe/Berlin"
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    embed: EmbedConfig = field(default_factory=EmbedConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    whatsapp: WhatsAppConfig = field(default_factory=WhatsAppConfig)
+    web: WebConfig = field(default_factory=WebConfig)
+    backup: BackupConfig = field(default_factory=BackupConfig)
+    resources: ResourceConfig = field(default_factory=ResourceConfig)
+    secrets: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def secrets_path(self) -> Path:
+        return self.config_path.parent / "secrets.env"
+
+
+def _merge(dc_cls, data: dict[str, Any] | None):
+    data = data or {}
+    known = {f for f in dc_cls.__dataclass_fields__}
+    return dc_cls(**{k: v for k, v in data.items() if k in known})
+
+
+def _read_secrets(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def load_config(path: str | Path | None = None, root_override: str | Path | None = None) -> Config:
+    cfg_path = Path(path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG).expanduser()
+    data = read_yaml(cfg_path, {}) or {}
+    root = Path(root_override or os.environ.get("STAN_ROOT") or data.get("root") or Path.home() / "stan-data")
+    cfg = Config(
+        root=root.expanduser().resolve(),
+        config_path=cfg_path,
+        owner_name=data.get("owner_name", "Owner"),
+        timezone=data.get("timezone", "Europe/Berlin"),
+        llm=_merge(LLMConfig, data.get("llm")),
+        embed=_merge(EmbedConfig, data.get("embed")),
+        agent=_merge(AgentConfig, data.get("agent")),
+        whatsapp=_merge(WhatsAppConfig, data.get("whatsapp")),
+        web=_merge(WebConfig, data.get("web")),
+        backup=_merge(BackupConfig, data.get("backup")),
+        resources=_merge(ResourceConfig, data.get("resources")),
+    )
+    cfg.secrets = _read_secrets(cfg.secrets_path)
+    return cfg
+
+
+DEFAULT_CONFIG_YAML = """\
+# STAN Systemkonfiguration. Liegt außerhalb von ROOT und ist für den Agenten nicht beschreibbar.
+root: ~/stan-data
+owner_name: Owner
+timezone: Europe/Berlin
+
+llm:
+  base_url: http://127.0.0.1:8080
+  model_id: local_default
+  context_tokens: 16384
+  max_answer_tokens: 1024
+  temperature: 0.4
+  disable_thinking: true
+  slots: 2
+
+embed:
+  enabled: false
+  base_url: http://127.0.0.1:8081
+  query_prefix: "query: "
+  doc_prefix: "passage: "
+
+agent:
+  max_steps: 5
+  turn_timeout_s: 900
+  history_tokens: 3000
+  context_tokens: 5000
+  tool_result_tokens: 1500
+
+whatsapp:
+  enabled: false
+  sidecar_url: http://127.0.0.1:8790
+  owner_numbers: []        # z. B. ["491701234567"]
+  shared_contacts: {}      # "4915112345678": person_anna
+  allow_groups: []
+  max_media_mb: 40
+  daily_briefing: false   # true = Briefing morgens per WhatsApp an dich
+  briefing_hour: 7
+
+web:
+  host: 127.0.0.1
+  port: 8770
+  password_hash: null      # mit `stan passwd` setzen
+
+backup:
+  enabled: false
+  repo: null               # z. B. /mnt/stan-backup/borg
+  mount: null              # z. B. /mnt/stan-backup
+  device_uuid: null        # aus `lsblk -o NAME,UUID`
+
+resources:
+  heavy_min_mem_pct: 20
+  pause_mem_pct: 10
+  disk_warn_pct: 15
+  disk_block_pct: 10
+"""

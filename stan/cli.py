@@ -1,0 +1,433 @@
+"""Kommandozeile `stan`."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import logging
+import os
+import secrets
+import statistics
+import sys
+import time
+from pathlib import Path
+
+from .config import DEFAULT_CONFIG, DEFAULT_CONFIG_YAML, load_config
+
+
+def _app(args, **kw):
+    from .app import App
+    return App.from_config(args.config, args.root, **kw)
+
+
+def cmd_init(args) -> int:
+    cfg_path = Path(args.config or os.environ.get("STAN_CONFIG") or DEFAULT_CONFIG).expanduser()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_path.parent, 0o700)
+    if not cfg_path.exists():
+        text = DEFAULT_CONFIG_YAML
+        if args.root:
+            text = text.replace("root: ~/stan-data", f"root: {args.root}")
+        cfg_path.write_text(text, encoding="utf-8")
+        print(f"Konfiguration angelegt: {cfg_path}")
+    sec = cfg_path.parent / "secrets.env"
+    existing = sec.read_text(encoding="utf-8") if sec.exists() else ""
+    lines = []
+    for key in ("STAN_WEB_SECRET", "STAN_SIDECAR_TOKEN"):
+        if f"{key}=" not in existing:
+            lines.append(f"{key}={secrets.token_urlsafe(32)}")
+    if lines:
+        with open(sec, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        print(f"Secrets ergänzt: {sec}")
+    os.chmod(sec, 0o600)
+    cfg = load_config(cfg_path, args.root)
+    from .bootstrap import init_root
+    created = init_root(cfg.root)
+    print(f"ROOT: {cfg.root} ({len(created)} Dateien neu angelegt, bestehende unverändert)")
+    print("Nächste Schritte: `stan passwd`, llama-server starten (deploy/), `stan doctor`, `stan serve`.")
+    return 0
+
+
+def cmd_passwd(args) -> int:
+    from .web.auth import hash_password
+    import re
+    cfg = load_config(args.config, args.root)
+    pw = getpass.getpass("Neues Web-Passwort: ")
+    if len(pw) < 10:
+        print("Mindestens 10 Zeichen.")
+        return 1
+    if pw != getpass.getpass("Wiederholen: "):
+        print("Stimmt nicht überein.")
+        return 1
+    h = hash_password(pw)
+    text = cfg.config_path.read_text(encoding="utf-8")
+    if re.search(r"(?m)^\s*password_hash:.*$", text):
+        text = re.sub(r"(?m)^(\s*)password_hash:.*$", lambda m: f"{m.group(1)}password_hash: \"{h}\"", text, count=1)
+    else:
+        text += f"\nweb:\n  password_hash: \"{h}\"\n"
+    cfg.config_path.write_text(text, encoding="utf-8")
+    print("Passwort gesetzt.")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    import uvicorn
+    from .services.worker import Worker
+    from .web.server import create_app
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    app = _app(args)
+    if app.cfg.whatsapp.enabled:
+        from .channels.whatsapp import WhatsAppChannel
+        app.channels.register("whatsapp", WhatsAppChannel(app))
+    worker = Worker(app)
+    worker.start()
+    api = create_app(app, worker)
+    host = args.host or app.cfg.web.host
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        logging.warning("Web-UI lauscht auf %s – nur in vertrauenswürdigem Netz verwenden!", host)
+    try:
+        uvicorn.run(api, host=host, port=args.port or app.cfg.web.port, log_level="warning")
+    finally:
+        worker.stop()
+    return 0
+
+
+def cmd_chat(args) -> int:
+    app = _app(args)
+    conv = app.sessions.get_or_create("cli", getpass.getuser(), "owner", "owner")
+    print("STAN-Chat (Ctrl-D zum Beenden, /hilfe für Befehle). Dateien: @/pfad/zur/datei.pdf Frage …")
+    while True:
+        try:
+            line = input("\nDu> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        attachments, words = [], []
+        for w in line.split():
+            if w.startswith("@") and Path(w[1:]).expanduser().is_file():
+                p = Path(w[1:]).expanduser()
+                attachments.append((p.name, p.read_bytes()))
+            else:
+                words.append(w)
+        print("STAN> ", end="", flush=True)
+        streamed = []
+        reply = app.agent.handle(conv, " ".join(words), attachments,
+                                 on_token=lambda t: (streamed.append(t), print(t, end="", flush=True)))
+        if not streamed or reply.text.strip() != "".join(streamed).strip():
+            if streamed:
+                print()
+            print(reply.text)
+        if reply.stats:
+            print(f"\n  [{reply.stats}; {len(reply.steps)} Werkzeugschritte]")
+
+
+def cmd_ask(args) -> int:
+    app = _app(args)
+    conv = app.sessions.get_or_create("cli", f"ask-{getpass.getuser()}", "owner", "owner")
+    if args.fresh:
+        app.sessions.reset(conv.conv_id)
+    atts = [(Path(f).name, Path(f).read_bytes()) for f in args.file or []]
+    reply = app.agent.handle(conv, " ".join(args.text), atts)
+    print(reply.text)
+    if reply.stats:
+        print(f"[{reply.stats}]", file=sys.stderr)
+    return 0
+
+
+def cmd_import(args) -> int:
+    app = _app(args)
+    rc = 0
+    for f in args.files:
+        p = Path(f).expanduser()
+        q = app.documents.receive(args.scope, p.name, p.read_bytes(), {"channel": "cli", "path": str(p)})
+        res = app.executor.run("document.ingest", {"quarantine_ref": q, **({"aliases": [args.alias]} if args.alias else {})},
+                               scope=args.scope, role="owner")
+        if res.ok:
+            d = res.data
+            print(f"{p.name}: [{d['document_id']}] {d['title']} status={d['status']} tabellen={d['dataset_ids']}"
+                  + (" (Duplikat)" if d["duplicate"] else "") + (f" ersetzt {d['supersedes']}" if d.get("supersedes") else ""))
+        else:
+            print(f"{p.name}: {res.status} {res.message}")
+            rc = 1
+    return rc
+
+
+def cmd_docs(args) -> int:
+    app = _app(args)
+    for m in app.documents.list(args.scope, include_superseded=args.all):
+        print(app.documents.catalog_line(m) + (f"  [ersetzt durch {m['superseded_by']}]" if m.get("superseded_by") else ""))
+    return 0
+
+
+def cmd_search(args) -> int:
+    app = _app(args)
+    for h in app.search(args.scope).search(" ".join(args.query), k=args.k):
+        print(f"[{h.cite()}] ({h.source_type}, {h.score:.3f}) {h.title}\n    {h.text[:200].replace(chr(10), ' ')}")
+    return 0
+
+
+def cmd_sql(args) -> int:
+    app = _app(args)
+    res = app.tables.query(args.scope, [args.dataset], args.sql)
+    print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_status(args) -> int:
+    from .services.cockpit import status_text, write_status_file
+    app = _app(args)
+    print(status_text(app))
+    if args.write:
+        write_status_file(app)
+    return 0
+
+
+def cmd_approvals(args) -> int:
+    app = _app(args)
+    if args.code:
+        a = app.approvals.by_code(args.code)
+        if not a:
+            print("Kein offener Code.")
+            return 1
+        print(f"{a.summary}\n{a.preview}")
+        if not args.yes and input("Freigeben? [j/N] ").strip().lower() not in ("j", "ja", "y"):
+            app.approvals.decide(a.approval_id, approve=False, actor_id=f"cli:{getpass.getuser()}", channel="cli_local")
+            print("Abgelehnt.")
+            return 0
+        a = app.approvals.decide(a.approval_id, approve=True, actor_id=f"cli:{getpass.getuser()}", channel="cli_local")
+        p = a.payload
+        res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=a.approval_id)
+        print(res.status, res.message, res.data or "")
+        return 0
+    for a in app.approvals.pending():
+        print(f"[{a.short_code}] {a.summary} (bis {a.expires_at})\n{a.preview}\n")
+    return 0
+
+
+def cmd_stop(args) -> int:
+    app = _app(args)
+    app.executor.run("stop.set", {"reason": " ".join(args.reason) or "CLI", "actor": "cli"}, role="owner")
+    print("STOP aktiv.")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    app = _app(args)
+    app.executor.run("stop.clear", {}, role="owner")
+    print("STOP aufgehoben.")
+    return 0
+
+
+def cmd_reindex(args) -> int:
+    app = _app(args)
+    print(app.executor.run("search.rebuild", {}, scope=args.scope, role="owner").data)
+    return 0
+
+
+def cmd_compile(args) -> int:
+    from .documents.compiler import compile_document
+    app = _app(args)
+    print(compile_document(app, args.scope, args.document_id.upper()))
+    return 0
+
+
+def cmd_worker(args) -> int:
+    from .services.worker import Worker
+    app = _app(args)
+    w = Worker(app)
+    for _ in range(args.ticks):
+        w.tick()
+    print(app.ledger.counts())
+    return 0
+
+
+def cmd_backup(args) -> int:
+    from .services import backup
+    app = _app(args)
+    try:
+        if args.action == "check":
+            print("Backupziel ok:", backup.check_target(app))
+        elif args.action == "run":
+            res = app.executor.run("backup.run", {}, role="owner")
+            print(res.status, res.message, json.dumps(res.data, ensure_ascii=False, indent=2) if res.data else "")
+        elif args.action == "restore-test":
+            print(backup.restore_test(app, args.target))
+    except backup.BackupError as exc:
+        print("Fehler:", exc)
+        return 1
+    return 0
+
+
+def cmd_briefing(args) -> int:
+    from .services.briefing import build_briefing
+    print(build_briefing(_app(args)))
+    return 0
+
+
+def cmd_reflection(args) -> int:
+    from .services.reflection import write_reflection
+    print("Bericht:", write_reflection(_app(args)))
+    return 0
+
+
+QUESTIONS = [
+    ("name", "Wie soll STAN dich nennen?"),
+    ("current_situation", "Aktuelle Situation in 1–2 Sätzen (Studium/Job/Wohnort …)?"),
+    ("goals", "Deine wichtigsten Ziele (mit ; trennen)?"),
+    ("communication_style", "Wie soll STAN kommunizieren (z. B. direkt, knapp, Du-Form)?"),
+    ("decision_principles", "Entscheidungsprinzipien (mit ; trennen, optional)?"),
+]
+
+
+def cmd_identity(args) -> int:
+    app = _app(args)
+    print("Identität aufbauen. Leer lassen = überspringen. Nur was du hier eingibst, wird gespeichert.")
+    for key, q in QUESTIONS:
+        ans = input(f"{q}\n> ").strip()
+        if not ans:
+            continue
+        val = [x.strip() for x in ans.split(";") if x.strip()] if key in ("goals", "decision_principles") else ans
+        res = app.executor.run("identity.set", {"key": key, "value": val}, role="owner")
+        print("  gespeichert" if res.ok else f"  {res.message}")
+    app.executor.run("identity.set", {"key": "status", "value": "confirmed"}, role="owner")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    import shutil
+    app = _app(args)
+    ok = True
+    print(f"Konfiguration: {app.cfg.config_path} {'✓' if app.cfg.config_path.exists() else '✗ fehlt (stan init)'}")
+    print(f"ROOT: {app.cfg.root}")
+    h = app.llm.health()
+    print(f"llama-server {app.cfg.llm.base_url}: {'✓' if h.get('ok') else '✗'} {h.get('status')} n_ctx={h.get('n_ctx')}")
+    ok &= bool(h.get("ok"))
+    if h.get("n_ctx") and h["n_ctx"] < app.cfg.agent.history_tokens + app.cfg.agent.context_tokens + app.cfg.llm.max_answer_tokens + 2000:
+        print("  ⚠ Kontext pro Slot klein für die eingestellten Budgets (agent.* / llm.context_tokens prüfen)")
+    if app.cfg.embed.enabled:
+        print(f"Embedding-Server: {'✓' if app.embedder.health() else '✗'}")
+    print(f"Web-Passwort: {'✓' if app.cfg.web.password_hash else '✗ (stan passwd)'}")
+    print(f"Secrets: {'✓' if app.cfg.secrets.get('STAN_WEB_SECRET') else '✗ (stan init)'}")
+    for tool, why in (("tesseract", "OCR für Scans/Bilder"), ("borg", "Backup"), ("node", "WhatsApp-Sidecar")):
+        print(f"{tool}: {'✓' if shutil.which(tool) else '– nicht installiert'} ({why})")
+    print(f"Audit-Kette: {'✓' if app.audit.verify_chain()[0] else '✗ gebrochen'}")
+    print(f"STOP: {'AKTIV' if app.stop.active() else 'aus'}")
+    return 0 if ok else 1
+
+
+BENCH_CASES = [
+    ("gruß", "Hallo, wie geht's?"),
+    ("kurz", "kurz: Was ist ein Kapitalwert?"),
+    ("rechnen", "Berechne den NPV bei 5 % für -1000, 300, 400, 500."),
+]
+
+
+def cmd_bench(args) -> int:
+    """Benchmark nach Blueprint §9.2: Wiederholungen, warm/kalt getrennt, Median und langsamster Lauf."""
+    app = _app(args)
+    results = {}
+    for name, prompt in BENCH_CASES:
+        runs = []
+        for i in range(args.runs):
+            conv = app.sessions.get_or_create("cli", f"bench-{name}-{i}", "owner", "owner")
+            app.sessions.reset(conv.conv_id)
+            t0 = time.monotonic()
+            reply = app.agent.handle(conv, prompt)
+            dt = time.monotonic() - t0
+            last = app.llm.last
+            runs.append({"s": round(dt, 2), "prompt": last.prompt_tokens if last else None,
+                         "cached": last.cached_tokens if last else None, "gen": last.completion_tokens if last else None,
+                         "steps": len(reply.steps)})
+            print(f"{name} #{i + 1}: {dt:.1f}s {reply.stats}")
+        secs = [r["s"] for r in runs]
+        results[name] = {"median_s": statistics.median(secs), "max_s": max(secs), "runs": runs}
+    out = app.layout.root / "implementation" / "reports" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out.write_text(json.dumps({"model": app.cfg.llm.model_id, "llm": app.llm.health(), "results": results},
+                              ensure_ascii=False, indent=2))
+    print(f"Bericht: {out}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="stan", description="STAN – persönliches lokales Assistenzsystem")
+    p.add_argument("--config", help="Pfad zu stan.yaml (Standard ~/.config/stan/stan.yaml)")
+    p.add_argument("--root", help="ROOT-Verzeichnis überschreiben")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="Konfiguration, Secrets und ROOT anlegen").set_defaults(fn=cmd_init)
+    sub.add_parser("passwd", help="Web-Passwort setzen").set_defaults(fn=cmd_passwd)
+    s = sub.add_parser("serve", help="Web-UI, WhatsApp-Endpunkt und Hintergrunddienste starten")
+    s.add_argument("--host")
+    s.add_argument("--port", type=int)
+    s.set_defaults(fn=cmd_serve)
+    sub.add_parser("chat", help="Interaktiver Chat im Terminal").set_defaults(fn=cmd_chat)
+    s = sub.add_parser("ask", help="Einzelne Frage")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--file", "-f", action="append")
+    s.add_argument("--fresh", action="store_true")
+    s.set_defaults(fn=cmd_ask)
+    for name, fn, h in (("import", cmd_import, "Dateien importieren"),):
+        s = sub.add_parser(name, help=h)
+        s.add_argument("files", nargs="+")
+        s.add_argument("--scope", default="owner")
+        s.add_argument("--alias")
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("docs", help="Dokumente auflisten")
+    s.add_argument("--scope", default="owner")
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_docs)
+    s = sub.add_parser("search", help="Suchen")
+    s.add_argument("query", nargs="+")
+    s.add_argument("--scope", default="owner")
+    s.add_argument("-k", type=int, default=8)
+    s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("sql", help="Read-only SQL auf eine Tabelle (z. B. stan sql T2 'SELECT * FROM t2_noten')")
+    s.add_argument("dataset")
+    s.add_argument("sql")
+    s.add_argument("--scope", default="owner")
+    s.set_defaults(fn=cmd_sql)
+    s = sub.add_parser("status", help="System-Cockpit")
+    s.add_argument("--write", action="store_true")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("approvals", help="Offene Freigaben anzeigen/entscheiden")
+    s.add_argument("code", nargs="?")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=cmd_approvals)
+    s = sub.add_parser("stop", help="STOP setzen")
+    s.add_argument("reason", nargs="*")
+    s.set_defaults(fn=cmd_stop)
+    sub.add_parser("resume", help="STOP aufheben").set_defaults(fn=cmd_resume)
+    s = sub.add_parser("reindex", help="Suchindex neu aufbauen")
+    s.add_argument("--scope", default="owner")
+    s.set_defaults(fn=cmd_reindex)
+    s = sub.add_parser("compile", help="Knowledge für ein Dokument jetzt kompilieren")
+    s.add_argument("document_id")
+    s.add_argument("--scope", default="owner")
+    s.set_defaults(fn=cmd_compile)
+    s = sub.add_parser("worker", help="Hintergrund-Tasks im Vordergrund abarbeiten")
+    s.add_argument("--ticks", type=int, default=10)
+    s.set_defaults(fn=cmd_worker)
+    s = sub.add_parser("backup", help="Backup: check | run | restore-test ZIEL")
+    s.add_argument("action", choices=["check", "run", "restore-test"])
+    s.add_argument("target", nargs="?")
+    s.set_defaults(fn=cmd_backup)
+    sub.add_parser("briefing", help="Open-Loop-Briefing anzeigen").set_defaults(fn=cmd_briefing)
+    sub.add_parser("reflection", help="Monatsreflexion schreiben").set_defaults(fn=cmd_reflection)
+    sub.add_parser("identity", help="Identität im Frage-Antwort-Verfahren aufbauen").set_defaults(fn=cmd_identity)
+    sub.add_parser("doctor", help="Installation prüfen").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("bench", help="LLM-/Agenten-Benchmark")
+    s.add_argument("--runs", type=int, default=3)
+    s.set_defaults(fn=cmd_bench)
+
+    args = p.parse_args(argv)
+    if args.cmd not in ("serve",):
+        logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    return args.fn(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

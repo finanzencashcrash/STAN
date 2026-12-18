@@ -1,0 +1,203 @@
+"""Kontrollierter Executor (Blueprint §6.4, §8.2).
+
+Jede schreibende Wirkung läuft über eine registrierte Operation mit festem Namen, JSON-Schema für
+Argumente, erlaubten Rollen und Freigabepflicht. Ablauf:
+
+  STOP-Prüfung -> Schema -> Rolle/Scope -> Freigabe (Revision + Hash + Zielzustand, atomarer Claim)
+  -> Fencing -> durable Intent + Audit -> Ausführung -> Ergebnis + Audit
+
+Es gibt keine Operation "führe Shell/Python aus". Argumente werden nie zu Shellstrings.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import jsonschema
+
+from ..util import iso, new_id, payload_hash
+from .approvals import Approval, ApprovalError
+from .audit import AuditError
+from .ledger import Lease, LeaseLost
+
+ROLES = {"owner", "runtime", "shared", "maintenance", "system"}
+
+
+class OperationError(Exception):
+    """Fachlicher Fehler: Operation wurde nicht ausgeführt, kein Seiteneffekt."""
+
+
+class ExternalUncertain(Exception):
+    """Externe Wirkung unklar (z. B. Timeout nach Senden) -> outcome_unknown, kein Auto-Retry."""
+
+
+@dataclass
+class OpResult:
+    data: Any = None
+    target_ref: str | None = None
+    after_hash: str | None = None
+
+
+@dataclass
+class Operation:
+    name: str
+    args_schema: dict
+    run: Callable[[Any, dict, str], OpResult]
+    roles: set[str] = field(default_factory=lambda: {"owner", "runtime"})
+    # "never" | "always" | Callable(app, args, scope, role) -> bool
+    approval: Any = "never"
+    external: bool = False
+    allowed_during_stop: bool = False
+    describe: Callable[[Any, dict, str], tuple[str, str]] | None = None
+    # liefert (target_ref, sha256 des aktuellen Zielzustands oder None)
+    target_state: Callable[[Any, dict, str], tuple[str | None, str | None]] | None = None
+    side_effects: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExecResult:
+    status: str  # done | approval_required | blocked | failed | outcome_unknown
+    data: Any = None
+    message: str = ""
+    approval: Approval | None = None
+    execution_id: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "done"
+
+
+class Executor:
+    def __init__(self, app):
+        self.app = app
+        self.ops: dict[str, Operation] = {}
+
+    def register(self, op: Operation) -> None:
+        jsonschema.Draft202012Validator.check_schema(op.args_schema)
+        if op.name in self.ops:
+            raise ValueError(f"Operation doppelt registriert: {op.name}")
+        self.ops[op.name] = op
+
+    def needs_approval(self, op: Operation, args: dict, scope: str, role: str) -> bool:
+        if role == "owner" and op.approval != "always":
+            return False
+        if op.approval == "never":
+            return False
+        if op.approval == "always":
+            return True
+        return bool(op.approval(self.app, args, scope, role))
+
+    def run(self, name: str, args: dict, *, scope: str = "owner", role: str = "runtime",
+            task_id: str | None = None, approval_id: str | None = None, lease: Lease | None = None) -> ExecResult:
+        app = self.app
+        op = self.ops.get(name)
+        if not op:
+            return ExecResult("blocked", message=f"unbekannte Operation {name}")
+        if role not in op.roles:
+            return ExecResult("blocked", message=f"Rolle {role} darf {name} nicht ausführen")
+        if role == "shared" and scope == "owner":
+            return ExecResult("blocked", message="Shared-Rolle hat keinen Owner-Scope")
+        if app.stop.active() and not op.allowed_during_stop:
+            return ExecResult("blocked", message="STOP aktiv – keine neuen Mutationen")
+        try:
+            jsonschema.validate(args, op.args_schema)
+        except jsonschema.ValidationError as exc:
+            return ExecResult("blocked", message=f"Argumente ungültig: {exc.message}")
+
+        target_ref, before = (op.target_state(app, args, scope) if op.target_state else (None, None))
+
+        if approval_id is None and self.needs_approval(op, args, scope, role):
+            summary, preview = (op.describe(app, args, scope) if op.describe
+                                else (name, json.dumps(args, ensure_ascii=False, indent=2)))
+            appr = app.approvals.request(operation=name, args=args, scope=scope, summary=summary, preview=preview,
+                                         target_state_sha256=before)
+            return ExecResult("approval_required", approval=appr,
+                              message=f"Freigabe nötig: {summary} (Code {appr.short_code})")
+
+        execution_id = new_id("exe")
+        if approval_id is not None:
+            try:
+                app.approvals.claim(approval_id, operation=name, args=args, scope=scope, execution_id=execution_id,
+                                    current_target_sha256=before)
+            except ApprovalError as exc:
+                return ExecResult("blocked", message=str(exc))
+        if lease is not None:
+            try:
+                app.ledger.check_fence(lease)
+            except LeaseLost as exc:
+                return ExecResult("blocked", message=str(exc))
+
+        # durable Intent vor der Mutation
+        now = iso()
+        try:
+            with app.db.tx() as c:
+                c.execute("INSERT INTO executions(execution_id, task_id, operation, scope, args_sha256, args_json, target_ref, "
+                          "expected_before_sha256, approval_id, fencing_token, state, code_version, created_at, "
+                          "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (execution_id, task_id, name, scope, payload_hash(args),
+                           json.dumps(args, ensure_ascii=False, default=str), target_ref, before, approval_id,
+                           lease.fencing_token if lease else None, "intent", app.code_version, now, now))
+            app.audit.write(actor_role=role, operation=name, scope=scope, status="intent", task_id=task_id,
+                            execution_id=execution_id, target_ref=target_ref, before_hash=before,
+                            approval_ref=approval_id)
+        except AuditError as exc:
+            self._set_state(execution_id, "failed", f"audit: {exc}")
+            return ExecResult("blocked", message="Audit nicht möglich – Aktion blockiert")
+
+        try:
+            res = op.run(app, args, scope)
+        except OperationError as exc:
+            self._set_state(execution_id, "failed", str(exc))
+            self._audit_safe(role, name, scope, "failed", task_id, execution_id, target_ref, before, None,
+                             approval_id, "OperationError")
+            return ExecResult("failed", message=str(exc), execution_id=execution_id)
+        except ExternalUncertain as exc:
+            self._set_state(execution_id, "outcome_unknown", str(exc))
+            self._audit_safe(role, name, scope, "outcome_unknown", task_id, execution_id, target_ref, before, None,
+                             approval_id, "ExternalUncertain")
+            return ExecResult("outcome_unknown", message=f"Ergebnis unklar: {exc}", execution_id=execution_id)
+        except Exception as exc:
+            state = "outcome_unknown" if op.external else "failed"
+            self._set_state(execution_id, state, f"{type(exc).__name__}: {exc}")
+            self._audit_safe(role, name, scope, state, task_id, execution_id, target_ref, before, None,
+                             approval_id, type(exc).__name__)
+            return ExecResult(state, message=f"{type(exc).__name__}: {exc}", execution_id=execution_id)
+
+        self._set_state(execution_id, "committed", None, res.after_hash)
+        ok = self._audit_safe(role, name, scope, "committed", task_id, execution_id, res.target_ref or target_ref,
+                              before, res.after_hash, approval_id, None)
+        if not ok:
+            return ExecResult("outcome_unknown", data=res.data, execution_id=execution_id,
+                              message="ausgeführt, aber Audit fehlgeschlagen – Incident")
+        return ExecResult("done", data=res.data, execution_id=execution_id)
+
+    def _set_state(self, execution_id: str, state: str, error: str | None, after: str | None = None) -> None:
+        with self.app.db.tx() as c:
+            c.execute("UPDATE executions SET state=?, error=?, after_sha256=COALESCE(?, after_sha256), updated_at=? "
+                      "WHERE execution_id=?", (state, error, after, iso(), execution_id))
+
+    def _audit_safe(self, role, name, scope, status, task_id, execution_id, target_ref, before, after, approval_id,
+                    error_class) -> bool:
+        try:
+            self.app.audit.write(actor_role=role, operation=name, scope=scope, status=status, task_id=task_id,
+                                 execution_id=execution_id, target_ref=target_ref, before_hash=before,
+                                 after_hash=after, approval_ref=approval_id, error_class=error_class)
+            return True
+        except AuditError:
+            return False
+
+    def capabilities(self) -> list[dict]:
+        """Capability-Registry (Blueprint E04) aus den registrierten Operationen."""
+        out = []
+        for op in self.ops.values():
+            out.append({
+                "id": op.name, "version": self.app.code_version[:12], "purpose": (op.run.__doc__ or op.name).strip(),
+                "input_schema_ref": f"op:{op.name}:args", "output_schema_ref": f"op:{op.name}:result",
+                "side_effects": op.side_effects, "allowed_scopes": ["owner", "person_*"] if "shared" in op.roles
+                else ["owner"], "allowed_paths": [], "network_targets": ["whatsapp-sidecar"] if op.external else [],
+                "secret_refs": [], "approval_type": "per_action" if op.approval != "never" else "package",
+                "timeout_seconds": 120, "status": "implemented", "test_refs": [],
+            })
+        return out

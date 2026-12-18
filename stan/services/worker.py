@@ -1,0 +1,145 @@
+"""Hintergrunddienste in einem Thread (ein Scheduler pro Aufgabe, Blueprint §16):
+
+- Outbox-Verarbeitung (Suchindex)
+- Ledger-Tasks: compile_document (LLM, sequenziell, Ressourcen-Admission), reflection, briefing
+- Inbox-Watcher: ROOT/documents/incoming – reagiert nur auf stabile Dateien (Größe/mtime unverändert)
+- Zeitplan: tägliches Briefing, monatliche Reflection, stündlicher Deadline-Check
+Interaktive Chats haben Vorrang: das LLM-Lock wird von Hintergrundjobs nur kurz angefragt.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime
+
+from ..llm.client import LLMError, LLMUnavailable
+from ..ops.ledger import LeaseLost
+from ..util import BERLIN, iso
+
+log = logging.getLogger("stan.worker")
+IGNORE_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".swp", "~")
+
+
+class Worker:
+    def __init__(self, app, interval_s: float = 5.0):
+        self.app = app
+        self.interval = interval_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._inbox_state: dict[str, tuple[int, float, int]] = {}
+        self.owner = f"worker-{id(self):x}"
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="stan-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=30)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                log.exception("Worker-Tick fehlgeschlagen")
+            self._stop.wait(self.interval)
+
+    # ---------------- ein Durchlauf ----------------
+    def tick(self) -> None:
+        app = self.app
+        app.outbox.process()
+        self.schedule()
+        if not app.stop.active():
+            self.scan_inbox()
+        if app.resources.background_paused():
+            return
+        got = app.ledger.acquire(self.owner, kinds=["compile_document", "reflection", "briefing"], lease_s=1800)
+        if got:
+            self.run_task(*got)
+
+    def run_task(self, task, lease) -> None:
+        app = self.app
+        try:
+            if app.stop.active():
+                app.ledger.finish(lease, "ready", error="STOP aktiv")
+                return
+            if task.kind == "compile_document":
+                ok, why = app.resources.admit_heavy()
+                if not ok:
+                    app.ledger.finish(lease, "retry_wait", error=why, retry_after_s=300)
+                    return
+                from ..documents.compiler import compile_document
+                kids = compile_document(app, task.scope, task.payload["document_id"])
+                app.ledger.check_fence(lease)
+                app.ledger.finish(lease, "done", result={"knowledge_ids": kids})
+            elif task.kind == "reflection":
+                from .reflection import write_reflection
+                app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
+            elif task.kind == "briefing":
+                res = app.executor.run("briefing.write", {}, role="system", task_id=task.task_id, lease=lease)
+                app.ledger.finish(lease, "done", result=res.data)
+                if res.ok and res.data.get("changed") and app.cfg.whatsapp.enabled and app.cfg.whatsapp.daily_briefing:
+                    from .briefing import build_briefing
+                    app.channels.notify_owner(build_briefing(app))
+            else:
+                app.ledger.finish(lease, "blocked", error=f"unbekannte Task-Art {task.kind}")
+        except LeaseLost:
+            log.warning("Lease verloren für %s – Ergebnis verworfen", task.task_id)
+        except (LLMUnavailable, LLMError) as exc:
+            status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
+            app.ledger.finish(lease, status, error=str(exc), retry_after_s=120 * task.attempts)
+        except Exception as exc:
+            log.exception("Task %s fehlgeschlagen", task.task_id)
+            status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
+            app.ledger.finish(lease, status, error=f"{type(exc).__name__}: {exc}", retry_after_s=60 * task.attempts)
+
+    # ---------------- Zeitplan ----------------
+    def schedule(self) -> None:
+        app = self.app
+        now = datetime.now(BERLIN)
+        if now.hour >= app.cfg.whatsapp.briefing_hour:
+            app.ledger.add("briefing", {}, priority=6, dedupe_key=f"briefing:{now.date().isoformat()}")
+        if now.day == 1 and now.hour >= 6:
+            app.ledger.add("reflection", {}, priority=8, dedupe_key=f"reflection:{now.strftime('%Y-%m')}")
+
+    # ---------------- Inbox ----------------
+    def scan_inbox(self) -> None:
+        app = self.app
+        inbox = app.layout.inbox
+        if not inbox.exists():
+            return
+        seen_now = set()
+        for p in inbox.iterdir():
+            if not p.is_file() or p.is_symlink() or p.name.startswith(".") or p.name.endswith(IGNORE_SUFFIXES):
+                continue
+            st = p.stat()
+            key = p.name
+            seen_now.add(key)
+            sig = (st.st_size, st.st_mtime)
+            prev = self._inbox_state.get(key)
+            if prev is None or prev[:2] != sig:
+                self._inbox_state[key] = (*sig, 0)
+                continue
+            if prev[2] == 1:
+                continue  # bereits verarbeitet
+            done_key = f"inbox_done:{key}:{st.st_size}:{int(st.st_mtime)}"
+            if app.db.one("SELECT 1 FROM meta WHERE key=?", (done_key,)):
+                self._inbox_state[key] = (*sig, 1)
+                continue
+            try:
+                data = p.read_bytes()
+                qref = app.documents.receive("owner", p.name, data, {"channel": "inbox", "path": p.name})
+                res = app.executor.run("document.ingest", {"quarantine_ref": qref}, role="system")
+                log.info("Inbox %s -> %s %s", p.name, res.status, (res.data or {}).get("document_id"))
+            except Exception as exc:
+                log.warning("Inbox %s fehlgeschlagen: %s", p.name, exc)
+            with app.db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (done_key, iso()))
+            self._inbox_state[key] = (*sig, 1)
+        for k in list(self._inbox_state):
+            if k not in seen_now:
+                del self._inbox_state[k]
+

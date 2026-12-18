@@ -1,0 +1,121 @@
+"""Kleine, abhängigkeitsfreie Helfer: Zeit, IDs, Hashes, atomare Dateiausgabe, YAML."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import yaml
+
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime | None = None) -> str:
+    return (dt or utcnow()).astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_iso(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def berlin(dt: datetime | None = None) -> str:
+    return (dt or utcnow()).astimezone(BERLIN).strftime("%d.%m.%Y %H:%M")
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{utcnow().strftime('%Y%m%d')}_{secrets.token_hex(4)}"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def payload_hash(obj: Any) -> str:
+    return sha256_bytes(canonical_json(obj).encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o640) -> None:
+    """Schreibt in eine Temp-Datei im selben Verzeichnis und ersetzt atomar."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o640) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), mode)
+
+
+def read_yaml(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    with open(path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    return default if data is None else data
+
+
+def dump_yaml(obj: Any) -> str:
+    return yaml.safe_dump(obj, allow_unicode=True, sort_keys=False, width=100)
+
+
+def write_yaml(path: Path, obj: Any) -> None:
+    atomic_write_text(path, dump_yaml(obj))
+
+
+def split_frontmatter(text: str) -> tuple[dict, str]:
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            meta = yaml.safe_load(text[4:end]) or {}
+            return meta, text[end + 5 :]
+    return {}, text
+
+
+def join_frontmatter(meta: dict, body: str) -> str:
+    return f"---\n{dump_yaml(meta)}---\n{body.lstrip()}"
+
+
+def approx_tokens(text: str) -> int:
+    """Grobe Schätzung (~3,5 Zeichen/Token für Deutsch). Nur für Budgets, nicht für Abrechnung."""
+    return max(1, int(len(text) / 3.5))
+
+
+def truncate_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
+    limit = int(max_tokens * 3.5)
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True

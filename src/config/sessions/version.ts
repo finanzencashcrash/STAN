@@ -1,2 +1,0 @@
-export const CURRENT_SESSION_VERSION = 4;
-export const MIN_READABLE_SESSION_VERSION = 3;

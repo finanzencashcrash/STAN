@@ -1,0 +1,84 @@
+"""WhatsApp über den lokalen Baileys-Sidecar (sidecar/whatsapp). Kommunikation nur über 127.0.0.1 mit Token."""
+
+from __future__ import annotations
+
+import base64
+import logging
+
+import httpx
+
+from .base import Inbound
+
+log = logging.getLogger("stan.whatsapp")
+CHUNK = 3500
+
+
+def split_message(text: str, size: int = CHUNK) -> list[str]:
+    parts, cur = [], ""
+    for para in text.split("\n"):
+        while len(para) > size:
+            parts.append((cur + "\n" + para[:size]).strip() if cur else para[:size])
+            cur, para = "", para[size:]
+        if len(cur) + len(para) + 1 > size:
+            parts.append(cur.strip())
+            cur = para
+        else:
+            cur = f"{cur}\n{para}" if cur else para
+    if cur.strip():
+        parts.append(cur.strip())
+    return parts or [""]
+
+
+class WhatsAppChannel:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = app.cfg.whatsapp
+        token = app.cfg.secrets.get("STAN_SIDECAR_TOKEN", "")
+        self._http = httpx.Client(base_url=self.cfg.sidecar_url, timeout=30, headers={"X-Stan-Token": token})
+
+    def status(self) -> str:
+        try:
+            return self._http.get("/status", timeout=3).json().get("state", "unbekannt")
+        except Exception:
+            return "Sidecar nicht erreichbar"
+
+    def qr(self) -> dict:
+        return self._http.get("/qr", timeout=5).json()
+
+    def send_text(self, to: str, text: str) -> None:
+        for part in split_message(text):
+            try:
+                r = self._http.post("/send", json={"to": to, "text": part})
+            except httpx.TimeoutException as exc:
+                raise TimeoutError("Sidecar-Timeout beim Senden – Zustellung unklar") from exc
+            if r.status_code >= 400:
+                raise RuntimeError(f"Senden fehlgeschlagen: {r.text[:200]}")
+
+    def typing(self, to: str, on: bool) -> None:
+        try:
+            self._http.post("/typing", json={"to": to, "on": on}, timeout=3)
+        except Exception:
+            pass
+
+    def handle_inbound(self, payload: dict) -> bool:
+        """Vom Sidecar gemeldete Nachricht verarbeiten (Aufruf aus dem Web-Endpoint)."""
+        attachments = []
+        media = payload.get("media")
+        if media and media.get("data_b64"):
+            data = base64.b64decode(media["data_b64"])
+            if len(data) <= self.cfg.max_media_mb * 1024 * 1024:
+                attachments.append((media.get("filename") or "datei", data))
+        peer = "".join(ch for ch in str(payload.get("from", "")) if ch.isdigit())
+        msg = Inbound(channel="whatsapp", peer=peer, text=payload.get("text") or "", attachments=attachments,
+                      message_id=payload.get("message_id"), is_group=bool(payload.get("is_group")),
+                      group_id=payload.get("chat_id") if payload.get("is_group") else None)
+        reply_to = payload.get("reply_jid") or msg.group_id or peer
+
+        def reply(text: str) -> None:
+            self.typing(reply_to, False)
+            self.send_text(reply_to, text)
+
+        accepted = self.app.channels.submit(msg, reply)
+        if accepted:
+            self.typing(reply_to, True)
+        return accepted

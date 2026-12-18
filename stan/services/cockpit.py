@@ -1,0 +1,57 @@
+"""System-Cockpit (E07): Queue, Fehler, Blocker, Speicher, Latenz, Indexstand, Backup, STOP."""
+
+from __future__ import annotations
+
+from .radar import stale_knowledge
+
+
+def status(app) -> dict:
+    llm = app.llm.health()
+    s = {
+        "stop": app.stop.reason(),
+        "llm": llm,
+        "llm_last": app.llm.last.stats() if app.llm.last else None,
+        "embedder": (app.embedder.health() if app.embedder else "deaktiviert"),
+        "tasks": app.ledger.counts(),
+        "outbox_pending": app.outbox.pending_count(),
+        "outbox_failed": len(app.outbox.failed()),
+        "approvals_pending": len(app.approvals.pending()),
+        "documents": len(app.documents.list("owner")),
+        "knowledge": len(app.memory.knowledge_list("owner")),
+        "events": len(app.memory.events("owner")),
+        "stale_knowledge": len(stale_knowledge(app)),
+        "search": app.search("owner").stats(),
+        "resources": app.resources.snapshot(),
+        "warnings": app.resources.warnings(),
+        "audit_chain_ok": app.audit.verify_chain()[0],
+        "last_backup": (app.db.one("SELECT value FROM meta WHERE key='last_backup'") or {"value": None})["value"],
+        "channels": app.channels.status(),
+        "code_version": app.code_version[:12],
+    }
+    return s
+
+
+def status_text(app) -> str:
+    s = status(app)
+    lines = ["STAN Status"]
+    lines.append(f"• STOP: {'AKTIV – ' + s['stop'] if s['stop'] else 'aus'}")
+    lines.append(f"• LLM: {'ok' if s['llm'].get('ok') else '⚠ ' + str(s['llm'].get('status'))}"
+                 + (f" (ctx {s['llm'].get('n_ctx')})" if s['llm'].get('n_ctx') else ""))
+    if s["llm_last"]:
+        lines.append(f"  letzter Aufruf: {s['llm_last']}")
+    lines.append(f"• Tasks: {s['tasks'] or 'keine'} · Outbox offen {s['outbox_pending']}, fehlerhaft {s['outbox_failed']}")
+    lines.append(f"• Freigaben offen: {s['approvals_pending']}")
+    lines.append(f"• Wissen: {s['documents']} Dokumente, {s['knowledge']} Knowledge, {s['events']} Events, "
+                 f"{s['stale_knowledge']} veraltet")
+    r = s["resources"]
+    lines.append(f"• RAM frei {r['mem_available_pct']} % · Platte frei {r['disk_free_pct']} % · Load {r['load1']}")
+    lines.append(f"• Audit-Kette: {'ok' if s['audit_chain_ok'] else '⚠ GEBROCHEN'} · letztes Backup: {s['last_backup'] or 'nie'}")
+    lines.append(f"• Kanäle: {s['channels']}")
+    for w in s["warnings"]:
+        lines.append(f"⚠ {w}")
+    return "\n".join(lines)
+
+
+def write_status_file(app) -> None:
+    from ..paths import safe_write_bytes
+    safe_write_bytes(app.layout.root, "implementation/status.md", (status_text(app) + "\n").encode())

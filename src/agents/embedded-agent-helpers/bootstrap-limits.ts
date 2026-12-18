@@ -1,1 +1,0 @@
-export const DEFAULT_BOOTSTRAP_MAX_CHARS = 20_000;

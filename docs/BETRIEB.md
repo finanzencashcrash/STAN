@@ -1,0 +1,226 @@
+# STAN – Betrieb
+
+Ziel-Hardware: Ubuntu, Ryzen 7 9700X (8 Kerne / 16 Threads), 64 GB DDR5-4800, keine GPU fürs LLM.
+
+## Aufbau
+
+```
+WhatsApp ⇄ stan-whatsapp (Node/Baileys, 127.0.0.1:8790)
+                 │  X-Stan-Token
+                 ▼
+Browser ⇄ stan serve (FastAPI, 127.0.0.1:8770) ── Worker-Thread (Inbox, Outbox, Kompilierung, Briefing)
+                 │
+                 ├─ stan-llm   (llama-server, 127.0.0.1:8080, 2 Slots)
+                 └─ stan-embed (optional, 127.0.0.1:8081)
+
+Konfiguration:  ~/.config/stan/stan.yaml, secrets.env, llama.env, whatsapp-auth/   (außerhalb von ROOT)
+Daten (ROOT):   ~/stan-data/   core/ identity/ memory/ knowledge/ documents/ db/ audit/ sessions/ …
+```
+
+Alle Dienste hören nur auf 127.0.0.1. Wer von außen auf die Web-UI will, nimmt einen SSH-Tunnel
+oder ein VPN, statt den Port zu öffnen.
+
+## LLM
+
+### llama.cpp bauen (CPU)
+
+```bash
+sudo apt install -y build-essential cmake libcurl4-openssl-dev
+```
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp /opt/llama.cpp && cd /opt/llama.cpp
+```
+
+```bash
+cmake -B build -DGGML_NATIVE=ON -DLLAMA_CURL=ON && cmake --build build -j 16 --target llama-server
+```
+
+`GGML_NATIVE` nutzt AVX-512 auf Zen 5, das bringt spürbar Tempo beim Prompt-Verarbeiten.
+
+### Modellwahl
+
+Auf der CPU entscheidet die Speicherbandbreite (DDR5-4800 Dual-Channel ≈ 70–75 GB/s) das Tempo
+der Generierung: Pro Token muss jedes *aktive* Gewicht einmal gelesen werden. Deshalb:
+
+| Modell (GGUF) | RAM | Erwartung auf dem 9700X | Einsatz |
+|---|---|---|---|
+| **Qwen3-30B-A3B-Instruct-2507 Q4_K_M** (Empfehlung) | ~19 GB | ca. 15–25 Token/s Ausgabe, ca. 100–200 Token/s Prompt | Standard: MoE mit nur ~3B aktiven Parametern, gutes Deutsch, sauberes JSON |
+| Qwen3-14B Q4_K_M | ~9 GB | ca. 5–8 Token/s | wenn mehr Sorgfalt wichtiger als Tempo ist |
+| Qwen3-4B-Instruct-2507 Q5_K_M | ~3 GB | ca. 20–30 Token/s | Notfall/Test |
+| multilingual-e5-small Q8_0 | <0,2 GB | – | Embeddings (optional) |
+
+Die Zahlen sind Richtwerte und kein Messergebnis. `stan bench` misst auf deiner Maschine:
+mehrere Läufe, Median und langsamster Lauf, mit Prompt-, Cache- und Ausgabe-Token.
+
+Instruct-Varianten ohne Thinking sind Absicht: Gedankenketten kosten auf der CPU Minuten.
+STAN schaltet Thinking zusätzlich per `chat_template_kwargs.enable_thinking=false` aus.
+
+### Warum es schnell bleibt
+
+- `--parallel 2`: zwei Slots, z. B. WhatsApp und Web gleichzeitig. Jedes Gespräch landet per Hash immer im selben Slot (`id_slot`).
+- `cache_prompt` + `--cache-reuse 256`: Der unveränderte Präfix (Systemprompt, Verlauf) wird nicht neu gerechnet. Im Status steht pro Antwort `cache_n`. Wenn der Wert hoch ist, wirkt der Cache.
+- Der Systemprompt ist **statisch**. Uhrzeit, Working Set, Belege und Aufgaben stehen nur in der letzten Nutzernachricht. So bleibt der Präfix byte-gleich, das prüft auch ein Test.
+- `-c 32768` bei 2 Slots ergibt 16k Token pro Gespräch. Die Budgets in `stan.yaml` (`agent.history_tokens`, `agent.context_tokens`, `agent.tool_result_tokens`) halten jede Anfrage deutlich darunter. `stan doctor` warnt, wenn sie nicht passen.
+- Es gibt genau **einen** generierenden Aufruf zur Zeit (Lock). Hintergrundkompilierung läuft nur, wenn RAM und Last es erlauben (`resources.*`), und pausiert bei interaktiver Nutzung.
+
+## Ersteinrichtung
+
+```bash
+deploy/install.sh
+```
+
+```bash
+stan passwd
+```
+
+In `~/.config/stan/stan.yaml` mindestens setzen:
+
+```yaml
+owner_name: Dein Name
+whatsapp:
+  enabled: true
+  owner_numbers: ["49170…"]   # deine Nummer, nur Ziffern
+```
+
+```bash
+systemctl --user enable --now stan-llm stan stan-whatsapp
+```
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+```bash
+stan doctor
+```
+
+```bash
+stan identity
+```
+
+`stan identity` führt ein kurzes Frage-Antwort-Interview. Erst danach gilt das Profil als bestätigt
+und kommt in den Prompt. Unbestätigte Annahmen über dich nutzt STAN nicht.
+
+## WhatsApp koppeln
+
+1. `systemctl --user start stan-whatsapp`
+2. Web-UI → Tab **WhatsApp** → QR-Code mit WhatsApp → *Verknüpfte Geräte* scannen.
+3. Die Sitzung liegt in `~/.config/stan/whatsapp-auth/`. Wenn du den Ordner löschst, musst du neu koppeln.
+
+Wer mit STAN sprechen darf:
+
+- `owner_numbers` sind Vollzugriff.
+- `shared_contacts: {"4915…": person_anna}` bekommen einen eigenen, getrennten Bereich (`shared/person_anna/`) ohne Zugriff auf deine Daten und mit eingeschränkten Tools.
+- Gruppen nur, wenn sie in `allow_groups` stehen **und** du selbst schreibst.
+- Alle anderen werden ignoriert und protokolliert.
+
+Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder, Sprachnachrichten)
+werden wie Uploads verarbeitet.
+
+## Bedienung
+
+Im Chat (WhatsApp, Web, CLI):
+
+| Eingabe | Wirkung |
+|---|---|
+| `kurz:` / `schnell:` / `detail:` vor der Frage | Antwortlänge und Gründlichkeit |
+| `/neu` | neues Gespräch (Working Set leeren) |
+| `/docs` | Dokumente mit IDs |
+| `/alias D3 Noten` | Dokument benennen |
+| `/aufgaben`, `/briefing` | offene Punkte |
+| `/freigaben` | offene Freigaben |
+| `ok K7P2Q` / `nein K7P2Q` | Freigabe erteilen/ablehnen (nur Owner) |
+| `/stop`, `/weiter` | STOP setzen/aufheben |
+| `/status` | Cockpit |
+
+Am zuverlässigsten fragst du mit Dokument-ID oder Namen: „Was ist mein Schnitt laut D2?“ oder
+„In der Notenübersicht …“. Ohne Angabe nimmt STAN das zuletzt hochgeladene bzw. besprochene Dokument
+und sagt in der Antwort, welches es benutzt hat.
+
+Dateien kommen über WhatsApp, die Web-UI, `stan import datei.xlsx --alias Budget` oder den
+Inbox-Ordner `~/stan-data/documents/incoming/` (wird nach Stabilitätsprüfung übernommen) rein.
+
+### CLI
+
+```bash
+stan chat
+```
+
+```bash
+stan ask "kurz: Wie viele ECTS habe ich?"
+```
+
+```bash
+stan docs
+```
+
+```bash
+stan sql T2 "SELECT fach, note FROM t2_noten ORDER BY note"
+```
+
+```bash
+stan search "Kündigungsfrist"
+```
+
+```bash
+stan status
+```
+
+```bash
+stan bench --runs 3
+```
+
+## Freigaben und Sicherheit
+
+- Was das Modell selbst darf: Notizen, Aufgaben, Ereignisse anhängen, Dokumente benennen, suchen, lesen, rechnen.
+- Was eine Freigabe braucht: Nachrichten senden, Tabellen ändern, Ereignisse korrigieren, Identität/Projekte/Entscheidungen überschreiben (wenn das Modell es vorschlägt).
+- Eine Freigabe gilt 15 Minuten, ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
+- `stop.set` darf auch das Modell, `stop.clear` nur du.
+- Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.
+
+## Backup
+
+```yaml
+backup:
+  enabled: true
+  mount: /mnt/stan-backup
+  repo: /mnt/stan-backup/borg
+  device_uuid: "…"          # blkid
+```
+
+```bash
+borg init --encryption=repokey /mnt/stan-backup/borg
+```
+
+Die Passphrase kommt nach `~/.config/stan/borg.pass` (Rechte 0600). Danach:
+
+```bash
+stan backup check
+```
+
+```bash
+stan backup run
+```
+
+```bash
+stan backup restore-test /tmp/stan-restore
+```
+
+STAN bricht ab, wenn das Medium nicht gemountet ist, die UUID nicht passt oder das Ziel auf derselben
+Platte wie ROOT liegt. Datenbanken werden über die SQLite-Backup-API konsistent kopiert. Alte Archive
+löscht STAN nie selbst (kein `prune`).
+
+## Störungen
+
+| Symptom | Prüfen |
+|---|---|
+| „Das Sprachmodell ist gerade nicht erreichbar“ | `systemctl --user status stan-llm`, `journalctl --user -u stan-llm` |
+| Erste Antwort langsam, danach schnell | normal: Der Slot-Cache wird beim ersten Mal gefüllt |
+| Jede Antwort langsam | `/status` → `cache_n` niedrig? Dann stimmt etwas mit dem Slot nicht, oder der Kontext ist voll. `stan doctor` |
+| WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
+| Suche findet nichts | `stan reindex` |
+| Falsches Dokument benutzt | `/neu`, dann mit ID fragen, oder `/alias` setzen |
+
+Den Suchindex, die Knowledge-Projektionen und den Status kann STAN jederzeit aus Originalen und Manifesten
+neu aufbauen. Die Originale unter `documents/originals/` werden nie verändert.

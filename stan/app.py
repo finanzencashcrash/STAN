@@ -1,0 +1,115 @@
+"""Zentraler Container: verbindet Konfiguration, Operationsdienst und Fachdienste."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from functools import cached_property
+from pathlib import Path
+
+from .bootstrap import init_root
+from .config import Config, load_config
+from .ops.approvals import Approvals
+from .ops.audit import Audit
+from .ops.db import Database
+from .ops.executor import Executor
+from .ops.ledger import Ledger
+from .ops.outbox import Outbox
+from .ops.stop import Stop, reconcile
+from .paths import Layout
+
+log = logging.getLogger("stan")
+
+
+def compute_code_version() -> str:
+    h = hashlib.sha256()
+    base = Path(__file__).parent
+    for p in sorted(base.rglob("*.py")):
+        h.update(str(p.relative_to(base)).encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+class App:
+    def __init__(self, cfg: Config, *, run_reconcile: bool = True):
+        self.cfg = cfg
+        self.layout = Layout(cfg.root)
+        init_root(cfg.root)
+        self.code_version = compute_code_version()
+        self.db = Database(self.layout.ops_db)
+        self.audit = Audit(self.db, self.layout.audit_dir, self.code_version)
+        self.approvals = Approvals(self.db, self.audit)
+        self.ledger = Ledger(self.db)
+        self.outbox = Outbox(self.db)
+        self.stop = Stop(self.layout.stop_file)
+        self.executor = Executor(self)
+
+        from .memory.store import MemoryStore
+        self.memory = MemoryStore(self.layout)
+
+        from .memory import ops as memory_ops
+        from .documents import ops as doc_ops
+        from .tables import ops as table_ops
+        from .channels import ops as channel_ops
+        from .services import ops as service_ops
+        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops):
+            mod.register(self.executor)
+
+        self.outbox.handlers["index_knowledge"] = lambda scope, ref, rev: self.search(scope).index_knowledge(ref)
+        self.outbox.handlers["index_document"] = lambda scope, ref, rev: self.search(scope).index_document(ref)
+        self._search: dict = {}
+        if run_reconcile:
+            rep = reconcile(self)
+            if any(rep.values()):
+                log.warning("Reconciliation nach Neustart: %s", rep)
+
+    @classmethod
+    def from_config(cls, path: str | None = None, root: str | None = None, **kw) -> "App":
+        return cls(load_config(path, root), **kw)
+
+    # -------- Fachdienste (lazy) --------
+    @cached_property
+    def documents(self):
+        from .documents.pipeline import DocumentService
+        return DocumentService(self)
+
+    @cached_property
+    def tables(self):
+        from .tables.store import TableStore
+        return TableStore(self)
+
+    def search(self, scope: str = "owner"):
+        from .retrieval.search import SearchService
+        if scope not in self._search:
+            self._search[scope] = SearchService(self, scope)
+        return self._search[scope]
+
+    @cached_property
+    def llm(self):
+        from .llm.client import LLMClient
+        return LLMClient(self.cfg.llm)
+
+    @cached_property
+    def embedder(self):
+        from .llm.embed import Embedder
+        return Embedder(self.cfg.embed) if self.cfg.embed.enabled else None
+
+    @cached_property
+    def resources(self):
+        from .services.resources import Resources
+        return Resources(self)
+
+    @cached_property
+    def sessions(self):
+        from .agent.sessions import SessionStore
+        return SessionStore(self.layout.root / "sessions" / "sessions.sqlite")
+
+    @cached_property
+    def agent(self):
+        from .agent.loop import Agent
+        return Agent(self)
+
+    @cached_property
+    def channels(self):
+        from .channels.base import ChannelHub
+        return ChannelHub(self)
