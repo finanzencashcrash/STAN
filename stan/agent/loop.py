@@ -168,13 +168,13 @@ class Agent:
         try:
             qref = app.documents.receive(conv.scope, filename, data, {"channel": conv.channel, "peer": conv.peer})
         except Exception as exc:
-            return f"❌ {filename}: {exc}", None
+            return f"{filename}: abgelehnt – {exc}", None
         role = "shared" if conv.role == "shared" else "runtime"
         res = app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=conv.scope, role=role)
         if not res.ok:
-            return f"❌ {filename}: {res.message}", None
+            return f"{filename}: nicht übernommen – {res.message}", None
         d = res.data
-        parts = [f"📄 {filename} → [{d['document_id']}] {d['title']}"]
+        parts = [f"{filename} abgelegt als [{d['document_id']}] {d['title']}"]
         if d["duplicate"]:
             parts.append("(bereits vorhanden)")
         if d["dataset_ids"]:
@@ -182,7 +182,7 @@ class Agent:
         if d.get("supersedes"):
             parts.append(f"ersetzt {d['supersedes']}")
         if d["warnings"]:
-            parts.append("⚠ " + "; ".join(d["warnings"][:2]))
+            parts.append("Hinweis: " + "; ".join(d["warnings"][:2]))
         return " ".join(parts), d["document_id"]
 
     # ---------------- Befehle (deterministisch, ohne LLM) ----------------
@@ -212,10 +212,10 @@ class Agent:
             return status_text(app)
         if c == "stop":
             app.executor.run("stop.set", {"reason": arg or "per Befehl", "actor": conv.channel}, role="owner")
-            return "⛔ STOP aktiv. Keine neuen Änderungen. Aufheben mit /weiter."
+            return "STOP aktiv. Ich rühre nichts mehr an, bis du /weiter sagst."
         if c == "weiter":
             app.executor.run("stop.clear", {}, role="owner")
-            return "✅ STOP aufgehoben."
+            return "STOP aufgehoben. Betrieb läuft wieder."
         if c == "aufgaben":
             return app.memory.active_context()[:3500]
         if c == "briefing":
@@ -235,7 +235,7 @@ class Agent:
             res = app.executor.run("mail.send", {"draft": m.group(0)}, role="runtime")
             if res.status == "approval_required":
                 a = res.approval
-                return f"🔐 {a.summary}\n\n{a.preview[:1500]}\n\nSenden mit „ok {a.short_code}“, verwerfen mit „nein {a.short_code}“."
+                return f"Freigabe nötig: {a.summary}\n\n{a.preview[:1500]}\n\nSenden mit „ok {a.short_code}“, verwerfen mit „nein {a.short_code}“."
             return res.message or "Nicht möglich."
         if c == "lernen":
             return app.learning.start(conv, self._quiz_docs(conv, arg) if arg else None)
@@ -245,7 +245,7 @@ class Agent:
                 return "Noch keine Lernkarten. „Erstelle Lernkarten aus D3“."
             lines = [f"• {s['deck']} ({s['document_id']}): {s['n']} Karten, {s['faellig'] or 0} fällig, {s['sitzt'] or 0} sitzen"
                      for s in st["stapel"]]
-            return "📚 Lernstand\n" + "\n".join(lines) + \
+            return "Lernstand:\n" + "\n".join(lines) + \
                 f"\nLetzte 7 Tage: {st['wiederholungen_7_tage']} Wiederholungen, {st['davon_gewusst']} gewusst."
         try:
             if c == "mails":
@@ -259,7 +259,7 @@ class Agent:
                 return "\n".join(f"• {e['handle']} {e['when']}: {e['title']}" for e in evs) or "Keine Termine in den nächsten 7 Tagen."
             if c == "wetter":
                 w = app.web.weather(3)
-                return f"🌤 {w['ort']} jetzt {w['jetzt']['temp']} °C, {w['jetzt']['lage']}\n" + "\n".join(
+                return f"{w['ort']} jetzt {w['jetzt']['temp']} °C, {w['jetzt']['lage']}\n" + "\n".join(
                     f"• {t['datum'][8:10]}.{t['datum'][5:7]}.: {t['lage']}, {round(t['min'])}–{round(t['max'])} °C, "
                     f"Regen {t['regen_wahrsch']} %" for t in w["tage"])
             if c == "news":
@@ -288,10 +288,12 @@ class Agent:
         p = appr.payload
         res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=appr.approval_id)
         if res.ok:
-            return f"✅ Ausgeführt: {appr.summary}" + (f"\n{json.dumps(res.data, ensure_ascii=False)}" if res.data else "")
+            details = ", ".join(f"{k}: {v}" for k, v in (res.data or {}).items()
+                                if isinstance(v, (str, int, float)) and k not in ("message_id", "thread_id", "sent", "gesendet"))
+            return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else "")
         if res.status == "outcome_unknown":
-            return f"⚠ Ergebnis unklar ({res.message}). Wird NICHT automatisch wiederholt – bitte prüfen."
-        return f"❌ Nicht ausgeführt: {res.message}"
+            return f"Ergebnis unklar ({res.message}). Ich wiederhole das nicht automatisch – bitte prüfen."
+        return f"Nicht ausgeführt: {res.message}"
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token) -> Reply:
@@ -361,7 +363,7 @@ class Agent:
                     forced_reason = "Schrittlimit erreicht"
             hint = r.mode_hint
             if forced_reason:
-                hint += f" ({forced_reason}: antworte mit dem, was vorliegt, und benenne offene Punkte.)"
+                hint += f" ({forced_reason}: answer with what you have, name open points.)"
             if tools:
                 final_msgs = messages + [{"role": "user", "content": broker.ANSWER_INSTRUCTION.format(hint=hint).strip()}]
             else:
@@ -371,15 +373,15 @@ class Agent:
             text = comp.text or "(keine Antwort erzeugt)"
             stats = comp.stats()
         except LLMUnavailable as exc:
-            text = f"⚠ Sprachmodell nicht erreichbar ({exc}). Befehle wie /docs, /status, /freigaben funktionieren weiter."
+            text = f"Das Sprachmodell antwortet nicht ({exc}). Befehle wie /docs, /status und /freigaben gehen weiterhin."
             stats = ""
         except LLMError as exc:
-            text = f"⚠ Fehler beim Sprachmodell: {exc}"
+            text = f"Das Sprachmodell hat sich verschluckt: {exc}"
             stats = ""
 
         if ctx.pending_approvals:
             for a in ctx.pending_approvals:
-                text += f"\n\n🔐 Freigabe nötig [{a.short_code}]: {a.summary}\n{a.preview[:1200]}\n→ 'ok {a.short_code}' oder 'nein {a.short_code}' (gültig 15 Min.)"
+                text += f"\n\nFreigabe nötig [{a.short_code}]: {a.summary}\n{a.preview[:1200]}\n'ok {a.short_code}' oder 'nein {a.short_code}' (15 Min. gültig)"
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)

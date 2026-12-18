@@ -96,7 +96,7 @@ $("#f").onsubmit = async (e) => {
   e.preventDefault();
   const text = $("#t").value.trim(); const files = $("#file").files;
   if (!text && !files.length) return;
-  add("user", text + (files.length ? `\n📎 ${[...files].map((f) => f.name).join(", ")}` : ""));
+  add("user", text + (files.length ? `\n[Anhang] ${[...files].map((f) => f.name).join(", ")}` : ""));
   const fd = new FormData(); fd.append("text", text); [...files].forEach((f) => fd.append("files", f));
   $("#t").value = ""; $("#file").value = "";
   const bubble = add("assistant", "…");
@@ -166,7 +166,7 @@ async function refreshBadges() {
   try {
     const [a, s] = await Promise.all([api("/api/approvals"), api("/api/status")]);
     $("#apprn").textContent = a.pending.length ? `(${a.pending.length})` : "";
-    $("#stopflag").innerHTML = s.stop ? `<span style="color:var(--bad)">⛔ STOP aktiv</span>` : (s.llm?.ok ? `<span style="color:var(--ok)">● LLM bereit</span>` : `<span style="color:var(--warn)">● LLM nicht erreichbar</span>`);
+    $("#stopflag").innerHTML = s.stop ? `<span style="color:var(--bad)">STOP aktiv</span>` : (s.llm?.ok ? `<span style="color:var(--ok)">● LLM bereit</span>` : `<span style="color:var(--warn)">● LLM nicht erreichbar</span>`);
   } catch {}
 }
 (async () => { CSRF = (await api("/api/session")).csrf; loadHistory(); refreshBadges(); setInterval(refreshBadges, 30000); })();

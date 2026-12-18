@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-MODES = {"kurz": ("Antworte in höchstens 3 Sätzen.", 300), "schnell": ("Antworte in einer knappen Zeile.", 120),
-         "detail": ("Antworte ausführlich und strukturiert.", 2000)}
+MODES = {"kurz": ("Max 3 short lines.", 300), "schnell": ("One line.", 120),
+         "detail": ("Detailed and structured, still no fluff.", 2000)}
 
 
 @dataclass

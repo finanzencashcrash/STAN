@@ -40,7 +40,7 @@ def _delta(app, args, scope):
     lines = []
     for e in args["edits"]:
         old = ws[e["cell"]].value
-        flag = "  ⚠ überschreibt Formel" if isinstance(old, str) and old.startswith("=") else ""
+        flag = "  (überschreibt Formel)" if isinstance(old, str) and old.startswith("=") else ""
         lines.append(f"{args['sheet']}!{e['cell']}: {old!r} -> {e['value']!r}{flag}")
     return m, lines
 

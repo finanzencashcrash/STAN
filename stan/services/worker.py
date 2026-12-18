@@ -93,8 +93,8 @@ class Worker:
                 if task.scope == "owner":
                     did = task.payload["document_id"]
                     app.channels.notify_owner(
-                        f"📚 {len(ids)} Lernkarten aus {did} erstellt. „lernen {did}“ startet die Abfrage." if ids
-                        else f"📚 Aus {did} konnte ich keine belegbaren Lernkarten erstellen.", push_kind="reminders")
+                        f"{len(ids)} Lernkarten aus {did} erstellt. „lernen {did}“ startet die Abfrage." if ids
+                        else f"Aus {did} ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
             elif task.kind == "reflection":
                 from .reflection import write_reflection
                 app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
@@ -141,7 +141,7 @@ class Worker:
                     c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
                 n = app.learning.stats("owner")["fällig_gesamt"]
                 if n:
-                    app.channels.notify_owner(f"📚 Heute sind {n} Lernkarten fällig. Schreib „lernen“ zum Starten.",
+                    app.channels.notify_owner(f"{n} Lernkarten fällig. Ein „lernen“ genügt.",
                                               push="STAN: Lernkarten fällig", push_kind="reminders")
 
     # ---------------- Zeitplan ----------------

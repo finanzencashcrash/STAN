@@ -114,7 +114,7 @@ def create_app(app, worker=None) -> FastAPI:
                 reply = app.agent.handle(conv(), text, attachments, on_token=lambda t: q.put(("token", t)))
                 q.put(("done", {"text": reply.text, "stats": reply.stats, "steps": reply.steps}))
             except Exception as exc:  # pragma: no cover
-                q.put(("done", {"text": f"⚠ Fehler: {exc}", "stats": "", "steps": []}))
+                q.put(("done", {"text": f"Fehler: {exc}", "stats": "", "steps": []}))
 
         threading.Thread(target=work, daemon=True).start()
 

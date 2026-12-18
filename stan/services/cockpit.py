@@ -35,7 +35,7 @@ def status_text(app) -> str:
     s = status(app)
     lines = ["STAN Status"]
     lines.append(f"• STOP: {'AKTIV – ' + s['stop'] if s['stop'] else 'aus'}")
-    lines.append(f"• LLM: {'ok' if s['llm'].get('ok') else '⚠ ' + str(s['llm'].get('status'))}"
+    lines.append(f"• LLM: {'ok' if s['llm'].get('ok') else 'GESTÖRT: ' + str(s['llm'].get('status'))}"
                  + (f" (ctx {s['llm'].get('n_ctx')})" if s['llm'].get('n_ctx') else ""))
     if s["llm_last"]:
         lines.append(f"  letzter Aufruf: {s['llm_last']}")
@@ -45,10 +45,10 @@ def status_text(app) -> str:
                  f"{s['stale_knowledge']} veraltet")
     r = s["resources"]
     lines.append(f"• RAM frei {r['mem_available_pct']} % · Platte frei {r['disk_free_pct']} % · Load {r['load1']}")
-    lines.append(f"• Audit-Kette: {'ok' if s['audit_chain_ok'] else '⚠ GEBROCHEN'} · letztes Backup: {s['last_backup'] or 'nie'}")
+    lines.append(f"• Audit-Kette: {'ok' if s['audit_chain_ok'] else 'GEBROCHEN'} · letztes Backup: {s['last_backup'] or 'nie'}")
     lines.append(f"• Kanäle: {s['channels']}")
     for w in s["warnings"]:
-        lines.append(f"⚠ {w}")
+        lines.append(f"Warnung: {w}")
     return "\n".join(lines)
 
 

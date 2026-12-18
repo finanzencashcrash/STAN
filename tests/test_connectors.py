@@ -149,7 +149,7 @@ def test_draft_free_send_needs_approval(gapp):
     # WhatsApp-Freigabe vom Owner
     conv = owner_conv(gapp)
     reply = gapp.agent.handle(conv, f"ok {s.approval.short_code}")
-    assert "Ausgeführt" in reply.text and len(g.sent) == 1
+    assert "Erledigt" in reply.text and len(g.sent) == 1
 
 
 def test_send_blocked_when_draft_changed_after_approval(gapp):
@@ -204,7 +204,7 @@ def test_mail_triage_creates_draft_and_calendar_proposal(gapp):
     appr = gapp.approvals.by_code(code)
     assert appr.payload["operation"] == "calendar.create" and "12.01.2027 10:00" in appr.preview
     reply = gapp.agent.handle(owner_conv(gapp), f"ok {code}")
-    assert "Ausgeführt" in reply.text and g.events["e1"]["start"]["dateTime"] == "2027-01-12T10:00:00+01:00"
+    assert "Erledigt" in reply.text and g.events["e1"]["start"]["dateTime"] == "2027-01-12T10:00:00+01:00"
     # Newsletter: kein LLM-Aufruf, keine Meldung
     assert sum(1 for c in gapp.llm.calls if c[0] == "json") == 1
 
@@ -290,12 +290,12 @@ def test_quiz_flow_over_whatsapp(app):
     assert "Frage 1/2" in r.text and "magische Dreieck" in r.text
     app.llm.steps = [{"bewertung": "richtig", "feedback": "Alle drei genannt."}]
     r = app.agent.handle(conv, "Kosten, Zeit, Qualität")
-    assert "✅" in r.text and "Frage 2/2" in r.text
+    assert "Richtig." in r.text and "Frage 2/2" in r.text
     r = app.agent.handle(conv, "weiß nicht")
     assert "Musterlösung" in r.text and "Frage 3/3" in r.text  # falsch -> am Ende wiederholt
     app.llm.steps = [{"bewertung": "teilweise", "feedback": "Puffer fehlt."}]
     r = app.agent.handle(conv, "längster Weg")
-    assert "🏁" in r.text and not app.sessions.get(conv.conv_id).state
+    assert "Runde beendet" in r.text and not app.sessions.get(conv.conv_id).state
     k1 = app.learning.get("C1")
     assert k1["reps"] == 1 and k1["due"] > datetime.now(TZ).date().isoformat()
     assert app.db.one("SELECT COUNT(*) n FROM card_reviews")["n"] == 3
@@ -423,7 +423,7 @@ def test_briefing_includes_extras(wapp):
     from stan.services.briefing import build_briefing
     wapp.cfg.online.weather_place = "Köln"
     b = build_briefing(wapp)
-    assert "🌤 Köln" in b
+    assert "Wetter: Köln" in b
 
 
 def test_ntfy_push_is_opaque(wapp):

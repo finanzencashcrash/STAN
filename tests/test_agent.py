@@ -172,7 +172,7 @@ def test_owner_approves_via_whatsapp_code(app):
     shared = app.sessions.get_or_create("whatsapp", "491700000002", "person_anna", "shared")
     assert "nur für den Besitzer" in app.agent.handle(shared, f"ok {code}").text
     out = app.agent.handle(conv, f"ok {code}").text
-    assert out.startswith("✅") and sent == [("4915112345678", "Bin gleich da")]
+    assert out.startswith("Erledigt") and sent == [("4915112345678", "Bin gleich da")]
     assert "Keine offene Freigabe" in app.agent.handle(conv, f"ok {code}").text
 
 
@@ -228,5 +228,21 @@ def test_llm_down_still_answers_commands(app):
 
     app.llm.chat = boom
     conv = owner_conv(app)
-    assert "nicht erreichbar" in app.agent.handle(conv, "Hallo").text
+    assert "antwortet nicht" in app.agent.handle(conv, "Hallo").text
     assert "Keine Dokumente" in app.agent.handle(conv, "/docs").text or "Noch keine" in app.agent.handle(conv, "/docs").text
+
+
+def test_style_prompt_small_and_emoji_free(app):
+    import re
+    from stan.agent import broker
+    from stan.util import approx_tokens
+    conv = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
+    sp = broker.system_prompt(app, conv)
+    assert approx_tokens(sp) < 400 and "JARVIS" in sp and "No emojis" in sp
+    app.llm.answers = ["Guten Abend."]
+    app.agent.handle(conv, "Hallo")
+    call = app.llm.calls[-1]
+    assert call[0] == "chat" and sum(approx_tokens(m["content"]) for m in call[1]) < 600
+    emoji = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+    for text in ("/hilfe", "/briefing", "/freigaben", "/karten", "/lernen"):
+        assert not emoji.search(app.agent.handle(conv, text).text), text

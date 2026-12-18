@@ -99,7 +99,7 @@ class ChannelHub:
             except Exception as exc:
                 log.exception("Verarbeitung fehlgeschlagen")
                 try:
-                    reply_fn(f"⚠ Interner Fehler: {type(exc).__name__}. Details im Log.")
+                    reply_fn(f"Interner Fehler ({type(exc).__name__}). Details stehen im Log.")
                 except Exception:
                     pass
 

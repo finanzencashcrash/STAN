@@ -40,19 +40,20 @@ CARD_SCHEMA_TMPL = {
                        "antwort": {"type": "string", "minLength": 1, "maxLength": 600},
                        "fundstelle": {"enum": []}}}}}}
 
-CARD_SYSTEM = """Du bist STAN und erstellst Lernkarten aus einem Lerntext. Regeln:
-- Nur Inhalte, die im Text stehen. Keine eigenen Fakten. Zahlen exakt wie im Text.
-- Eine Karte = eine klar beantwortbare Frage (Definition, Zusammenhang, Formel, Unterschied, Ablauf).
-- Antworten kurz (1–3 Sätze oder Stichpunkte). Keine Ja/Nein-Fragen, keine Fragen nach Seitenzahlen.
-- fundstelle = die Stelle in eckigen Klammern, aus der die Antwort stammt.
-- Ist der Abschnitt inhaltsleer (Inhaltsverzeichnis, Literatur, Organisatorisches), gib keine Karten aus."""
+CARD_SYSTEM = """Create flashcards from a study text. German output.
+- Only content stated in the text. Numbers exactly as written.
+- One card = one clearly answerable question (definition, relation, formula, difference, process).
+- Answers 1–3 short lines. No yes/no questions, no questions about page numbers.
+- fundstelle = the bracketed locator the answer comes from.
+- Empty sections (TOC, references, admin): no cards."""
 
 GRADE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["bewertung", "feedback"],
                 "properties": {"bewertung": {"enum": ["richtig", "teilweise", "falsch"]},
                                "feedback": {"type": "string", "maxLength": 300}}}
-GRADE_SYSTEM = """Du bist STAN und bewertest eine Lernkarten-Antwort. Vergleiche die Antwort mit der Musterlösung
-nach Inhalt, nicht nach Wortlaut. richtig = Kern vollständig, teilweise = wesentlicher Teil fehlt/ungenau,
-falsch = falsch oder leer. feedback: ein kurzer Satz, was fehlte oder gut war (Du-Form). Nur JSON."""
+GRADE_SYSTEM = """You are STAN, grading a flashcard answer. Output only JSON.
+- Compare content with the model answer, not wording.
+- richtig = core complete; teilweise = key part missing/vague; falsch = wrong or empty.
+- feedback: German, one short sentence, du-form, dry JARVIS-like wit allowed. No emojis."""
 
 NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
 STOP_WORDS = re.compile(r"^\s*(fertig|stopp?|ende|abbrechen|aufhören|genug|schluss)\s*[.!]?\s*$", re.I)
@@ -217,7 +218,7 @@ class Learning:
 
     # ---------------- Geführte Abfrage ----------------
     def _ask(self, card: dict, i: int, n: int) -> str:
-        return f"❓ Frage {i}/{n} ({card['deck']}):\n{card['question']}"
+        return f"Frage {i}/{n} ({card['deck']}):\n{card['question']}"
 
     def start(self, conv, document_ids: list[str] | None = None) -> str:
         app = self.app
@@ -232,12 +233,12 @@ class Learning:
             if not total:
                 return ("Es gibt noch keine Lernkarten. Schick mir ein Skript oder schreib z. B. "
                         "„Erstelle Lernkarten aus D3“.")
-            return "🎉 Heute ist nichts fällig. Zum Üben: „lernen D3“ (mit Dokument-ID)."
+            return "Heute ist nichts fällig. Wer trotzdem üben will: „lernen D3“."
         state = {"quiz": {"cards": [c["card_id"] for c in cards], "i": 0, "richtig": 0, "teilweise": 0, "falsch": 0,
                           "await_grade": False, "last": None}}
         app.sessions.set_state(conv.conv_id, state)
         conv.state = state
-        intro = (f"📚 Abfrage: {len(cards)} Karten. Antworte frei – „weiß nicht“ zeigt die Lösung, "
+        intro = (f"Abfrage: {len(cards)} Karten. Antworte frei – „weiß nicht“ zeigt die Lösung, "
                  "„fertig“ beendet, „Karte falsch“ meldet eine fehlerhafte Karte.\n\n")
         return intro + self._ask(cards[0], 1, len(cards))
 
@@ -248,7 +249,7 @@ class Learning:
         nxt = self.app.db.one("SELECT MIN(due) d FROM cards WHERE scope=? AND status='active' AND due>?",
                               (conv.scope, _today().isoformat()))["d"]
         tail = f"\nNächste fällige Karten: {date.fromisoformat(nxt).strftime('%d.%m.')}" if nxt else ""
-        return (prefix + f"🏁 Runde beendet: {done} Karten – ✅ {q['richtig']} · 🟡 {q['teilweise']} · ❌ {q['falsch']}"
+        return (prefix + f"Runde beendet: {done} Karten – {q['richtig']} richtig, {q['teilweise']} teilweise, {q['falsch']} falsch."
                 + tail)
 
     def _grade_llm(self, card: dict, answer: str) -> tuple[str, str]:
@@ -268,7 +269,7 @@ class Learning:
         if re.match(r"^\s*karte (ist )?falsch", low) and q.get("last"):
             self.app.executor.run("learning.flag", {"card_id": q["last"], "reason": text[:150]}, scope=conv.scope,
                                   role="runtime")
-            return f"🚩 Karte {q['last']} gemeldet und aus der Abfrage genommen.\n\n" + \
+            return f"Karte {q['last']} gemeldet und aus der Abfrage genommen.\n\n" + \
                 (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards)) if q["i"] < len(cards) else self._finish(conv, q))
         if re.match(r"^\s*doch (richtig|gewusst)", low) and q.get("last") and q.get("last_verdict") in ("falsch", "teilweise"):
             self.app.executor.run("learning.review", {"card_id": q["last"], "grade": 3, "verdict": "korrigiert"},
@@ -278,7 +279,7 @@ class Learning:
             q["last_verdict"] = "richtig"
             self.app.sessions.set_state(conv.conv_id, state)
             conv.state = state
-            return "👍 Als richtig gewertet.\n\n" + (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards))
+            return "Korrigiert: richtig.\n\n" + (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards))
                                                      if q["i"] < len(cards) else self._finish(conv, q))
         card = self.get(cards[q["i"]])
         if card is None:
@@ -322,9 +323,9 @@ class Learning:
         q[verdict] += 1
         q["last"], q["last_verdict"] = card["card_id"], verdict
         q["i"] += 1
-        icon = {"richtig": "✅ Richtig!", "teilweise": "🟡 Teilweise.", "falsch": "❌ Leider nicht."}[verdict]
+        icon = {"richtig": "Richtig.", "teilweise": "Teilweise.", "falsch": "Nicht ganz."}[verdict]
         if SKIP_WORDS.match(answer_text or "") and verdict == "falsch":
-            icon = "📖 Kein Problem."
+            icon = "Dann zur Auflösung."
         fb = f" {feedback}" if feedback else ""
         msg = f"{icon}{fb}\nMusterlösung: {card['answer']} [{card['document_id']}@{card['locator']}]"
         if verdict == "falsch" and cards.count(card["card_id"]) < 2:
