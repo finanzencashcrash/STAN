@@ -2,6 +2,8 @@
 <html lang="de">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/icons/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/icons/icon-180.png"><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#000000">
 <title>STAN – Anmeldung</title>
 <style>
   body{font-family:system-ui,sans-serif;background:#101418;color:#e8eaed;display:grid;place-items:center;height:100vh;margin:0}
@@ -13,7 +15,8 @@
 </head>
 <body>
 <form method="post" action="/login">
-  <h2 style="margin:0">STAN</h2>
+  <img src="/icons/logo.svg" alt="" style="width:72px;height:72px;border-radius:14px;justify-self:center">
+  <h2 style="margin:0;text-align:center;font-family:'Times New Roman',Times,'Liberation Serif',serif;letter-spacing:.1em">STAN</h2>
   <input type="password" name="password" placeholder="Passwort" autofocus required>
   <button type="submit">Anmelden</button>
   <div class="err" id="err">Passwort falsch.</div>

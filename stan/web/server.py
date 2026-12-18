@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from ..ops.approvals import ApprovalError
 from .auth import Sessions, verify_password
@@ -47,6 +47,28 @@ def create_app(app, worker=None) -> FastAPI:
         if not sessions.valid(request.cookies.get(COOKIE)):
             return RedirectResponse("/login")
         return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+
+    ICONS = {p.name: p for p in (STATIC / "icons").iterdir()}
+    TYPES = {".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+
+    @api.get("/icons/{name}")
+    def icon(name: str):
+        p = ICONS.get(name)
+        if not p:
+            raise HTTPException(404)
+        return Response(p.read_bytes(), media_type=TYPES[p.suffix], headers={"Cache-Control": "max-age=86400"})
+
+    @api.get("/favicon.ico")
+    def favicon():
+        return icon("favicon.ico")
+
+    @api.get("/manifest.webmanifest")
+    def manifest():
+        return JSONResponse({"name": "STAN", "short_name": "STAN", "start_url": "/", "display": "standalone",
+                             "background_color": "#000000", "theme_color": "#000000",
+                             "icons": [{"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                                       {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png"}]},
+                            media_type="application/manifest+json")
 
     @api.get("/login", response_class=HTMLResponse)
     def login_page():

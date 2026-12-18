@@ -218,3 +218,11 @@ def test_reflection_report(app):
                                       "description": "Bewerbung X"}, role="runtime")
     rel, text = build_reflection(app, days=3650)
     assert "bewerbung" in text and "ohne festgehaltenes Ergebnis" in text
+
+
+def test_logo_and_favicon_served(client):
+    assert client.get("/favicon.ico").headers["content-type"] == "image/x-icon"
+    r = client.get("/icons/logo.svg")
+    assert r.status_code == 200 and r.text.startswith("<svg")
+    assert client.get("/icons/../server.py").status_code == 404
+    assert client.get("/manifest.webmanifest").json()["icons"]

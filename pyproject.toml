@@ -33,7 +33,7 @@ stan = "stan.cli:main"
 include = ["stan*"]
 
 [tool.setuptools.package-data]
-stan = ["schemas/*.json", "templates/**/*", "web/static/*"]
+stan = ["schemas/*.json", "templates/**/*", "web/static/*", "web/static/icons/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

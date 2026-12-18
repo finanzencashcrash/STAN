@@ -1,3 +1,5 @@
+<p align="center"><img src="stan/web/static/icons/logo.svg" width="96" alt="STAN"></p>
+
 # STAN
 
 STAN ist ein persönliches, lokales Assistenzsystem für **eine Person**: WhatsApp, Web-UI und CLI,
@@ -18,14 +20,28 @@ den Betrieb beschreibt [`docs/BETRIEB.md`](docs/BETRIEB.md).
 | Excel und Notenübersicht vermischt, Noten nicht gefunden | Jedes Dokument bekommt eine **kurze ID** (D1, D2 …), jede Tabelle eine eigene Datenbanktabelle (T1, T2 …). Ein **Working Set** pro Gespräch legt fest, über welche Dokumente gerade gesprochen wird: zuletzt hochgeladen > ausdrücklich genannt > Name/Alias passt. Tools nehmen nur echte IDs an (Enums im Schema). Zahlen aus Tabellen kommen per SQL, nicht aus dem Gedächtnis des Modells. Neue Versionen ersetzen alte sichtbar (`supersedes`). |
 | Modell darf alles | Jede Änderung läuft über den **Executor**: Schema-Prüfung, Rolle, Freigabe, Audit-Kette, Absicht vor der Änderung, Abgleich nach einem Absturz. Nach außen sichtbare Aktionen (Nachrichten senden, Tabellen ändern) brauchen immer eine Freigabe per Code (`ok K7P2Q`). |
 
-## Schnellstart
+## Schnellstart (Ubuntu)
+
+Voraussetzungen:
 
 ```bash
-git clone <dieses Repo> stan && cd stan
+sudo apt install -y git python3-venv python3-pip nodejs npm tesseract-ocr tesseract-ocr-deu borgbackup build-essential cmake
+```
+
+Herunterladen und installieren:
+
+```bash
+git clone https://github.com/finanzencashcrash/stan.git ~/stan
 ```
 
 ```bash
-deploy/install.sh
+cd ~/stan && deploy/install.sh
+```
+
+Später aktualisieren:
+
+```bash
+cd ~/stan && git pull && deploy/install.sh
 ```
 
 Danach llama.cpp und ein Modell einrichten (siehe [Betrieb](docs/BETRIEB.md#llm)) und:
