@@ -132,7 +132,7 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
     now = utcnow().astimezone(BERLIN)
     wd = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     parts = [f"Jetzt: {wd[now.weekday()]}, {berlin()} (Europe/Berlin)"]
-    if task_class in ("calendar", "planning", "mail", "memory"):
+    if task_class in ("calendar", "planning", "mail", "memory", "reminder"):
         # deterministische Datumshilfe: kleine Modelle verrechnen sich sonst bei „nächsten Freitag“
         days = [now + timedelta(days=i) for i in range(1, 15)]
         parts.append("Datumshilfe: " + ", ".join(f"{wd[d.weekday()][:2]} {d.strftime('%Y-%m-%d')}" for d in days))

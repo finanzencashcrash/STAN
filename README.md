@@ -62,7 +62,7 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 
 ## Was drin ist
 
-- **Kanäle:** WhatsApp (Baileys-Sidecar, QR-Code in der Web-UI), lokale Web-UI (Chat mit Streaming, Dokumente, Freigaben, Status, WhatsApp), CLI.
+- **Kanäle:** WhatsApp (Baileys-Sidecar, QR-Code in der Web-UI; läuft auch auf deiner eigenen Nummer über den Self-Chat „Nachricht an dich selbst“, STAN antwortet mit „STAN: “), lokale Web-UI (Chat mit Streaming, Dokumente, Freigaben, Status, WhatsApp), CLI.
 - **Dokumente:** PDF (inkl. Tabellen, OCR-Fallback), DOCX, PPTX, XLSX (Werte und Formeln), CSV, HTML/Markdown/Text, Bilder (OCR), Audio (faster-whisper). Ablauf: Quarantäne → SHA-256 → unverändertes Original im Archiv → Manifest → Segmente mit Fundstellen (`page:3`, `sheet:Noten!A1:D9`) → Suchindex → Knowledge.
 - **Tabellen:** Jedes Sheet wird eine SQLite-Tabelle mit Excel-Zeilennummern. Abfragen sind read-only, auf erlaubte Tabellen beschränkt und haben ein Zeitlimit. Tabellen ändern geht nur mit Delta-Vorschau, Freigabe, Snapshot und neuer Version.
 - **Suche:** SQLite FTS5 + exakte Zahlensuche + optional Embeddings, zusammengeführt mit RRF. Jederzeit neu aufbaubar.
@@ -73,6 +73,8 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 - **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen nur mit Freigabe, Vorschau in Europe/Berlin mit MEZ/MESZ. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
 - **Lernen:** Lernkarten aus deinen Skripten, jede mit Fundstelle. Antworten mit unbelegten Zahlen werden verworfen. Geführte Abfrage per WhatsApp: STAN fragt, bewertet deine Antwort und zeigt die Musterlösung. Wiederholungen nach festem Plan (wie Karteikarten-Apps), Export als TSV.
 - **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
+- **Assistenz im Chat:** Erinnerungen mit Wiederholung („werktags um 7:30 …“), Wochenplan sonntags und per `/woche`, Suche im gesamten Chatverlauf, Hintergrundrecherche mit Quellenbericht als Dokument, schnelle Folgenachrichten werden zusammengefasst, Zitat-Antworten verstehen den Bezug („ok“ auf eine Freigabe genügt), Zwischenmeldung bei langen Antworten.
+- **Sprache und Bilder (optional, lokal):** Sprachnachrichten werden transkribiert und wie Text behandelt, Antwort auf Wunsch als Sprachnachricht (Piper). Fotos beschreibt ein zweiter llama-server mit Vision-Modell.
 - **Handy-Push:** ntfy mit neutralem Text auf dem Sperrbildschirm („Freigabe erforderlich“, „Termin in Kürze“). Inhalte gibt es nur in WhatsApp oder der Web-UI.
 - **Trading:** nur lesende Statistik aus Journalen (Netto, Profit Factor, Drawdown, Trefferquote). Keine Order-Funktionen.
 
@@ -80,7 +82,7 @@ Ansprache: STAN heißt fest STAN. „Stan, …“ oder „Hey Stan“ am Anfang 
 
 ## Bewusst nicht drin
 
-GPU-Pfade, Graph-Datenbank (P7), Skill-Inkubator/MCP (E09), NAS-/Geräte-Sync (E10, es gibt nur den lokalen Inbox-Ordner), Wakeword/Sprachausgabe (Sprachnachrichten werden aber transkribiert), Paketverfolgung und automatischer Trading-Log-Import sind nicht gebaut oder stehen auf `proposed`. Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Browser-Automation, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
+GPU-Pfade, Graph-Datenbank (P7), Skill-Inkubator/MCP (E09), NAS-/Geräte-Sync (E10, es gibt nur den lokalen Inbox-Ordner), Wakeword/Live-Sprachsteuerung, Paketverfolgung und automatischer Trading-Log-Import sind nicht gebaut oder stehen auf `proposed`. Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Browser-Automation, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
 
 ## Entwicklung
 

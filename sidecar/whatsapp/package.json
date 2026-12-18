@@ -6,7 +6,7 @@
   "type": "module",
   "main": "index.mjs",
   "engines": { "node": ">=20" },
-  "scripts": { "start": "node index.mjs" },
+  "scripts": { "start": "node index.mjs", "test": "node --test lib.test.mjs" },
   "dependencies": {
     "baileys": "7.2.4",
     "pino": "10.4.0",

@@ -363,12 +363,23 @@ def cmd_doctor(args) -> int:
         print(f"Embedding-Server: {'✓' if app.embedder.health() else '✗'}")
     print(f"Web-Passwort: {'✓' if app.cfg.web.password_hash else '✗ (stan passwd)'}")
     print(f"Secrets: {'✓' if app.cfg.secrets.get('STAN_WEB_SECRET') else '✗ (stan init)'}")
-    for tool, why in (("tesseract", "OCR für Scans/Bilder"), ("borg", "Backup"), ("node", "WhatsApp-Sidecar")):
+    for tool, why in (("tesseract", "OCR für Scans/Bilder"), ("borg", "Backup"), ("node", "WhatsApp-Sidecar"),
+                      ("ffmpeg", "Sprachantworten"), (app.cfg.voice.piper_bin, "Sprachantworten (Piper)")):
         print(f"{tool}: {'✓' if shutil.which(tool) else '– nicht installiert'} ({why})")
     g = app.cfg.google
     print(f"Google (Gmail/Kalender): {'aus' if not g.enabled else ('✓ verbunden, Stufe ' + g.stage) if app.google.connected() else '✗ nicht angemeldet (stan google login)'}")
     o = app.cfg.online
     print(f"Websuche: {o.searxng_url or 'aus'} · Wetter: {o.weather_place or 'aus'} · Newsfeeds: {len(o.news_feeds)}")
+    v = app.cfg.voice
+    print(f"Sprachnachrichten: Transkription {'✓' if app.voice.can_transcribe() else '– aus/fehlt (pip install stan[stt])'}"
+          f" · Sprachantwort {'✓' if app.voice.can_speak() else 'aus' if not v.reply_with_voice else '✗ Piper/Modell/ffmpeg fehlt'}")
+    if app.cfg.vision.enabled:
+        try:
+            import httpx
+            vok = httpx.get(app.cfg.vision.base_url.rstrip("/") + "/health", timeout=3).status_code == 200
+        except Exception:
+            vok = False
+        print(f"Vision-Server {app.cfg.vision.base_url}: {'✓' if vok else '✗ (systemctl --user start stan-vision)'}")
     print(f"Handy-Push (ntfy): {'✓ ' + app.cfg.notify.ntfy_url if app.push.enabled else 'aus'}")
     print(f"Audit-Kette: {'✓' if app.audit.verify_chain()[0] else '✗ gebrochen'}")
     print(f"STOP: {'AKTIV' if app.stop.active() else 'aus'}")

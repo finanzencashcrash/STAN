@@ -39,6 +39,7 @@ def _backup(app, args, scope):
 
 
 def register(ex) -> None:
+    register_reminders(ex)
     empty = {"type": "object", "additionalProperties": False, "properties": {}}
     ex.register(Operation("stop.set", {"type": "object", "additionalProperties": False, "properties": {
         "reason": {"type": "string"}, "actor": {"type": "string"}}}, _stop_set,
@@ -49,3 +50,39 @@ def register(ex) -> None:
     ex.register(Operation("briefing.write", empty, _briefing, roles={"owner", "system"}))
     ex.register(Operation("backup.run", empty, _backup, roles={"owner", "maintenance", "system"},
                           allowed_during_stop=True, side_effects=["Backupmedium"]))
+
+
+# ---------------- Erinnerungen ----------------
+def _reminder_create(app, a, scope):
+    from datetime import timedelta
+    from .reminders import parse_when
+    from ..util import utcnow
+    try:
+        when = parse_when(a)
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    if when < utcnow() - timedelta(minutes=1) and not a.get("recur"):
+        raise OperationError("Zeitpunkt liegt in der Vergangenheit")
+    r = app.reminders.create(scope, a["text"], when, a.get("recur"))
+    return OpResult(r, target_ref=f"reminder:{r['id']}")
+
+
+def _reminder_cancel(app, a, scope):
+    if not app.reminders.cancel(scope, a["id"]):
+        raise OperationError(f"Keine aktive Erinnerung {a['id']}")
+    return OpResult({"gelöscht": a["id"].upper()}, target_ref=f"reminder:{a['id'].upper()}")
+
+
+def register_reminders(ex) -> None:
+    ex.register(Operation("reminder.create", {
+        "type": "object", "additionalProperties": False, "required": ["text"],
+        "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 500},
+                       "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
+                       "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
+                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
+                       "recur": {"enum": ["daily", "weekdays", "weekly", "monthly"]}}},
+        _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"]))
+    ex.register(Operation("reminder.cancel", {
+        "type": "object", "additionalProperties": False, "required": ["id"],
+        "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}}},
+        _reminder_cancel, roles={"owner", "runtime"}, side_effects=["Erinnerung löschen"]))

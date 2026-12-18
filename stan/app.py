@@ -142,6 +142,21 @@ class App:
         return Learning(self)
 
     @cached_property
+    def reminders(self):
+        from .services.reminders import Reminders
+        return Reminders(self)
+
+    @cached_property
+    def voice(self):
+        from .channels.voice import Voice
+        return Voice(self)
+
+    @cached_property
+    def vision(self):
+        from .connectors.vision import Vision
+        return Vision(self)
+
+    @cached_property
     def push(self):
         from .channels.push import Push
         return Push(self)

@@ -67,6 +67,15 @@ class WhatsAppConfig:
     # Tägliches Briefing per WhatsApp an Owner (ausdrückliche Ausnahme, Standard aus)
     daily_briefing: bool = False
     briefing_hour: int = 7
+    # Wochenplan sonntags per WhatsApp (Kalender, Fristen, fällige Karten, offene Mails)
+    weekly_plan: bool = True
+    weekly_plan_hour: int = 18
+    # Self-Chat wie bei OpenClaw: „Nachricht an dich selbst“ ist der STAN-Chat (eigene Nummer = Owner)
+    self_chat: bool = True
+    # Schnell hintereinander gesendete Nachrichten zu einer zusammenfassen (Sekunden, 0 = aus)
+    debounce_s: float = 2.0
+    # Nach so vielen Sekunden ohne Antwort eine kurze Zwischenmeldung senden (0 = aus)
+    progress_after_s: float = 25.0
 
 
 @dataclass
@@ -147,6 +156,36 @@ class NotifyConfig:
 
 
 @dataclass
+class VoiceConfig:
+    """Sprachnachrichten: eingehend lokal transkribieren (faster-whisper), Antwort optional als Sprachnachricht (Piper)."""
+    transcribe: bool = True
+    whisper_model: str = "small"
+    reply_with_voice: bool = False    # true = auf Sprachnachrichten zusätzlich per Sprachnachricht antworten
+    piper_bin: str = "piper"
+    piper_model: str | None = None    # z. B. /opt/piper/de_DE-thorsten-high.onnx
+    ffmpeg_bin: str = "ffmpeg"
+    max_chars: int = 600
+
+
+@dataclass
+class VisionConfig:
+    """Bildverständnis über einen zweiten llama-server mit Vision-Modell (--mmproj), siehe deploy/stan-vision.service."""
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:8082"
+    max_tokens: int = 500
+    timeout_s: int = 300
+    save_description: bool = True     # Beschreibung als durchsuchbares Dokument ablegen
+
+
+@dataclass
+class ResearchConfig:
+    """Hintergrund-Recherche: Suchanfragen, ≤ max_pages Quellen lesen, Bericht als Dokument ablegen."""
+    max_queries: int = 3
+    max_pages: int = 5
+    page_chars: int = 6000
+
+
+@dataclass
 class Config:
     root: Path
     config_path: Path
@@ -163,6 +202,9 @@ class Config:
     learning: LearningConfig = field(default_factory=LearningConfig)
     online: OnlineConfig = field(default_factory=OnlineConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    research: ResearchConfig = field(default_factory=ResearchConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
@@ -213,6 +255,9 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         learning=_merge(LearningConfig, data.get("learning")),
         online=_merge(OnlineConfig, data.get("online")),
         notify=_merge(NotifyConfig, data.get("notify")),
+        voice=_merge(VoiceConfig, data.get("voice")),
+        vision=_merge(VisionConfig, data.get("vision")),
+        research=_merge(ResearchConfig, data.get("research")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
     return cfg
@@ -255,6 +300,11 @@ whatsapp:
   max_media_mb: 40
   daily_briefing: false   # true = Briefing morgens per WhatsApp an dich
   briefing_hour: 7
+  weekly_plan: true        # sonntags Wochenplan per WhatsApp
+  weekly_plan_hour: 18
+  self_chat: true          # „Nachricht an dich selbst“ = STAN-Chat (STAN antwortet mit „STAN: …“)
+  debounce_s: 2.0          # schnelle Folgenachrichten zusammenfassen
+  progress_after_s: 25     # Zwischenmeldung bei langen Antworten
 
 web:
   host: 127.0.0.1
@@ -296,6 +346,17 @@ online:
   news_feeds: []           # RSS/Atom-URLs
   news_keywords: []        # z. B. ["Projektmanagement", "DAX", "Werkstudent"]
   weather_place: null      # z. B. Köln
+
+# Sprachnachrichten: Transkription lokal (pip install 'stan[stt]'), Sprachantwort mit Piper (optional)
+voice:
+  transcribe: true
+  reply_with_voice: false
+  piper_model: null        # z. B. /opt/piper/de_DE-thorsten-high.onnx
+
+# Bildverständnis: zweiter llama-server mit Vision-Modell (deploy/systemd/stan-vision.service)
+vision:
+  enabled: false
+  base_url: http://127.0.0.1:8082
 
 notify:
   ntfy_url: null           # z. B. https://ntfy.sh – Topic in secrets.env: STAN_NTFY_TOPIC

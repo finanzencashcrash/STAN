@@ -1,0 +1,15 @@
+[Unit]
+Description=STAN Vision (llama.cpp server mit Bildmodell, CPU) – optional, vision.enabled: true
+After=network.target
+
+[Service]
+EnvironmentFile=%h/.config/stan/llama.env
+# Eigenes kleines Vision-Modell + mmproj, eigener Port: Chat-Slots des Hauptmodells bleiben unberührt.
+ExecStart=/bin/sh -c 'exec "$LLAMA_BIN" -m "$VISION_MODEL" --mmproj "$VISION_MMPROJ" --host 127.0.0.1 \
+  --port "$VISION_PORT" -c 8192 --parallel 1 -t "$VISION_THREADS" -ngl 0 --no-webui'
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target

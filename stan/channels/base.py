@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import logging
 import queue
+import random
+import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 log = logging.getLogger("stan.channels")
+
+# Befehle und Freigabecodes werden nie mit anderen Nachrichten zusammengefasst
+NO_MERGE = re.compile(r"^\s*([/!]\w+|(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$|(fertig|stopp?|ende)\W*$)", re.I)
+PROGRESS = ["Läuft noch. Gründlichkeit hat ihren Preis.", "Bin dran. Die CPU gibt ihr Bestes.",
+            "Dauert einen Moment länger. Ich melde mich gleich.", "Noch in Arbeit. Qualität vor Tempo, ausnahmsweise."]
 
 
 @dataclass
@@ -19,6 +26,14 @@ class Inbound:
     message_id: str | None = None
     is_group: bool = False
     group_id: str | None = None
+    quoted: str | None = None     # Text der zitierten Nachricht (Antwort auf …)
+    self_chat: bool = False       # WhatsApp „Nachricht an dich selbst“ (nur vom Sidecar gesetzt)
+    voice: bool = False           # Anhang ist eine Sprachnachricht -> transkribieren statt ablegen
+    reply_to: str | None = None   # Kanaladresse für Zwischenmeldungen/Sprachantwort
+
+
+def mergeable(msg: Inbound) -> bool:
+    return bool(msg.text.strip()) and not msg.attachments and not msg.voice and not NO_MERGE.match(msg.text)
 
 
 class ChannelHub:
@@ -49,6 +64,8 @@ class ChannelHub:
         if msg.channel in ("web", "cli"):
             return "owner", "owner"
         if msg.channel == "whatsapp":
+            if msg.self_chat and cfg.self_chat and not msg.is_group:
+                return "owner", "owner"
             if msg.is_group:
                 if msg.group_id not in cfg.allow_groups or msg.peer not in cfg.owner_numbers:
                     return None
@@ -90,18 +107,78 @@ class ChannelHub:
         return True
 
     def _drain(self, key: str, q: queue.Queue) -> None:
+        pending = None
         while True:
-            msg, (scope, role), reply_fn = q.get()
-            try:
-                conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, scope, role)
-                reply = self.app.agent.handle(conv, msg.text, msg.attachments)
-                reply_fn(reply.text)
-            except Exception as exc:
-                log.exception("Verarbeitung fehlgeschlagen")
+            msg, ident, reply_fn = pending or q.get()
+            pending = None
+            wait = self.app.cfg.whatsapp.debounce_s if msg.channel == "whatsapp" else 0
+            if wait > 0 and mergeable(msg):
+                # Kurz warten: „Hey“ + „kannst du…“ + „und morgen?“ werden ein Turn statt drei
+                while True:
+                    try:
+                        nxt = q.get(timeout=wait)
+                    except queue.Empty:
+                        break
+                    if mergeable(nxt[0]) and nxt[1] == ident:
+                        n = nxt[0]
+                        msg = replace(msg, text=f"{msg.text}\n{n.text}", message_id=n.message_id,
+                                      quoted=msg.quoted or n.quoted)
+                        reply_fn = nxt[2]
+                    else:
+                        pending = nxt
+                        break
+            self._process(msg, ident, reply_fn)
+
+    def _process(self, msg: Inbound, ident: tuple[str, str], reply_fn) -> None:
+        scope, role = ident
+        ch = self.get(msg.channel)
+        timer = None
+        after = self.app.cfg.whatsapp.progress_after_s if msg.channel == "whatsapp" else 0
+        if after > 0 and msg.reply_to and hasattr(ch, "progress"):
+            timer = threading.Timer(after, lambda: ch.progress(msg.reply_to, random.choice(PROGRESS)))
+            timer.daemon = True
+            timer.start()
+        try:
+            conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, scope, role)
+            text, attachments, spoken = msg.text, msg.attachments, False
+            if msg.voice and attachments:
+                heard, problem = self._transcribe(attachments[0])
+                if problem:
+                    reply_fn(problem)
+                    return
+                text, attachments, spoken = (f"{text}\n{heard}".strip() if text else heard), [], True
+            reply = self.app.agent.handle(conv, text, attachments, quoted=msg.quoted)
+            if timer:
+                timer.cancel()
+            reply_fn(reply.text)
+            if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:
-                    reply_fn(f"Interner Fehler ({type(exc).__name__}). Details stehen im Log.")
-                except Exception:
-                    pass
+                    ch.send_voice(msg.reply_to or msg.peer, self.app.voice.synthesize(reply.text))
+                except Exception as exc:
+                    log.warning("Sprachantwort fehlgeschlagen: %s", exc)
+        except Exception as exc:
+            log.exception("Verarbeitung fehlgeschlagen")
+            try:
+                reply_fn(f"Interner Fehler ({type(exc).__name__}). Details stehen im Log.")
+            except Exception:
+                pass
+        finally:
+            if timer:
+                timer.cancel()
+
+    def _transcribe(self, att: tuple[str, bytes]) -> tuple[str, str | None]:
+        voice = self.app.voice
+        if not voice.can_transcribe():
+            return "", "Sprachnachricht erhalten, aber ohne lokale Transkription kann ich sie nicht hören " \
+                       "(pip install 'stan[stt]'). Bis dahin bitte tippen."
+        try:
+            heard = voice.transcribe(att[1], att[0])
+        except Exception as exc:
+            log.warning("Transkription fehlgeschlagen: %s", exc)
+            return "", f"Transkription fehlgeschlagen ({type(exc).__name__}). Bitte nochmal oder tippen."
+        if not heard:
+            return "", "Nichts Verständliches gehört. Rauschen ist kein Auftrag."
+        return heard, None
 
     def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders") -> bool:
         """Owner benachrichtigen: vollständiger Text per WhatsApp, optional neutraler Push (ohne Inhalt).
@@ -109,7 +186,9 @@ class ChannelHub:
         Ist WhatsApp nicht erreichbar, wird immer ein neutraler Push versucht, damit nichts verloren geht."""
         delivered = False
         wa = self.get("whatsapp")
-        for num in self.app.cfg.whatsapp.owner_numbers[:1]:
+        target = wa.owner_target() if wa and hasattr(wa, "owner_target") else \
+            (self.app.cfg.whatsapp.owner_numbers[:1] or [None])[0]
+        for num in [target] if target else []:
             if wa:
                 try:
                     wa.send_text(num, text)

@@ -108,15 +108,43 @@ und kommt in den Prompt. Unbestätigte Annahmen über dich nutzt STAN nicht.
 2. Web-UI → Tab **WhatsApp** → QR-Code mit WhatsApp → *Verknüpfte Geräte* scannen.
 3. Die Sitzung liegt in `~/.config/stan/whatsapp-auth/`. Wenn du den Ordner löschst, musst du neu koppeln.
 
-Wer mit STAN sprechen darf:
+### Eigene Nummer: Self-Chat (wie bei OpenClaw)
+
+STAN kann direkt an deiner eigenen WhatsApp-Nummer hängen. Dann ist der Chat **„Nachricht an dich
+selbst“** (oben in der Chatliste: dein eigener Name, „Du“) der STAN-Chat:
+
+- Was du dort schreibst, ist eine Eingabe an STAN. Du bist automatisch Owner, auch ohne `owner_numbers`.
+- STAN antwortet im selben Chat mit dem Präfix **„STAN: “**. Die eigenen Antworten erkennt der Sidecar an
+  gemerkten Nachrichten-IDs (20 Min.) und am Präfix, deshalb antwortet STAN nie auf sich selbst.
+- Was du vom Handy an andere schreibst, wird **nie** verarbeitet. Gruppen auch nicht, außer freigegeben.
+- Lesebestätigungen und „schreibt …“ gibt es im Self-Chat nicht.
+- Erinnerungen, Wochenplan und Mail-Hinweise landen ebenfalls im Self-Chat.
+- Abschalten: `whatsapp.self_chat: false`. Anderes Präfix: Umgebungsvariable `STAN_WA_SELF_PREFIX`
+  in der Sidecar-Unit.
+
+Alternative: eine zweite Nummer (Prepaid-SIM, WhatsApp Business) für STAN koppeln und deine Nummer in
+`owner_numbers` eintragen. Dann schreibst du STAN wie einem Kontakt.
+
+Wer sonst mit STAN sprechen darf:
 
 - `owner_numbers` sind Vollzugriff.
 - `shared_contacts: {"4915…": person_anna}` bekommen einen eigenen, getrennten Bereich (`shared/person_anna/`) ohne Zugriff auf deine Daten und mit eingeschränkten Tools.
 - Gruppen nur, wenn sie in `allow_groups` stehen **und** du selbst schreibst.
 - Alle anderen werden ignoriert und protokolliert.
 
-Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder, Sprachnachrichten)
-werden wie Uploads verarbeitet.
+Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder) werden wie Uploads
+verarbeitet.
+
+Komfort im Chat:
+
+- **Mehrere schnelle Nachrichten** („Hey“ + „was steht morgen an?“) werden zu einem Auftrag
+  zusammengefasst (`whatsapp.debounce_s`, Standard 2 s). Befehle und Freigabecodes nie.
+- **Zitieren**: Antwortest du per Wischen auf eine Nachricht, kennt STAN den Bezug. „ok“ auf eine
+  Freigabe-Nachricht genügt, „und am Freitag?“ auf eine Terminliste geht an den Kalender.
+- **Zwischenmeldung**: Dauert eine Antwort länger als `whatsapp.progress_after_s` (25 s), sagt STAN kurz Bescheid.
+- **Sprachnachrichten** werden lokal transkribiert und wie getippter Text behandelt
+  (`pip install -e '.[stt]'`). Mit Piper antwortet STAN auf Sprachnachrichten auch per Sprachnachricht, siehe unten.
+- **Bilder** beschreibt ein lokales Vision-Modell (optional, siehe unten). Ohne läuft nur OCR.
 
 ## Bedienung
 
@@ -138,6 +166,10 @@ Im Chat (WhatsApp, Web, CLI):
 | `/lernen`, `/lernen D3`, „frag mich ab“ | Lernabfrage starten. „weiß nicht“ zeigt die Lösung, „doch richtig“ korrigiert die Bewertung, „Karte falsch“ meldet eine Karte, „fertig“ beendet |
 | `/karten` | Lernstand je Stapel |
 | `/wetter`, `/news` | Wetter, gesammelte Meldungen |
+| `/erinnerungen` | geplante Erinnerungen (R1, R2 …). „Erinnere mich morgen um 9 an …“, „jeden Montag um 8 …“, „lösche R2“ |
+| `/woche` | Wochenplan: Termine, Fristen, Erinnerungen, Mails mit Antwortbedarf, fällige Karten, drei Prioritäten |
+| `/recherche THEMA`, „recherchier …“ | Hintergrundrecherche mit Bericht als Dokument |
+| „was hab ich dir zu … gesagt?“ | durchsucht den gesamten Chatverlauf, auch ältere Teile |
 
 Ansprechen geht auch natürlich: „Stan, was hab ich morgen?“, „Stan, erstelle Lernkarten aus D3“.
 
@@ -222,6 +254,55 @@ online:
 Suchanfragen mit deinem Namen, Kontakten, Telefonnummern oder Mailadressen brauchen eine Freigabe, weil
 sie an externe Suchmaschinen gehen. Webseiten im lokalen Netz (Router, llama-server, Sidecar) ruft STAN nie auf.
 
+**Recherche** („recherchier Wärmepumpen-Förderung 2027“) läuft im Hintergrund: bis zu 3 Suchanfragen,
+höchstens 5 Quellen gelesen, Bericht mit nummerierten Quellen als Dokument abgelegt (danach normal
+befrag- und zitierbar), Kurzfazit per WhatsApp. Themen mit persönlichen Begriffen startet STAN nicht.
+
+## Erinnerungen und Wochenplan
+
+- „Erinnere mich in 20 Minuten an die Wäsche“, „morgen um 9 an den Zahnarzt“, „werktags um 7:30 an Vitamin D“.
+  Wiederholung: täglich, werktags, wöchentlich, monatlich. Zustellung per WhatsApp (und Push, falls eingerichtet).
+- War der PC aus, kommt die Erinnerung beim Start mit dem Hinweis „verspätet“. Wiederholungen werden
+  nicht mehrfach nachgeholt.
+- Sonntags ab 18 Uhr schickt STAN den Wochenplan (`whatsapp.weekly_plan`, `weekly_plan_hour`). Jederzeit: `/woche`.
+
+## Sprachnachrichten und Sprachantwort (optional)
+
+Transkription eingehender Sprachnachrichten (lokal, CPU):
+
+```bash
+cd ~/stan && .venv/bin/pip install -e '.[stt]'
+```
+
+Antwort zusätzlich als Sprachnachricht (Piper, offline):
+
+```bash
+sudo apt install ffmpeg
+# Piper-Binary von github.com/rhasspy/piper (Release für Linux x86_64) nach /opt/piper entpacken,
+# deutsche Stimme (z. B. de_DE-thorsten-high.onnx + .onnx.json) daneben legen.
+```
+
+```yaml
+voice:
+  reply_with_voice: true
+  piper_bin: /opt/piper/piper
+  piper_model: /opt/piper/de_DE-thorsten-high.onnx
+```
+
+Vorgelesen wird eine Kurzfassung ohne Quellenangaben, Links und Freigabecodes. Der volle Text kommt immer mit.
+
+## Bildverständnis (optional)
+
+Ein zweiter llama-server mit Vision-Modell (z. B. Qwen2.5-VL-7B Q4 + mmproj, ca. 6 GB RAM):
+
+1. Modell und mmproj nach `/opt/models`, Pfade in `~/.config/stan/llama.env` (`VISION_MODEL`, `VISION_MMPROJ`).
+2. `systemctl --user enable --now stan-vision`
+3. `stan.yaml`: `vision: {enabled: true}`
+
+Schickst du ein Foto ohne Text, beschreibt STAN es, inklusive lesbarer Texte und Zahlen. Mit Frage
+(„wann ist die Deadline?“) fließt die Beschreibung in die Antwort ein. Die Beschreibung wird als
+durchsuchbares Dokument abgelegt. Auf CPU dauert ein Bild je nach Modell 20–90 Sekunden.
+
 ## Handy-Push (ntfy)
 
 1. App **ntfy** installieren (Android/iOS).
@@ -284,6 +365,7 @@ löscht STAN nie selbst (kein `prune`).
 | „Das Sprachmodell ist gerade nicht erreichbar“ | `systemctl --user status stan-llm`, `journalctl --user -u stan-llm` |
 | Erste Antwort langsam, danach schnell | normal: Der Slot-Cache wird beim ersten Mal gefüllt |
 | Jede Antwort langsam | `/status` → `cache_n` niedrig? Dann stimmt etwas mit dem Slot nicht, oder der Kontext ist voll. `stan doctor` |
+| Self-Chat reagiert nicht | `stan doctor`; im Sidecar-Log nach „WhatsApp verbunden“ suchen; nur der Chat „Nachricht an dich selbst“ zählt |
 | WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
 | Suche findet nichts | `stan reindex` |
 | Falsches Dokument benutzt | `/neu`, dann mit ID fragen, oder `/alias` setzen |

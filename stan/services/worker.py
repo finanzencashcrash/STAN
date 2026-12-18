@@ -54,11 +54,15 @@ class Worker:
         self.schedule()
         if not app.stop.active():
             self.scan_inbox()
+            try:
+                app.reminders.deliver()
+            except Exception as exc:
+                log.warning("Erinnerungen: %s", exc)
             self.connectors()
         if app.resources.background_paused():
             return
-        got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "reflection",
-                                                    "briefing"], lease_s=1800)
+        got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
+                                                    "reflection", "briefing", "weekly_plan"], lease_s=1800)
         if got:
             self.run_task(*got)
 
@@ -95,6 +99,24 @@ class Worker:
                     app.channels.notify_owner(
                         f"{len(ids)} Lernkarten aus {did} erstellt. „lernen {did}“ startet die Abfrage." if ids
                         else f"Aus {did} ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
+            elif task.kind == "research":
+                from .research import ResearchError, run_research, summary_line
+                try:
+                    res = run_research(app, task.scope, task.payload["topic"])
+                except ResearchError as exc:
+                    app.ledger.finish(lease, "done", result={"error": str(exc)})
+                    if task.scope == "owner":
+                        app.channels.notify_owner(f"Recherche „{task.payload['topic']}“ abgebrochen: {exc}")
+                    return
+                app.ledger.check_fence(lease)
+                app.ledger.finish(lease, "done", result={k: res[k] for k in ("document_id", "sources", "topic")})
+                if task.scope == "owner":
+                    app.channels.notify_owner(summary_line(res), push="STAN: Recherche fertig", push_kind="reminders")
+            elif task.kind == "weekly_plan":
+                from .weekly import build_week
+                text = build_week(app)
+                app.ledger.finish(lease, "done", result={"chars": len(text)})
+                app.channels.notify_owner(text, push="STAN: Wochenplan", push_kind="reminders")
             elif task.kind == "reflection":
                 from .reflection import write_reflection
                 app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
@@ -150,6 +172,9 @@ class Worker:
         now = datetime.now(BERLIN)
         if now.hour >= app.cfg.whatsapp.briefing_hour:
             app.ledger.add("briefing", {}, priority=6, dedupe_key=f"briefing:{now.date().isoformat()}")
+        wa = app.cfg.whatsapp
+        if wa.enabled and wa.weekly_plan and now.weekday() == 6 and now.hour >= wa.weekly_plan_hour:
+            app.ledger.add("weekly_plan", {}, priority=6, dedupe_key=f"weekly:{now.date().isoformat()}")
         if now.day == 1 and now.hour >= 6:
             app.ledger.add("reflection", {}, priority=8, dedupe_key=f"reflection:{now.strftime('%Y-%m')}")
 

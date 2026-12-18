@@ -2,6 +2,9 @@
 // - verbindet sich per Baileys (WhatsApp Web Multi-Device), QR-Login
 // - leitet eingehende Nachrichten (Text, Dokumente, Bilder, Audio) an STAN weiter (POST /internal/whatsapp/inbound)
 // - nimmt Sendeaufträge von STAN an (POST /send) – nur über 127.0.0.1 mit Token
+// - Self-Chat („Nachricht an dich selbst“) wie bei OpenClaw: eigene Nachrichten im eigenen Chat sind Eingaben,
+//   STANs eigene Antworten werden über gemerkte Nachrichten-IDs (20 Min.) und das Präfix „STAN:“ erkannt.
+//   Was du vom Handy an andere schreibst, wird nie verarbeitet.
 // Keine Logik, kein Gedächtnis, keine Entscheidungen: das macht STAN.
 
 import http from "node:http";
@@ -17,6 +20,7 @@ import makeWASocket, {
 } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { OutboundCache, classify, isSelfChat as isSelfChatFor, jidToPhone, quotedOf, selfIdsOf, textOf, unwrap } from "./lib.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.STAN_WA_PORT || 8790);
@@ -36,13 +40,12 @@ let sock = null;
 let state = "starting";
 let lastQr = null;
 let retry = 0;
+let connectedAt = 0;
 const seen = new Map(); // message-id -> ts (Dedupe bei Reconnect)
-
-function jidToPhone(jid) {
-  if (!jid || !jid.endsWith("@s.whatsapp.net")) return null;
-  return jid.split("@")[0].split(":")[0];
-}
-
+const SELF_PREFIX = process.env.STAN_WA_SELF_PREFIX ?? "STAN: ";
+const outbound = new OutboundCache(); // eigene gesendete message-ids (Echo-Schutz im Self-Chat)
+const selfIds = () => selfIdsOf(sock?.user);
+const isSelfChat = (remote, alt) => isSelfChatFor(selfIds(), remote, alt);
 async function resolvePhone(candidates) {
   for (const c of candidates) {
     const p = jidToPhone(c);
@@ -58,17 +61,6 @@ async function resolvePhone(candidates) {
     }
   }
   return null;
-}
-
-function unwrap(message) {
-  let m = message || {};
-  for (let i = 0; i < 5; i++) {
-    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message ||
-      m.documentWithCaptionMessage?.message || m.editedMessage?.message;
-    if (!inner) break;
-    m = inner;
-  }
-  return m;
 }
 
 function extFor(mime) {
@@ -94,24 +86,28 @@ async function forward(payload) {
   }
 }
 
-async function onMessage(msg) {
-  if (!msg?.message || msg.key?.fromMe) return;
+async function onMessage(msg, upsertType) {
+  if (!msg?.message) return;
   const id = msg.key?.id;
+  const remote = msg.key?.remoteJid || "";
+  const m0 = unwrap(msg.message);
+  const ts = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) * 1000;
+  const c = classify({ key: msg.key, text: textOf(m0), upsertType, timestampMs: ts, connectedAt, me: selfIds(),
+                       outbound, selfPrefix: SELF_PREFIX });
+  if (!c) return;
+  const { selfChat, isGroup } = c;
   if (id) {
     if (seen.has(id)) return;
     seen.set(id, Date.now());
     if (seen.size > 5000) for (const k of [...seen.keys()].slice(0, 1000)) seen.delete(k);
   }
-  const remote = msg.key.remoteJid || "";
-  if (remote === "status@broadcast" || remote.endsWith("@newsletter")) return;
-  const isGroup = remote.endsWith("@g.us");
-  const from = isGroup
-    ? await resolvePhone([msg.key.participant, msg.key.participantAlt])
-    : await resolvePhone([remote, msg.key.remoteJidAlt, msg.key.senderPn]);
+  const from = selfChat ? selfIds().phone
+    : isGroup
+      ? await resolvePhone([msg.key.participant, msg.key.participantAlt])
+      : await resolvePhone([remote, msg.key.remoteJidAlt, msg.key.senderPn]);
   if (!from) return; // ohne auflösbare Nummer keine Autorisierung möglich
-  const m = unwrap(msg.message);
-  const text = m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption ||
-    m.documentMessage?.caption || m.videoMessage?.caption || "";
+  const m = m0;
+  const text = textOf(m);
   let media = null;
   const mediaMsg = m.documentMessage || m.imageMessage || m.audioMessage;
   if (mediaMsg) {
@@ -124,7 +120,8 @@ async function onMessage(msg) {
         if (buf.length <= MAX_MEDIA) {
           const mime = mediaMsg.mimetype || "";
           const fallback = (m.audioMessage ? "sprachnachricht" : m.imageMessage ? "bild" : "datei") + extFor(mime);
-          media = { filename: mediaMsg.fileName || fallback, mimetype: mime, data_b64: buf.toString("base64") };
+          media = { filename: mediaMsg.fileName || fallback, mimetype: mime, data_b64: buf.toString("base64"),
+                    voice: Boolean(m.audioMessage?.ptt), image: Boolean(m.imageMessage) };
         }
       } catch (err) {
         logger.warn({ err: String(err) }, "Medien-Download fehlgeschlagen");
@@ -132,9 +129,11 @@ async function onMessage(msg) {
     }
   }
   if (!text && !media) return;
+  // Lesebestätigung nur außerhalb des Self-Chats (wie OpenClaw)
+  if (!selfChat && !isGroup && id) sock.readMessages([msg.key]).catch(() => {});
   await forward({
-    message_id: id, from, reply_jid: remote, chat_id: remote, is_group: isGroup,
-    push_name: msg.pushName || null, text, media,
+    message_id: id, from, reply_jid: remote, chat_id: remote, is_group: isGroup, self_chat: selfChat,
+    push_name: msg.pushName || null, text, media, quoted: quotedOf(m),
   });
 }
 
@@ -160,6 +159,7 @@ async function connect() {
     }
     if (u.connection === "open") {
       state = "open";
+      connectedAt = Date.now();
       lastQr = null;
       retry = 0;
       console.log("WhatsApp verbunden");
@@ -178,10 +178,10 @@ async function connect() {
     }
   });
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify" && type !== "append") return;
     for (const msg of messages) {
       try {
-        await onMessage(msg);
+        await onMessage(msg, type);
       } catch (err) {
         logger.error({ err: String(err) }, "Nachricht konnte nicht verarbeitet werden");
       }
@@ -196,13 +196,23 @@ function toJid(to) {
   return `${digits}@s.whatsapp.net`;
 }
 
+function isSelfTarget(jid) {
+  return isSelfChat(jid, null);
+}
+
+async function sendTracked(jid, content) {
+  const r = await sock.sendMessage(jid, content);
+  outbound.remember(r?.key?.id);
+  return r;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
-      if (size > 1024 * 1024) {
+      if (size > 24 * 1024 * 1024) {
         reject(new Error("zu groß"));
         req.destroy();
       } else chunks.push(c);
@@ -233,12 +243,24 @@ const server = http.createServer(async (req, res) => {
       if (state !== "open") return send(503, { error: `nicht verbunden (${state})` });
       const body = await readBody(req);
       if (!body.text) return send(400, { error: "text fehlt" });
-      const r = await sock.sendMessage(toJid(body.to), { text: String(body.text) });
+      const jid = toJid(body.to);
+      const text = isSelfTarget(jid) && SELF_PREFIX ? SELF_PREFIX + String(body.text) : String(body.text);
+      const r = await sendTracked(jid, { text });
       return send(200, { ok: true, id: r?.key?.id || null });
     }
+    if (req.method === "POST" && req.url === "/send_voice") {
+      if (state !== "open") return send(503, { error: `nicht verbunden (${state})` });
+      const body = await readBody(req);
+      if (!body.ogg_b64) return send(400, { error: "ogg_b64 fehlt" });
+      const r = await sendTracked(toJid(body.to), {
+        audio: Buffer.from(body.ogg_b64, "base64"), ptt: true, mimetype: "audio/ogg; codecs=opus" });
+      return send(200, { ok: true, id: r?.key?.id || null });
+    }
+    if (req.method === "GET" && req.url === "/self") return send(200, { state, ...selfIds() });
     if (req.method === "POST" && req.url === "/typing") {
       const body = await readBody(req);
-      if (state === "open") await sock.sendPresenceUpdate(body.on ? "composing" : "paused", toJid(body.to));
+      const jid = toJid(body.to);
+      if (state === "open" && !isSelfTarget(jid)) await sock.sendPresenceUpdate(body.on ? "composing" : "paused", jid);
       return send(200, { ok: true });
     }
     send(404, { error: "not found" });

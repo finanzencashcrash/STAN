@@ -86,7 +86,8 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     result.update(kategorie=t["kategorie"], wichtig=t["wichtig"], antwort_noetig=t["antwort_noetig"],
                   zusammenfassung=t["zusammenfassung"])
     g.ref("mail", info["id"], {"from": info["from"], "subject": info["subject"], "kategorie": t["kategorie"],
-                               "zusammenfassung": t["zusammenfassung"], "wichtig": t["wichtig"]})
+                               "zusammenfassung": t["zusammenfassung"], "wichtig": t["wichtig"],
+                               "antwort_noetig": t["antwort_noetig"]})
     lines = [f"Neue Mail [{handle}] von {info['from_name']}", f"Betreff: {info['subject']}", t["zusammenfassung"]]
 
     cfg = app.cfg.google

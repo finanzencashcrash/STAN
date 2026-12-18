@@ -271,6 +271,26 @@ def t_learning_stats(ctx, a):
     return _fmt(ctx.app.learning.stats(ctx.scope))
 
 
+# ---------------- Erinnerungen / Chatverlauf ----------------
+def t_set_reminder(ctx, a):
+    return _exec(ctx, "reminder.create", {k: v for k, v in a.items() if v not in (None, "")})
+
+
+def t_list_reminders(ctx, a):
+    return _fmt({"erinnerungen": [{k: r[k] for k in ("id", "text", "wann", "wiederholung")}
+                                  for r in ctx.app.reminders.list(ctx.scope)]})
+
+
+def t_cancel_reminder(ctx, a):
+    return _exec(ctx, "reminder.cancel", {"id": a["id"]})
+
+
+def t_chat_search(ctx, a):
+    peer = ctx.conv.peer if ctx.role == "shared" else None
+    hits = ctx.app.sessions.search(ctx.scope, a["query"], peer=peer, days=a.get("days"))
+    return _fmt({"treffer": hits} if hits else {"treffer": [], "hinweis": "Nichts im Chatverlauf gefunden."})
+
+
 S = {"type": "string", "minLength": 1}
 DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
 HHMM = {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"}
@@ -392,6 +412,23 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
          t_make_cards),
+    Tool("set_reminder", "Erinnerung per WhatsApp planen. Zeit: in_minutes ODER date+time (Europe/Berlin, "
+                         "Datumshilfe nutzen). recur optional: daily|weekdays|weekly|monthly.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
+             "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE, "time": HHMM,
+             "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
+             "recur": {"enum": ["daily", "weekdays", "weekly", "monthly"]}}}, t_set_reminder, owner_only=True),
+    Tool("list_reminders", "Aktive Erinnerungen (R…) auflisten.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_list_reminders,
+         owner_only=True),
+    Tool("cancel_reminder", "Erinnerung löschen (R…).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+             "id": {"enum": [r["id"] for r in c.app.reminders.list(c.scope)] or ["R0"]}}}, t_cancel_reminder,
+         owner_only=True),
+    Tool("chat_search", "Früheren Chatverlauf durchsuchen (auch ältere, archivierte Nachrichten).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
+             "query": {"type": "string", "minLength": 2, "maxLength": 200},
+             "days": {"type": "integer", "minimum": 1, "maximum": 3650}}}, t_chat_search),
     Tool("learning_stats", "Lernstand: Stapel, fällige Karten, Wiederholungen der letzten 7 Tage.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_learning_stats),
 ]}
@@ -403,7 +440,9 @@ TOOLSETS: dict[str, list[str]] = {
     "table": ["table_query", "describe_table", "calc", "list_documents", "read_document", "edit_table"],
     "trading": ["table_query", "describe_table", "trading_stats", "calc", "memory", "add_event"],
     "calc": ["calc", "table_query"],
-    "memory": ["memory", "add_task", "add_event", "record_decision", "project_note", "search"],
+    "memory": ["memory", "add_task", "add_event", "record_decision", "project_note", "search", "chat_search"],
+    "reminder": ["set_reminder", "list_reminders", "cancel_reminder"],
+    "history": ["chat_search", "search"],
     "planning": ["memory", "add_task", "project_note", "search"],
     "message": ["send_message", "memory"],
     "documents": ["list_documents", "name_document", "read_document", "search"],

@@ -25,10 +25,21 @@ class Route:
 
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
-            "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news"}
+            "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news",
+            "erinnerungen", "woche", "recherche"}
 
 # Ansprache „Stan, …“ / „Hey Stan …“ wird entfernt – der Name ist fest, der Rest ist die eigentliche Nachricht.
 ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hallo|moin|servus|ok|okay|sag mal)[\s,]+)?stan\b[\s,:!.?-]*", re.I)
+
+# Vor allen anderen Regeln: „erinnere mich morgen an den Termin“ ist eine Erinnerung, kein Kalenderauftrag
+PRE_RULES: list[tuple[str, str]] = [
+    (r"\b(was (hab|habe|hatte) ich (dir )?.{0,40}\b(gesagt|geschrieben|geschickt|erzählt)|hatten wir (schon|mal|über)|"
+     r"haben wir (über|schon)\b.{0,40}(gesprochen|geredet|besprochen)|worüber haben wir|erinnerst du dich|chatverlauf|"
+     r"im chat (gesagt|geschrieben)|du hattest (gesagt|geschrieben))", "history"),
+    (r"^(erinner\w* mich|remind me)\b|\b(erinner\w* mich|weck mich)\b.{0,60}\b(um|morgen|übermorgen|heute|in \d+|"
+     r"am|jeden|jede|täglich|wöchentlich|montags?|dienstags?|mittwochs?|donnerstags?|freitags?|samstags?|sonntags?|"
+     r"\d{1,2}[:.]\d{2}|\d{1,2} uhr)|\berinnerung(en)?\b", "reminder"),
+]
 
 # Regeln, die nur greifen, wenn der passende Connector eingerichtet ist (feature, muster, klasse)
 FEATURE_RULES: list[tuple[str, str, str]] = [
@@ -41,6 +52,8 @@ FEATURE_RULES: list[tuple[str, str, str]] = [
     ("weather", r"\b(wetter|regen\w*|regnet|schnee\w*|temperatur|sonnig|regenschirm|schirm|gewitter|wie warm|wie kalt)\b",
      "weather"),
     ("news", r"\b(news|schlagzeilen|neuigkeiten|was gibt'?s neues)\b", "news"),
+    ("web", r"^(recherchier\w*|recherche zu|mach (mir )?eine recherche)\b|\b(recherchier\w*|recherche)\b.{0,30}"
+            r"\b(im hintergrund|gründlich|ausführlich)\b", "research"),
     ("web", r"\b(such\w*\b.{0,40}\b(im netz|im internet|im web|online)|im internet|im netz|recherchier\w*|google mal|"
             r"websuche|webseite)\b|https?://", "web"),
 ]
@@ -84,6 +97,9 @@ def route(text: str, has_attachment: bool = False, working_set_has_tables: bool 
     if SMALLTALK.match(raw) and not has_attachment:
         return Route(raw, "chat", mode, hint, max_tokens)
     low = raw.lower()
+    for pat, cls in PRE_RULES:
+        if re.search(pat, low):
+            return Route(raw, cls, mode, hint, max_tokens)
     for feat, pat, cls in FEATURE_RULES:
         if feat in features and re.search(pat, low):
             return Route(raw, cls, mode, hint, max_tokens)

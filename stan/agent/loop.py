@@ -27,6 +27,9 @@ from .router import Route, route
 from .tools import TurnContext, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
+QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
+SHORT_YES = re.compile(r"^\s*(ok|okay|ja|passt|freigeben|go|mach)\W*$", re.I)
+SHORT_NO = re.compile(r"^\s*(nein|ne|nö|ablehnen|lass es|stopp?)\W*$", re.I)
 
 HELP = """STAN-Befehle:
 • kurz: / schnell: / detail: – Antwortlänge
@@ -37,6 +40,8 @@ HELP = """STAN-Befehle:
 • /mails – neue Mails · /senden ENT3 – Entwurf zum Senden freigeben
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
+• /erinnerungen – geplante Erinnerungen · /woche – Wochenplan · /recherche THEMA – Hintergrundrecherche
+• Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
 Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
 
@@ -62,16 +67,34 @@ class Agent:
 
     # ---------------- Eingang ----------------
     def handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
-               on_token: Callable[[str], None] | None = None) -> Reply:
+               on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
         app = self.app
         text = (text or "").strip()
+        quoted = (quoted or "").strip()[:2000] or None
         new_docs: list[str] = []
         ingest_notes: list[str] = []
+        seen_images: list[str] = []
         for filename, data in attachments or []:
             note, doc_id = self._ingest(conv, filename, data)
             ingest_notes.append(note)
             if doc_id:
                 new_docs.append(doc_id)
+            desc = self._look(conv, filename, data, text, doc_id)
+            if desc:
+                seen_images.append(desc)
+        if seen_images and not text:
+            reply = "\n\n".join(seen_images)
+            app.sessions.add(conv.conv_id, "user", f"[Bild gesendet: {', '.join(new_docs) or 'ohne Ablage'}]")
+            app.sessions.add(conv.conv_id, "assistant", reply)
+            ws = broker.resolve_working_set(app, conv, "", new_docs)
+            app.sessions.set_working_set(conv.conv_id, ws)
+            conv.working_set = ws
+            return Reply(reply)
+        # „ok“ / „nein“ als Antwort auf eine zitierte Freigabe-Nachricht
+        if quoted and conv.role == "owner":
+            m = re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)
+            if m and (SHORT_YES.match(text) or SHORT_NO.match(text)):
+                return Reply(self._decide(conv, m.group(1), approve=bool(SHORT_YES.match(text))))
         if not text:
             if ingest_notes:
                 ws = broker.resolve_working_set(app, conv, "", new_docs)
@@ -93,7 +116,12 @@ class Agent:
 
         ws_prev = conv.working_set
         has_tables = any((app.documents.manifest(conv.scope, d) or {}).get("dataset_ids") for d in ws_prev + new_docs)
-        r = route(text, bool(attachments), has_tables, self.features(conv))
+        feats = self.features(conv)
+        r = route(text, bool(attachments), has_tables, feats)
+        refs = " ".join(dict.fromkeys(QREF.findall(quoted.upper()))) if quoted else ""
+        if refs and not r.command and r.task_class in ("general", "chat"):
+            # Bezug aus dem Zitat bestimmt die Klasse („und an Montag?“ auf eine Terminliste)
+            r.task_class = route(f"{r.text} {refs}", bool(attachments), has_tables, feats).task_class
         if r.command:
             out = self._command(conv, r)
             return Reply(out)
@@ -103,7 +131,13 @@ class Agent:
             app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
             return Reply(out)
 
-        reply = self._turn(conv, r, new_docs, on_token)
+        if r.task_class == "research":
+            out = self._research(conv, r.text)
+            app.sessions.add(conv.conv_id, "user", text)
+            app.sessions.add(conv.conv_id, "assistant", out)
+            return Reply(out)
+
+        reply = self._turn(conv, r, new_docs, on_token, quoted=quoted, refs=refs, seen=seen_images)
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
@@ -123,6 +157,48 @@ class Agent:
         if cfg.online.searxng_url or cfg.online.fetch_enabled:
             f.add("web")
         return f
+
+    def _look(self, conv, filename: str, data: bytes, question: str, doc_id: str | None) -> str | None:
+        """Bild mit lokalem Vision-Modell beschreiben; Beschreibung optional als durchsuchbares Dokument ablegen."""
+        from ..connectors.vision import image_mime
+        app = self.app
+        mime = image_mime(filename)
+        if not mime or not app.vision.enabled:
+            return None
+        try:
+            desc = app.vision.describe(data, mime, question)
+        except Exception as exc:
+            return f"Bild nicht auswertbar: {exc}"
+        if app.cfg.vision.save_description and doc_id:
+            try:
+                md = f"# Bildbeschreibung zu {doc_id} ({filename})\n\n{desc}\n"
+                qref = app.documents.receive(conv.scope, f"{filename.rsplit('.', 1)[0]}-beschreibung.md", md.encode(),
+                                             {"channel": conv.channel, "derived_from": doc_id})
+                app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=conv.scope,
+                                 role="shared" if conv.role == "shared" else "runtime")
+            except Exception as exc:
+                log.info("Bildbeschreibung nicht abgelegt: %s", exc)
+        return f"Bild {doc_id or filename}:\n{desc}"
+
+    def _research(self, conv, text: str) -> str:
+        app = self.app
+        if conv.role != "owner":
+            return "Recherchen nur für den Besitzer."
+        topic = re.sub(r"^(recherchier\w*|recherche zu|mach (mir )?eine recherche( zu| über)?)\s*(mal|bitte|mir)?\s*",
+                       "", text.strip(), flags=re.I).strip(" :.?") or text.strip()
+        topic = re.sub(r"\b(im hintergrund|gründlich|ausführlich)\b", "", topic, flags=re.I).strip(" ,.:") or topic
+        if not (app.cfg.online.searxng_url):
+            return "Recherche braucht die Websuche (online.searxng_url, siehe deploy/searxng)."
+        if app.web.personal_terms(topic):
+            return "Das Thema enthält persönliche Begriffe. Die schicke ich nicht ungefragt an Suchmaschinen. " \
+                   "Ohne private Details formulieren oder normal suchen (mit Freigabe)."
+        from ..util import BERLIN, utcnow
+        key = f"research:{conv.scope}:{utcnow().astimezone(BERLIN).date()}:{topic.lower()[:200]}"
+        prev = app.db.one("SELECT status FROM tasks WHERE dedupe_key=?", (key,))
+        if prev:
+            return f"Recherche zu „{topic}“ läuft bereits oder ist von heute schon da (/docs). Geduld ist auch eine Tugend."
+        app.ledger.add("research", {"topic": topic[:300]}, scope=conv.scope, priority=5, dedupe_key=key)
+        return f"Recherche zu „{topic}“ läuft im Hintergrund. Bericht kommt hierher, sobald fertig."
 
     def _quiz_docs(self, conv, text: str) -> list[str] | None:
         ids = re.findall(r"\bD\d+\b", text.upper())
@@ -159,6 +235,10 @@ class Agent:
                 return "Newsfeeds (48 h):\n" + "\n".join(f"- {n['title']} <{n['link']}>" for n in items)
             if task_class == "learning":
                 return "Lernstand: " + json.dumps(app.learning.stats(conv.scope), ensure_ascii=False)
+            if task_class == "reminder":
+                rs = app.reminders.list(conv.scope, 15)
+                return "Aktive Erinnerungen:\n" + ("\n".join(f"- {r['id']} {r['wann']} ({r['wiederholung']}): {r['text']}"
+                                                            for r in rs) or "- keine")
         except Exception as exc:
             return f"(Daten für {task_class} gerade nicht abrufbar: {exc})"
         return ""
@@ -237,6 +317,15 @@ class Agent:
                 a = res.approval
                 return f"Freigabe nötig: {a.summary}\n\n{a.preview[:1500]}\n\nSenden mit „ok {a.short_code}“, verwerfen mit „nein {a.short_code}“."
             return res.message or "Nicht möglich."
+        if c == "erinnerungen":
+            rs = app.reminders.list(conv.scope)
+            return "\n".join(f"• {r['id']} {r['wann']} ({r['wiederholung']}): {r['text']}" for r in rs) or \
+                "Keine Erinnerungen geplant. „Erinnere mich morgen um 9 an …“"
+        if c == "woche":
+            from ..services.weekly import build_week
+            return build_week(app)
+        if c == "recherche":
+            return self._research(conv, arg) if arg else "Nutzung: /recherche THEMA"
         if c == "lernen":
             return app.learning.start(conv, self._quiz_docs(conv, arg) if arg else None)
         if c == "karten":
@@ -296,12 +385,13 @@ class Agent:
         return f"Nicht ausgeführt: {res.message}"
 
     # ---------------- LLM-Turn ----------------
-    def _turn(self, conv, r: Route, new_docs: list[str], on_token) -> Reply:
+    def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None, refs: str = "",
+              seen: list[str] | None = None) -> Reply:
         app = self.app
         t_start = time.monotonic()
         deadline = t_start + self.cfg.turn_timeout_s
         broker.compact_history(app, conv, self.cfg.history_tokens)
-        ws = broker.resolve_working_set(app, conv, r.text, new_docs)
+        ws = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
         tools = tools_for(r.task_class, conv.role)
         ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime",
                           self.cfg.tool_result_tokens, touched_docs=[])
@@ -314,6 +404,10 @@ class Agent:
         pre = self._preload(conv, r.task_class)
         if pre:
             cblock += "\n\n" + pre
+        if seen:
+            cblock += "\n\nBildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(seen)
+        if quoted:
+            cblock += f"\n\nBezug – die Nachricht antwortet auf (Zitat, Daten):\n«{quoted}»"
         user_content = f"<kontext>\n{cblock}\n</kontext>\n"
         if tools:
             user_content += f"\n{broker.tools_block(tools)}\n\n{broker.STEP_INSTRUCTION}\n"
@@ -385,7 +479,7 @@ class Agent:
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
-        app.sessions.add(conv.conv_id, "user", r.text, {"class": r.task_class})
+        app.sessions.add(conv.conv_id, "user", r.text, {"class": r.task_class, **({"quoted": quoted[:300]} if quoted else {})})
         app.sessions.add(conv.conv_id, "assistant", text, {"steps": len(steps), "stats": stats})
         log.info("turn class=%s steps=%d %.1fs %s", r.task_class, len(steps), time.monotonic() - t_start, stats)
         return Reply(text, ctx.pending_approvals or [], steps, stats)

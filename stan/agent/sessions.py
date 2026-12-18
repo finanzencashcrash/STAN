@@ -42,6 +42,12 @@ CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
 """
 
 
+STOP = {"was", "wie", "wann", "hab", "habe", "ich", "dir", "du", "mir", "mich", "der", "die", "das", "den", "dem",
+        "ein", "eine", "und", "oder", "zu", "zum", "zur", "über", "von", "mit", "im", "in", "an", "am", "auf", "es",
+        "gesagt", "geschrieben", "hatte", "hatten", "haben", "wir", "nochmal", "letzte", "letzten", "woche", "chat",
+        "erinnerst", "dich", "besprochen", "worüber", "noch", "mal", "ist", "war"}
+
+
 @dataclass
 class Conversation:
     conv_id: str
@@ -69,6 +75,58 @@ class SessionStore:
         if "state" not in cols:
             self.conn.execute("ALTER TABLE conversations ADD COLUMN state TEXT NOT NULL DEFAULT '{}'")
             self.conn.commit()
+        self._init_fts()
+
+    def _init_fts(self) -> None:
+        """Volltextindex über den Chatverlauf (auch archivierte Turns) – für „was hatte ich dir zu … gesagt?“."""
+        has = self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone()
+        try:
+            with self.conn:
+                self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', "
+                                  "content_rowid='id', tokenize='unicode61 remove_diacritics 2')")
+                self.conn.execute("CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN "
+                                  "INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END")
+                if not has:
+                    self.conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            self.fts = True
+        except sqlite3.OperationalError:  # SQLite ohne FTS5
+            self.fts = False
+
+    def search(self, scope: str, query: str, *, peer: str | None = None, days: int | None = None,
+               limit: int = 8) -> list[dict]:
+        """Chatverlauf durchsuchen. Nur Konversationen desselben Scopes (Fremde sehen nie Owner-Chats)."""
+        import re
+        words = [w for w in re.findall(r"\w{2,}", query.lower()) if w not in STOP][:8]
+        if not words:
+            return []
+        where, params = ["c.scope=?"], [scope]
+        if peer:
+            where.append("c.peer=?")
+            params.append(peer)
+        if days:
+            from datetime import timedelta
+            from ..util import utcnow
+            where.append("m.created_at>=?")
+            params.append(iso(utcnow() - timedelta(days=days)))
+        rows = []
+        if self.fts:
+            for joiner in (" AND ", " OR "):
+                match = joiner.join(f'"{w}"*' for w in words)
+                rows = self.conn.execute(
+                    "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM messages_fts f "
+                    "JOIN messages m ON m.id=f.rowid JOIN conversations c ON c.conv_id=m.conv_id "
+                    f"WHERE messages_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(messages_fts) LIMIT ?",
+                    [match, *params, limit]).fetchall()
+                if rows:
+                    break
+        else:
+            like = " OR ".join("lower(m.content) LIKE ?" for _ in words)
+            rows = self.conn.execute(
+                "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM messages m "
+                f"JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
+                "ORDER BY m.id DESC LIMIT ?", [*(f"%{w}%" for w in words), *params, limit]).fetchall()
+        return [{"wann": r["created_at"][:16].replace("T", " "), "von": "du" if r["role"] == "user" else "STAN",
+                 "kanal": r["channel"], "text": r["content"][:500]} for r in rows]
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
         with self._lock, self.conn:

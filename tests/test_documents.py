@@ -107,8 +107,9 @@ def test_t11_halfwritten_inbox_file_waits(app):
 
 # ---------- T12: gleicher Import, Versionswechsel ----------
 def test_t12_duplicate_and_new_version(app):
-    a = ingest(app, "Noten.xlsx", make_xlsx(NOTEN))
-    b = ingest(app, "Noten.xlsx", make_xlsx(NOTEN))
+    data = make_xlsx(NOTEN)  # einmal erzeugen: openpyxl schreibt einen Zeitstempel in die Datei
+    a = ingest(app, "Noten.xlsx", data)
+    b = ingest(app, "Noten.xlsx", data)
     assert b["duplicate"] and b["document_id"] == a["document_id"]
     m = app.documents.manifest("owner", a["document_id"])
     assert len(m["provenance"]) == 2
