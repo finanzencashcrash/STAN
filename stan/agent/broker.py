@@ -44,6 +44,13 @@ STEP_INSTRUCTION = """Next step as JSON:
 - {"action": "answer"} if you can answer now (or must ask back)
 - else {"action": "<tool>", "args": {…}}. Never repeat a call with identical args."""
 
+STEP_INSTRUCTION_INLINE = """Next step as JSON:
+- {"action": "answer", "text": "<final reply: German, short, citations in [ ]>"} if you can answer now (or must ask back). {hint}
+- else {"action": "<tool>", "args": {…}}. Never repeat a call with identical args."""
+
+# Klassen ohne Dokumentbezug: kein Arbeitsset, keine Dokumentliste im Kontext (kürzerer Prompt = schneller)
+LEAN_CLASSES = {"weather", "reminder", "news", "history", "research"}
+
 ANSWER_INSTRUCTION = "Write the reply now. German, short, citations in [ ]. {hint}"
 
 
@@ -137,6 +144,8 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
         days = [now + timedelta(days=i) for i in range(1, 15)]
         parts.append("Datumshilfe: " + ", ".join(f"{wd[d.weekday()][:2]} {d.strftime('%Y-%m-%d')}" for d in days))
     used = approx_tokens("\n".join(parts))
+    if task_class in LEAN_CLASSES:
+        return "\n\n".join(parts)
     if working_set:
         lines = ["Arbeitsset – Dokumente dieser Unterhaltung (in dieser Reihenfolge relevant):"]
         for did in working_set:

@@ -303,6 +303,42 @@ Schickst du ein Foto ohne Text, beschreibt STAN es, inklusive lesbarer Texte und
 („wann ist die Deadline?“) fließt die Beschreibung in die Antwort ein. Die Beschreibung wird als
 durchsuchbares Dokument abgelegt. Auf CPU dauert ein Bild je nach Modell 20–90 Sekunden.
 
+## Geschwindigkeit
+
+Auf CPU bremst vor allem das Einlesen des Prompts. STAN hält ihn deshalb klein und im Cache:
+
+- **Ein Aufruf statt zwei:** Braucht eine Frage kein Werkzeug, steht die Antwort direkt in der
+  Schrittentscheidung (`agent.inline_answer`). Bei `detail:` wird weiterhin separat geschrieben.
+- **Vorwärmen und Cache über Neustarts:** Beim Start lädt STAN die gesicherten Slot-Caches oder
+  berechnet den Systemprompt vor (`llm.warmup`, `llm.persist_slots`). Gesichert wird alle 30 Minuten,
+  wenn das Modell frei ist, und beim Beenden, in `~/.cache/stan/slots`.
+- **Schlanker Kontext:** Wetter, Erinnerungen, News, Chatsuche und Recherche bekommen keine Dokumentliste.
+- **Bildanalyse und Hintergrundjobs** laufen nicht gleichzeitig.
+
+Selbst einstellen (einmalig, kein Code):
+
+1. **BIOS:** PBO bzw. 105-W-Modus für den 9700X (ab Werk 65 W) und das **EXPO**-Profil für den RAM,
+   falls die Riegel mehr als 4800 können. Das Schreibtempo hängt fast direkt am Speichertakt.
+2. **CPU-Governor:**
+   ```bash
+   sudo apt install linux-tools-common linux-tools-$(uname -r)
+   sudo cpupower frequency-set -g performance
+   ```
+3. **llama-server:** In `~/.config/stan/llama.env` ist `LLAMA_EXTRA="-ctk q8_0 -ctv q8_0"`
+   (8-Bit-KV-Cache) vorbelegt. Ein Draft-Modell für spekulatives Dekodieren steht dort als Kommentar.
+4. **Threads ausmessen:** `llama-bench -m MODELL -t 6,7,8 -p 512 -n 64`, das schnellste `-t` als
+   `LLAMA_THREADS` übernehmen.
+
+Messen, vorher und nachher:
+
+```bash
+stan bench --runs 3
+```
+
+Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, Modellaufrufe,
+Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
+warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
+
 ## Handy-Push (ntfy)
 
 1. App **ntfy** installieren (Android/iOS).

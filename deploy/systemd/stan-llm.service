@@ -5,11 +5,12 @@ After=network.target
 [Service]
 EnvironmentFile=%h/.config/stan/llama.env
 # --cache-reuse und feste Slots sorgen dafür, dass der stabile Prompt-Präfix nicht neu berechnet wird.
-# --slot-save-path erlaubt, Slot-Caches über Neustarts zu sichern.
+# --slot-save-path: STAN sichert die Slot-Caches beim Beenden und lädt sie beim Start (llm.persist_slots).
+# LLAMA_EXTRA (llama.env): KV-Cache-Quantisierung, Draft-Modell usw.
 ExecStart=/bin/sh -c 'exec "$LLAMA_BIN" -m "$LLAMA_MODEL" --host 127.0.0.1 --port "$LLAMA_PORT" \
   -c "$LLAMA_CTX" --parallel "$LLAMA_PARALLEL" -t "$LLAMA_THREADS" -tb "$LLAMA_THREADS_BATCH" \
   --jinja --cache-reuse 256 --mlock -fa auto -ngl 0 --no-webui \
-  --slot-save-path %h/.cache/stan/slots --metrics'
+  --slot-save-path %h/.cache/stan/slots --metrics $LLAMA_EXTRA'
 ExecStartPre=/bin/mkdir -p %h/.cache/stan/slots
 Restart=on-failure
 RestartSec=5

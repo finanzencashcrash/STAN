@@ -33,6 +33,11 @@ class LLMConfig:
     disable_thinking: bool = True
     # Anzahl Slots des Servers (--parallel). Jede Konversation bekommt einen festen Slot für Prompt-Cache.
     slots: int = 2
+    # Nach dem Start den festen Prompt-Präfix je Slot vorberechnen (erstes „Hallo“ ohne Kaltstart)
+    warmup: bool = True
+    # Prompt-Cache der Slots beim Beenden sichern und beim Start laden (braucht --slot-save-path)
+    persist_slots: bool = True
+    slot_save_minutes: int = 30
 
 
 @dataclass
@@ -52,6 +57,8 @@ class AgentConfig:
     history_tokens: int = 3000
     context_tokens: int = 5000
     tool_result_tokens: int = 1500
+    # Antwort direkt in der Schrittentscheidung erlauben: spart einen kompletten Modellaufruf
+    inline_answer: bool = True
 
 
 @dataclass
@@ -159,7 +166,9 @@ class NotifyConfig:
 class VoiceConfig:
     """Sprachnachrichten: eingehend lokal transkribieren (faster-whisper), Antwort optional als Sprachnachricht (Piper)."""
     transcribe: bool = True
-    whisper_model: str = "small"
+    whisper_model: str = "small"      # "base" ist ca. 2–3x schneller, etwas ungenauer
+    whisper_beam: int = 1             # 1 = greedy, deutlich schneller als der Standard 5
+    whisper_threads: int = 0          # 0 = automatisch
     reply_with_voice: bool = False    # true = auf Sprachnachrichten zusätzlich per Sprachnachricht antworten
     piper_bin: str = "piper"
     piper_model: str | None = None    # z. B. /opt/piper/de_DE-thorsten-high.onnx
@@ -277,6 +286,8 @@ llm:
   temperature: 0.4
   disable_thinking: true
   slots: 2
+  warmup: true             # Prompt-Präfix nach dem Start vorberechnen
+  persist_slots: true      # Prompt-Cache über Neustarts behalten
 
 embed:
   enabled: false
@@ -290,6 +301,7 @@ agent:
   history_tokens: 3000
   context_tokens: 5000
   tool_result_tokens: 1500
+  inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
 
 whatsapp:
   enabled: false
@@ -350,6 +362,7 @@ online:
 # Sprachnachrichten: Transkription lokal (pip install 'stan[stt]'), Sprachantwort mit Piper (optional)
 voice:
   transcribe: true
+  whisper_model: small     # base = schneller
   reply_with_voice: false
   piper_model: null        # z. B. /opt/piper/de_DE-thorsten-high.onnx
 

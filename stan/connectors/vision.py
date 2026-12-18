@@ -22,6 +22,7 @@ class Vision:
     def __init__(self, app):
         self.app = app
         self.cfg = app.cfg.vision
+        self.busy = 0  # laufende Analysen; der Worker startet währenddessen keine LLM-Hintergrundjobs
 
     @property
     def enabled(self) -> bool:
@@ -35,11 +36,14 @@ class Vision:
                                   "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}},
                                  {"type": "text", "text": q[:1000]}]}],
                 "max_tokens": self.cfg.max_tokens, "temperature": 0.2, "stream": False}
+        self.busy += 1
         try:
             with self.app.http(self.cfg.timeout_s) as h:
                 r = h.post(self.cfg.base_url.rstrip("/") + "/v1/chat/completions", json=body)
         except Exception as exc:
             raise VisionError(f"Vision-Modell nicht erreichbar: {exc.__class__.__name__}") from exc
+        finally:
+            self.busy -= 1
         if r.status_code >= 400:
             raise VisionError(f"Vision-Modell Fehler {r.status_code}: {r.text[:200]}")
         try:

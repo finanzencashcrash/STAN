@@ -59,8 +59,11 @@ class Worker:
             except Exception as exc:
                 log.warning("Erinnerungen: %s", exc)
             self.connectors()
+        self.save_slots()
         if app.resources.background_paused():
             return
+        if getattr(app.__dict__.get("vision"), "busy", 0):
+            return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
                                                     "reflection", "briefing", "weekly_plan"], lease_s=1800)
         if got:
@@ -137,6 +140,18 @@ class Worker:
             log.exception("Task %s fehlgeschlagen", task.task_id)
             status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
             app.ledger.finish(lease, status, error=f"{type(exc).__name__}: {exc}", retry_after_s=60 * task.attempts)
+
+    def save_slots(self) -> None:
+        """Prompt-Cache regelmäßig sichern, aber nur, wenn das Modell gerade nichts zu tun hat."""
+        from .mailwatch import due
+        app = self.app
+        llm = app.__dict__.get("llm")
+        if not app.cfg.llm.persist_slots or not getattr(app, "warm_done", False) or not hasattr(llm, "slot_action") \
+                or llm.busy():
+            return
+        if due(app, "slot_save", app.cfg.llm.slot_save_minutes):
+            from ..llm.warm import save_all
+            save_all(app, wait_s=1)
 
     # ---------------- Connectoren (je eigener Takt, Fehler bleiben lokal) ----------------
     def connectors(self) -> None:

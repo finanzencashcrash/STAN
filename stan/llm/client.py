@@ -116,6 +116,22 @@ class LLMClient:
                                          "gen": comp.completion_tokens, "ms": comp.total_ms}])[-50:]
         return comp
 
+    def slot_action(self, slot: int, action: str, filename: str | None = None, *, wait_s: float = 10) -> bool:
+        """llama-server Slot-API: save | restore | erase. False bei Fehler (z. B. ohne --slot-save-path)."""
+        if not self._gen_lock.acquire(timeout=wait_s):
+            return False
+        try:
+            body = {"filename": filename} if filename else {}
+            r = self._http.post(f"/slots/{slot}", params={"action": action}, json=body, timeout=300)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+        finally:
+            self._gen_lock.release()
+
+    def busy(self) -> bool:
+        return self._gen_lock.locked()
+
     def _post(self, body: dict) -> httpx.Response:
         try:
             r = self._http.post("/v1/chat/completions", json=body)

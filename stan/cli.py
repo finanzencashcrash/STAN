@@ -86,6 +86,9 @@ def cmd_serve(args) -> int:
         app.channels.register("whatsapp", WhatsAppChannel(app))
     worker = Worker(app)
     worker.start()
+    import threading
+    from .llm import warm
+    threading.Thread(target=warm.startup, args=(app,), name="stan-warmup", daemon=True).start()
     api = create_app(app, worker)
     host = args.host or app.cfg.web.host
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -94,6 +97,7 @@ def cmd_serve(args) -> int:
         uvicorn.run(api, host=host, port=args.port or app.cfg.web.port, log_level="warning")
     finally:
         worker.stop()
+        warm.save_all(app, wait_s=30)
     return 0
 
 
@@ -390,31 +394,53 @@ BENCH_CASES = [
     ("gruß", "Hallo, wie geht's?"),
     ("kurz", "kurz: Was ist ein Kapitalwert?"),
     ("rechnen", "Berechne den NPV bei 5 % für -1000, 300, 400, 500."),
+    ("wissen", "Was steht in meinen Dokumenten zu Stakeholdern?"),
 ]
 
 
+def _speed(calls: list[dict]) -> dict:
+    """Aus den Messwerten der Modellaufrufe: Einlese- und Schreibtempo, Cache-Anteil."""
+    prompt = sum(c["prompt"] for c in calls)
+    cached = sum(c["cached"] for c in calls)
+    return {"aufrufe": len(calls), "prompt": prompt, "cache_pct": round(100 * cached / prompt) if prompt else 0}
+
+
 def cmd_bench(args) -> int:
-    """Benchmark nach Blueprint §9.2: Wiederholungen, warm/kalt getrennt, Median und langsamster Lauf."""
+    """Benchmark (Blueprint §9.2): kalt (neues Gespräch) und warm (Folgefrage), Median, langsamster Lauf,
+    Modellaufrufe pro Antwort, Cache-Anteil, Einlese-/Schreibtempo."""
     app = _app(args)
+    h = app.llm.health()
+    if not h.get("ok"):
+        print(f"llama-server nicht bereit: {h.get('status')}")
+        return 1
     results = {}
+    print(f"{'Fall':<10} {'Lauf':<5} {'Zeit':>6} {'Aufr.':>5} {'Prompt':>7} {'Cache':>6} {'Einlesen':>11} {'Schreiben':>11}")
     for name, prompt in BENCH_CASES:
         runs = []
         for i in range(args.runs):
             conv = app.sessions.get_or_create("cli", f"bench-{name}-{i}", "owner", "owner")
             app.sessions.reset(conv.conv_id)
-            t0 = time.monotonic()
-            reply = app.agent.handle(conv, prompt)
-            dt = time.monotonic() - t0
-            last = app.llm.last
-            runs.append({"s": round(dt, 2), "prompt": last.prompt_tokens if last else None,
-                         "cached": last.cached_tokens if last else None, "gen": last.completion_tokens if last else None,
-                         "steps": len(reply.steps)})
-            print(f"{name} #{i + 1}: {dt:.1f}s {reply.stats}")
-        secs = [r["s"] for r in runs]
-        results[name] = {"median_s": statistics.median(secs), "max_s": max(secs), "runs": runs}
+            for kind, text in (("kalt", prompt), ("warm", "Danke, und in einem Satz?")):
+                n0 = len(app.llm.history)
+                t0 = time.monotonic()
+                app.agent.handle(conv, text)
+                dt = time.monotonic() - t0
+                last = app.llm.last
+                sp = _speed(app.llm.history[n0:])
+                pp = (last.prompt_tokens - last.cached_tokens) / (last.prompt_ms / 1000) if last and last.prompt_ms else 0
+                tg = last.completion_tokens / (last.gen_ms / 1000) if last and last.gen_ms else 0
+                runs.append({"art": kind, "s": round(dt, 2), **sp, "einlesen_tok_s": round(pp), "schreiben_tok_s": round(tg, 1)})
+                print(f"{name:<10} {kind:<5} {dt:>5.1f}s {sp['aufrufe']:>5} {sp['prompt']:>7} {sp['cache_pct']:>5}% "
+                      f"{pp:>7.0f} t/s {tg:>7.1f} t/s")
+        for kind in ("kalt", "warm"):
+            secs = [r["s"] for r in runs if r["art"] == kind]
+            results[f"{name}_{kind}"] = {"median_s": statistics.median(secs), "max_s": max(secs)}
+        results[name + "_runs"] = runs
+    print("\nRichtwerte (9700X, MoE ~3B aktiv): Einlesen 100–250 t/s, Schreiben 20–35 t/s, warm > 80 % Cache.")
+    print("Viel weniger Cache bei „warm“: Slots/--cache-reuse prüfen. Langsames Schreiben: RAM-Takt (EXPO) prüfen.")
     out = app.layout.root / "implementation" / "reports" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    out.write_text(json.dumps({"model": app.cfg.llm.model_id, "llm": app.llm.health(), "results": results},
-                              ensure_ascii=False, indent=2))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"model": app.cfg.llm.model_id, "llm": h, "results": results}, ensure_ascii=False, indent=2))
     print(f"Bericht: {out}")
     return 0
 

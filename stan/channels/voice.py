@@ -60,11 +60,13 @@ class Voice:
         from faster_whisper import WhisperModel
         with self._lock:
             if self._model is None:
-                self._model = WhisperModel(self.cfg.whisper_model, device="cpu", compute_type="int8")
+                self._model = WhisperModel(self.cfg.whisper_model, device="cpu", compute_type="int8",
+                                           cpu_threads=self.cfg.whisper_threads or 0)
             with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix or ".ogg") as fh:
                 fh.write(data)
                 fh.flush()
-                segments, _info = self._model.transcribe(fh.name, vad_filter=True, language="de")
+                segments, _info = self._model.transcribe(fh.name, vad_filter=True, language="de",
+                                                        beam_size=max(1, self.cfg.whisper_beam))
                 return " ".join(s.text.strip() for s in segments).strip()
 
     # ---------- ausgehend ----------
