@@ -4,9 +4,11 @@ After=network-online.target stan.service
 
 [Service]
 EnvironmentFile=%h/.config/stan/secrets.env
+# STAN_NODE schreibt install.sh hierher (nvm-Installationen liegen nicht in /usr/bin)
+EnvironmentFile=-%h/.config/stan/node.env
 Environment=STAN_URL=http://127.0.0.1:8770
 WorkingDirectory=%h/.local/share/stan/sidecar/whatsapp
-ExecStart=/usr/bin/node index.mjs
+ExecStart=/bin/sh -c 'exec "${STAN_NODE:-/usr/bin/node}" index.mjs'
 Restart=on-failure
 RestartSec=10
 UMask=0077

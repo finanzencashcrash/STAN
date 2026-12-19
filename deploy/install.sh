@@ -22,6 +22,9 @@ ln -sf "$PREFIX/venv/bin/stan" "$HOME/.local/bin/stan"
 
 echo "== WhatsApp-Sidecar"
 if command -v node >/dev/null; then
+  mkdir -p "$CFG"
+  echo "STAN_NODE=$(command -v node)" > "$CFG/node.env"   # systemd kennt den nvm-Pfad nicht
+  echo "   Node: $(command -v node) ($(node --version))"
   mkdir -p "$PREFIX/sidecar"
   rm -rf "$PREFIX/sidecar/whatsapp"
   cp -r "$REPO/sidecar/whatsapp" "$PREFIX/sidecar/whatsapp"
