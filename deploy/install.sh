@@ -5,8 +5,16 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="$HOME/.local/share/stan"
 CFG="$HOME/.config/stan"
 
-echo "== Python-Umgebung"
-python3 -m venv "$PREFIX/venv"
+# Python >= 3.11 nötig. Ubuntu 22.04 bringt 3.10 mit: PYTHON=python3.11 deploy/install.sh
+PY="${PYTHON:-python3}"
+if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  echo "Python >= 3.11 nötig, gefunden: $("$PY" --version 2>&1)."
+  echo "Ubuntu 22.04: sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt install python3.11 python3.11-venv"
+  echo "Dann: PYTHON=python3.11 deploy/install.sh"
+  exit 1
+fi
+echo "== Python-Umgebung ($("$PY" --version))"
+"$PY" -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
 "$PREFIX/venv/bin/pip" install -q "$REPO[ocr]"
 mkdir -p "$HOME/.local/bin"
