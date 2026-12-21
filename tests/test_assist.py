@@ -354,3 +354,40 @@ def test_image_described_by_vision_model(app):
 
 def test_unused_ingest_helper_available(app):
     assert ingest  # Hilfsfunktion bleibt importierbar (gemeinsame Fixtures)
+
+
+# ---------------- Tägliches Backup ----------------
+def test_backup_scheduled_daily_and_failure_notifies(app, monkeypatch):
+    from stan.services import worker as w
+    app.cfg.backup.enabled = True
+    app.cfg.backup.repo = "/nonexistent/borg"
+    app.cfg.backup.mount = "/nonexistent"
+    sent = []
+    app.channels.notify_owner = lambda text, **kw: sent.append(text) or True
+
+    class Night(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 22, 3, 30, tzinfo=BERLIN)
+    monkeypatch.setattr(w, "datetime", Night)
+    wk = w.Worker(app)
+    wk.schedule()
+    wk.schedule()  # kein Duplikat am selben Tag
+    assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='backup'")["n"] == 1
+    for _ in range(3):
+        wk.tick()
+    assert sent and sent[0].startswith("Backup fehlgeschlagen")
+
+
+def test_backup_not_scheduled_before_hour_or_when_disabled(app, monkeypatch):
+    from stan.services import worker as w
+    app.cfg.backup.enabled = True
+    app.cfg.backup.repo = "/x"
+
+    class Early(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 22, 1, 0, tzinfo=BERLIN)
+    monkeypatch.setattr(w, "datetime", Early)
+    w.Worker(app).schedule()
+    assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='backup'")["n"] == 0

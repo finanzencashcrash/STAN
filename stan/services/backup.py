@@ -19,6 +19,15 @@ class BackupError(Exception):
     pass
 
 
+def borg_bin() -> str | None:
+    """borg im PATH oder (ohne apt installiert) unter ~/.local/bin – der systemd-Dienst hat oft keinen User-PATH."""
+    found = shutil.which("borg")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "borg"
+    return str(local) if local.exists() and os.access(local, os.X_OK) else None
+
+
 def _mount_uuid(mount: str) -> tuple[bool, str | None]:
     """Prüft, ob `mount` ein eigener Mountpunkt ist, und liefert die UUID des Geräts."""
     if not os.path.ismount(mount):
@@ -68,8 +77,9 @@ def snapshot_databases(app) -> Path:
 
 def run_backup(app) -> dict:
     repo = check_target(app)
-    if not shutil.which("borg"):
-        raise BackupError("borg nicht installiert (sudo apt install borgbackup)")
+    borg = borg_bin()
+    if not borg:
+        raise BackupError("borg nicht installiert (sudo apt install borgbackup oder Einzeldatei nach ~/.local/bin/borg)")
     env = {**os.environ, "BORG_PASSCOMMAND": f"cat {app.cfg.config_path.parent / 'borg.pass'}"}
     if not (app.cfg.config_path.parent / "borg.pass").exists():
         raise BackupError(f"Passphrase-Datei fehlt: {app.cfg.config_path.parent / 'borg.pass'} (chmod 600)")
@@ -80,7 +90,7 @@ def run_backup(app) -> dict:
     root = app.layout.root
     paths = [p for p in SPEC["include"] if (root / p).exists()]
     name = f"stan-{utcnow().strftime('%Y-%m-%dT%H-%M-%S')}"
-    cmd = ["borg", "create", "--stats", "--compression", "zstd,6", "--exclude-caches"]
+    cmd = [borg, "create", "--stats", "--compression", "zstd,6", "--exclude-caches"]
     for ex in SPEC["exclude"]:
         cmd += ["--exclude", ex]
     # Einstellungen, Google-Zugang und WhatsApp-Kopplung liegen außerhalb von ROOT; die Passphrase selbst bleibt draußen
@@ -106,11 +116,14 @@ def restore_test(app, target_dir: str) -> dict:
         raise BackupError("Testziel ist nicht leer")
     t.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "BORG_PASSCOMMAND": f"cat {app.cfg.config_path.parent / 'borg.pass'}"}
-    last = subprocess.run(["borg", "list", "--last", "1", "--short", str(repo)], env=env, capture_output=True,
+    borg = borg_bin()
+    if not borg:
+        raise BackupError("borg nicht installiert")
+    last = subprocess.run([borg, "list", "--last", "1", "--short", str(repo)], env=env, capture_output=True,
                           text=True, timeout=600).stdout.strip()
     if not last:
         raise BackupError("kein Archiv vorhanden")
-    r = subprocess.run(["borg", "extract", f"{repo}::{last}"], cwd=t, env=env, capture_output=True, text=True,
+    r = subprocess.run([borg, "extract", f"{repo}::{last}"], cwd=t, env=env, capture_output=True, text=True,
                        timeout=6 * 3600)
     if r.returncode != 0:
         raise BackupError(f"extract fehlgeschlagen: {r.stderr[-500:]}")

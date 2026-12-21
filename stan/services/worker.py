@@ -65,7 +65,7 @@ class Worker:
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
-                                                    "reflection", "briefing", "weekly_plan"], lease_s=1800)
+                                                    "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
         if got:
             self.run_task(*got)
 
@@ -120,6 +120,14 @@ class Worker:
                 text = build_week(app)
                 app.ledger.finish(lease, "done", result={"chars": len(text)})
                 app.channels.notify_owner(text, push="STAN: Wochenplan", push_kind="reminders")
+            elif task.kind == "backup":
+                res = app.executor.run("backup.run", {}, role="system", task_id=task.task_id, lease=lease)
+                if res.ok:
+                    app.ledger.finish(lease, "done", result={"archive": res.data.get("archive")})
+                else:
+                    app.ledger.finish(lease, "done", result={"error": res.message})
+                    app.channels.notify_owner(f"Backup fehlgeschlagen: {res.message[:300]}",
+                                              push="STAN: Backup fehlgeschlagen", push_kind="reminders")
             elif task.kind == "reflection":
                 from .reflection import write_reflection
                 app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
@@ -190,6 +198,9 @@ class Worker:
         wa = app.cfg.whatsapp
         if wa.enabled and wa.weekly_plan and now.weekday() == 6 and now.hour >= wa.weekly_plan_hour:
             app.ledger.add("weekly_plan", {}, priority=6, dedupe_key=f"weekly:{now.date().isoformat()}")
+        bk = app.cfg.backup
+        if bk.enabled and bk.repo and now.hour >= bk.schedule_hour:
+            app.ledger.add("backup", {}, priority=3, dedupe_key=f"backup:{now.date().isoformat()}")
         if now.day == 1 and now.hour >= 6:
             app.ledger.add("reflection", {}, priority=8, dedupe_key=f"reflection:{now.strftime('%Y-%m')}")
 

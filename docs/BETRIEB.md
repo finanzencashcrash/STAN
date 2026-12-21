@@ -403,6 +403,10 @@ stan backup restore-test /tmp/stan-restore
 Gesichert werden auch `~/.config/stan` (Einstellungen, Google-Zugang, WhatsApp-Kopplung), aber nicht die
 Passphrase `borg.pass`. Bewahre die Passphrase getrennt auf (Passwortmanager, Zettel), ohne sie ist das Backup unlesbar.
 
+Automatik: Ist `backup.enabled` an, läuft täglich ab `backup.schedule_hour` (Standard 3 Uhr) ein Backup, ein
+verpasster Lauf (PC aus) wird am selben Tag nachgeholt. Scheitert es, kommt eine WhatsApp-Meldung; ein neuer
+Versuch erfolgt erst am nächsten Tag, oder sofort mit `stan backup run`.
+
 Ohne `apt`: Borg als Einzeldatei von GitHub (`borg-linux-glibc228`) nach `~/.local/bin/borg`, `chmod +x`.
 
 STAN bricht ab, wenn das Medium nicht gemountet ist, die UUID nicht passt oder das Ziel auf derselben

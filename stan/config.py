@@ -100,6 +100,7 @@ class BackupConfig:
     repo: str | None = None  # z. B. /mnt/stan-backup/borg
     mount: str | None = None  # erwarteter Mountpunkt
     device_uuid: str | None = None  # erwartete Filesystem-UUID des Backupmediums
+    schedule_hour: int = 3  # tägliches Backup ab dieser Uhrzeit (holt verpasste Läufe nach)
     keep_daily: int = 30
     keep_weekly: int = 12
     keep_monthly: int = -1  # -1 = unbegrenzt
