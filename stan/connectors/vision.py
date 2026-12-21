@@ -35,7 +35,8 @@ class Vision:
                                  {"type": "image_url",
                                   "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}},
                                  {"type": "text", "text": q[:1000]}]}],
-                "max_tokens": self.cfg.max_tokens, "temperature": 0.2, "stream": False}
+                "max_tokens": self.cfg.max_tokens, "temperature": 0.2, "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False}}  # Denkmodelle: direkt beschreiben
         self.busy += 1
         try:
             with self.app.http(self.cfg.timeout_s) as h:
