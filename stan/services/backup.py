@@ -83,6 +83,11 @@ def run_backup(app) -> dict:
     cmd = ["borg", "create", "--stats", "--compression", "zstd,6", "--exclude-caches"]
     for ex in SPEC["exclude"]:
         cmd += ["--exclude", ex]
+    # Einstellungen, Google-Zugang und WhatsApp-Kopplung liegen außerhalb von ROOT; die Passphrase selbst bleibt draußen
+    cfg_dir = app.cfg.config_path.parent
+    if cfg_dir.exists():
+        cmd += ["--exclude", "*/borg.pass"]
+        paths = paths + [str(cfg_dir)]
     cmd += [f"{repo}::{name}"] + paths
     r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=6 * 3600)
     if r.returncode not in (0, 1):  # 1 = Warnung

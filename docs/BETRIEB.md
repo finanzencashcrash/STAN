@@ -400,6 +400,11 @@ stan backup run
 stan backup restore-test /tmp/stan-restore
 ```
 
+Gesichert werden auch `~/.config/stan` (Einstellungen, Google-Zugang, WhatsApp-Kopplung), aber nicht die
+Passphrase `borg.pass`. Bewahre die Passphrase getrennt auf (Passwortmanager, Zettel), ohne sie ist das Backup unlesbar.
+
+Ohne `apt`: Borg als Einzeldatei von GitHub (`borg-linux-glibc228`) nach `~/.local/bin/borg`, `chmod +x`.
+
 STAN bricht ab, wenn das Medium nicht gemountet ist, die UUID nicht passt oder das Ziel auf derselben
 Platte wie ROOT liegt. Datenbanken werden über die SQLite-Backup-API konsistent kopiert. Alte Archive
 löscht STAN nie selbst (kein `prune`).
