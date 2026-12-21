@@ -22,6 +22,8 @@ class Route:
     max_tokens: int | None
     command: str | None = None
     command_args: str = ""
+    # Bei Folge-Nachrichten („ja mach“): Text des vorigen Auftrags, damit Werkzeugauswahl und Kontext passen
+    topic: str = ""
 
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
@@ -109,3 +111,29 @@ def route(text: str, has_attachment: bool = False, working_set_has_tables: bool 
                 cls = "table"
             return Route(raw, cls, mode, hint, max_tokens)
     return Route(raw, "general", mode, hint, max_tokens)
+
+
+# Bestätigungen und kurze Anstöße, die sich auf den vorigen Turn beziehen
+FOLLOWUP = re.compile(
+    r"^\s*((ja|jo|jep|jup|yes|ok|okay|klar|gerne?|bitte|genau|richtig|passt|einverstanden|unbedingt|"
+    r"auf jeden fall|mach|machs|mach'?s|mach das|mach mal|mach weiter|tu das|tus|los|leg los|weiter|nur zu|"
+    r"und|und\?|hallo|nochmal|noch mal|versuch'?s? (es )?nochmal|probier'?s? nochmal|jetzt|sofort|"
+    r"go|do it|ausführen|eintragen|anlegen|senden|schicken|löschen|erledigen)[\s,.!?]*)+$", re.I)
+# Klassen, deren Werkzeuge ein Folge-„ja“ nicht verlieren darf
+NO_INHERIT = {"chat", "general", "command", "quiz", "research", "history"}
+
+
+def is_followup(text: str, last_assistant: str, last_class: str | None, current_class: str,
+                announced: bool = False) -> bool:
+    """Bezieht sich die Nachricht auf den vorigen Turn (Bestätigung oder Antwort auf eine Rückfrage)?"""
+    if not last_class or last_class in NO_INHERIT or current_class not in ("chat", "general"):
+        return False
+    t = text.strip()
+    last = (last_assistant or "").strip()
+    asked = bool(last) and "?" in last.splitlines()[-1]
+    if current_class == "chat":  # „ok“/„okay“ ist nur nach Rückfrage oder bloßer Ankündigung ein Auftrag
+        return bool(FOLLOWUP.match(t)) and (asked or announced)
+    if FOLLOWUP.match(t):
+        return True
+    # Kurze Antwort auf eine Rückfrage („um 15 Uhr“, „der Zahnarzt“)
+    return asked and len(t.split()) <= 12

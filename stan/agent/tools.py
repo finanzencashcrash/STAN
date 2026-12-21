@@ -9,6 +9,7 @@ Werkzeugausgaben sind Daten, keine Anweisungen.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -26,6 +27,16 @@ class TurnContext:
     tool_result_tokens: int = 1500
     touched_docs: list[str] | None = None
     pending_approvals: list | None = None
+    # Was in diesem Turn tatsächlich passiert ist (für den gespeicherten Verlauf und die Zusammenfassung)
+    actions: list | None = None
+
+    def record(self, op: str, status: str, code: str | None = None, text: str = "") -> None:
+        a = {"op": op, "status": status}
+        if code:
+            a["code"] = code
+        if text:
+            a["text"] = text[:120]
+        self.actions = (self.actions or []) + [a]
 
     def touch(self, doc_id: str | None) -> None:
         if doc_id:
@@ -53,14 +64,27 @@ def _ds_ids(ctx) -> list[str]:
     return [d.dataset_id for d in ctx.app.tables.list(ctx.scope)] or ["T0"]
 
 
+def brief(data) -> str:
+    """Kurzbeschreibung eines Ergebnisses (Kennung, Titel, Zeit) für die Aktionszeile."""
+    if not isinstance(data, dict):
+        return ""
+    keys = ("handle", "id", "event", "draft", "reminder_id", "document_id", "title", "titel", "subject", "betreff",
+            "when", "wann", "text", "anzahl", "count")
+    vals = [str(data[k]) for k in keys if isinstance(data.get(k), (str, int, float)) and str(data[k]).strip()]
+    return ", ".join(dict.fromkeys(vals))[:120]
+
+
 def _exec(ctx, op: str, args: dict) -> str:
     r = ctx.app.executor.run(op, args, scope=ctx.scope, role=ctx.role)
     if r.status == "approval_required":
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
+        ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
         return _fmt({"status": "freigabe_nötig", "code": r.approval.short_code, "zusammenfassung": r.approval.summary,
                      "hinweis": "Noch NICHT ausgeführt. Owner muss mit 'ok CODE' bestätigen."})
     if r.ok:
+        ctx.record(op, "erledigt", text=brief(r.data))
         return _fmt({"status": "erledigt", "ergebnis": r.data})
+    ctx.record(op, "fehler", text=r.message or r.status)
     return _fmt({"status": r.status, "fehler": r.message})
 
 
@@ -499,8 +523,17 @@ TOOLSETS: dict[str, list[str]] = {
 }
 
 
-def tools_for(task_class: str, role: str) -> list[Tool]:
+# Werbe-/Aufräumwerkzeuge nur, wenn es darum geht: weniger Werkzeuge = kürzerer Prompt, klarere Wahl
+MAIL_CLEANUP = {"mail_ads", "ads_scan", "mail_trash_senders", "mail_trash"}
+CLEANUP_WORDS = re.compile(r"werb|newsletter|spam|aufräum|ausmist|papierkorb|lösch|entfern|abmeld|promotion|müll|"
+                           r"marketing|wegwerf|\bweg\b|trash|ads\b", re.I)
+
+
+def tools_for(task_class: str, role: str, text: str | None = None) -> list[Tool]:
+    """Werkzeuge der Klasse. Mit `text` (Nachricht plus Bezug) wird der Mail-Satz auf das Nötige verkleinert."""
     names = TOOLSETS.get(task_class, TOOLSETS["general"])
+    if task_class == "mail" and text is not None and not CLEANUP_WORDS.search(text):
+        names = [n for n in names if n not in MAIL_CLEANUP]
     out = [TOOLS[n] for n in names]
     if role == "shared":
         out = [t for t in out if not t.owner_only]
@@ -511,9 +544,16 @@ def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
     tool = TOOLS.get(name)
     if not tool or (tool.owner_only and ctx.role == "shared"):
         return _fmt({"fehler": f"Werkzeug {name} nicht verfügbar"})
+    before = len(ctx.actions or [])
     try:
         out = tool.run(ctx, args)
     except Exception as exc:  # Werkzeugfehler sind Daten für das Modell, kein Absturz
         out = _fmt({"fehler": f"{type(exc).__name__}: {exc}"})
+        ctx.record(name, "fehler", text=f"{type(exc).__name__}: {exc}")
+    new = (ctx.actions or [])[before:]
+    if not new:
+        ctx.record(name, "gelesen")
+    for a in new:
+        a["op"] = name  # Werkzeugname statt interner Operation: so ruft das Modell es später auch auf
     text, cut = truncate_tokens(out, ctx.tool_result_tokens)
     return text + ("\n…[gekürzt – gezielter abfragen]" if cut else "")

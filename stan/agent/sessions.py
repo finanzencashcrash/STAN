@@ -170,13 +170,13 @@ class SessionStore:
     def archive_oldest(self, conv_id: str, keep: int) -> list[dict]:
         """Ältere Turns aus dem aktiven Verlauf nehmen (bleiben gespeichert). Gibt die archivierten zurück."""
         with self._lock, self.conn:
-            rows = self.conn.execute("SELECT id, role, content FROM messages WHERE conv_id=? AND archived=0 ORDER BY id",
+            rows = self.conn.execute("SELECT id, role, content, meta FROM messages WHERE conv_id=? AND archived=0 ORDER BY id",
                                      (conv_id,)).fetchall()
             drop = rows[:-keep] if keep else rows
             if drop:
                 self.conn.execute(f"UPDATE messages SET archived=1 WHERE id IN ({','.join('?' * len(drop))})",
                                   [r["id"] for r in drop])
-        return [{"role": r["role"], "content": r["content"]} for r in drop]
+        return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in drop]
 
     def set_summary(self, conv_id: str, summary: str) -> None:
         with self._lock, self.conn:

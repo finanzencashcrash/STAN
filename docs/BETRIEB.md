@@ -349,6 +349,29 @@ Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, M
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
 
+## Ausführen statt Ankündigen
+
+Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne das Werkzeug aufzurufen. STAN fängt das ab:
+
+- **Korrektur im Turn:** Ist die Antwort eine bloße Ankündigung (Futur oder Absicht ohne Ergebnis, „Einen Moment“,
+  „Wird gemacht.“) und stehen Werkzeuge bereit, bekommt das Modell einmal den Hinweis, das Werkzeug jetzt aufzurufen.
+  Rückfragen („Um wie viel Uhr?“) gelten nicht als Ankündigung. Bleibt es dabei, hängt STAN an:
+  „Ausgeführt ist damit noch nichts.“
+- **Folge-Nachrichten:** „ja“, „mach“, „los“, „ok“ oder eine kurze Antwort auf eine Rückfrage übernehmen die
+  Aufgabenklasse des vorigen Turns (z. B. Kalender), samt Werkzeugen und Bezug auf den ursprünglichen Auftrag.
+- **Verlauf mit Aktionen:** Hinter jeder Antwort steht im Prompt eine knappe Zeile wie
+  `[Aktionen: calendar_add: Freigabe ABCDE offen]` oder `[Nur angekündigt – nichts ausgeführt.]`.
+  Entscheidungen mit `ok CODE` / `nein CODE` landen ebenfalls im Verlauf.
+- **Zusammenfassung statt Abschnitt:** Wird der Verlauf zu lang (`agent.history_tokens`), fasst STAN die ältere Hälfte
+  ohne Modellaufruf in drei Blöcken zusammen: *Erledigt* (ausgeführte Aktionen), *Offen* (noch offene Freigaben)
+  und *Verlauf* (Kernaussagen). Ankündigungen und Smalltalk fallen weg.
+- **Schleife:** Zwei ungültige Schritte hintereinander beenden die Schleife mit einer Antwort. Wächst der Prompt
+  durch Werkzeugergebnisse über den Slot (16k), werden ältere Ergebnisse gekürzt. `agent.turn_timeout_s`
+  ist jetzt 420 s. Wer die alte `stan.yaml` mit `900` hat, kann den Wert dort anpassen.
+- **Mail-Werkzeuge:** Die Aufräum-Werkzeuge (Werbung, Papierkorb) bekommt das Modell nur, wenn es ums Aufräumen geht.
+
+Wiederholt STAN trotzdem eine Ankündigung, einmal `/neu` senden: Das leert den alten Verlauf, in dem das Muster steht.
+
 ## Handy-Push (ntfy)
 
 1. App **ntfy** installieren (Android/iOS).
@@ -423,6 +446,7 @@ löscht STAN nie selbst (kein `prune`).
 | Self-Chat reagiert nicht | `stan doctor`; im Sidecar-Log nach „WhatsApp verbunden“ suchen; nur der Chat „Nachricht an dich selbst“ zählt |
 | WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
 | Suche findet nichts | `stan reindex` |
+| STAN kündigt nur an („Ich lege das an …“), es passiert nichts | `deploy/update.sh`, dann `/neu`; siehe „Ausführen statt Ankündigen“ |
 | Falsches Dokument benutzt | `/neu`, dann mit ID fragen, oder `/alias` setzen |
 
 Den Suchindex, die Knowledge-Projektionen und den Status kann STAN jederzeit aus Originalen und Manifesten

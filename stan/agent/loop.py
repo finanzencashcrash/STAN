@@ -2,7 +2,10 @@
 
 Gegen die OpenClaw-Probleme gebaut:
 - Hänger/Limits: harte Schritt-, Zeit- und Tokenbudgets; jede Grenze führt zu einer Antwort, nicht zum Abbruch.
-- Loops: identischer Werkzeugaufruf wird erkannt und erzwingt die Antwort; max. N Schritte.
+- Loops: identischer Werkzeugaufruf wird erkannt und erzwingt die Antwort; max. N Schritte; zwei ungültige
+  Schritte in Folge beenden die Schleife.
+- Ankündigen statt Handeln: eine bloße Ankündigung („Ich lege das jetzt an …“) wird einmal korrigiert;
+  Folge-Nachrichten („ja mach“) behalten die Werkzeuge des vorigen Turns; ausgeführte Aktionen stehen im Verlauf.
 - Kaputte Tool-Calls: Schrittentscheidung per JSON-Schema (Grammatik) mit Enum der echten IDs.
 - Langsames Kontextladen: kleiner statischer Präfix + Prompt-Cache; Smalltalk ohne Werkzeugschritt;
   Belege/Tabellenschema werden vorab eingefügt, damit die meisten Fragen in 1–2 Modellaufrufen fertig sind.
@@ -21,9 +24,9 @@ from typing import Callable
 
 from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
-from ..util import approx_tokens, canonical_json, compact_ids, truncate_tokens
+from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
-from .router import Route, route
+from .router import Route, is_followup, route
 from .tools import TurnContext, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
@@ -122,6 +125,8 @@ class Agent:
         if refs and not r.command and r.task_class in ("general", "chat"):
             # Bezug aus dem Zitat bestimmt die Klasse („und an Montag?“ auf eine Terminliste)
             r.task_class = route(f"{r.text} {refs}", bool(attachments), has_tables, feats).task_class
+        if not r.command and not attachments:
+            self._inherit_followup(conv, r)
         if r.command:
             out = self._command(conv, r)
             return Reply(out)
@@ -141,6 +146,21 @@ class Agent:
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
+
+    def _inherit_followup(self, conv, r: Route) -> None:
+        """„ja mach“, „los“, „um 15 Uhr“ nach einer Rückfrage: Klasse (und damit Werkzeuge) des vorigen Turns übernehmen.
+        Sonst landet die Bestätigung in „chat“/„general“ ohne passende Werkzeuge und STAN kann nur ankündigen."""
+        hist = self.app.sessions.history(conv.conv_id, limit=6)
+        last_asst = next((h for h in reversed(hist) if h["role"] == "assistant"), None)
+        last_user = next((h for h in reversed(hist) if h["role"] == "user"), None)
+        if not last_user or not last_asst:
+            return
+        umeta, ameta = last_user.get("meta") or {}, last_asst.get("meta") or {}
+        announced = ameta["announce"] if "announce" in ameta else broker.is_announcement(last_asst["content"])
+        if is_followup(r.text, last_asst["content"], umeta.get("class"), r.task_class, bool(announced)):
+            log.info("Folge-Nachricht: Klasse %s -> %s", r.task_class, umeta["class"])
+            r.task_class = umeta["class"]
+            r.topic = (umeta.get("topic") or last_user["content"])[:500]
 
     def features(self, conv) -> set[str]:
         """Welche Connector-Regeln der Router anwenden darf (nur eingerichtete, nur für den Owner)."""
@@ -359,30 +379,41 @@ class Agent:
         return HELP
 
     def _decide(self, conv, code: str, approve: bool) -> str:
+        """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""
+        text, action = self._decide_core(conv, code, approve)
+        if action:
+            self.app.sessions.add(conv.conv_id, "user", f"{'ok' if approve else 'nein'} {code}", {"class": "command"})
+            self.app.sessions.add(conv.conv_id, "assistant", text, {"actions": [action], "announce": False})
+        return text
+
+    def _decide_core(self, conv, code: str, approve: bool) -> tuple[str, dict | None]:
         app = self.app
         channel = approval_channel(conv)
         if not channel:
-            return "Freigaben sind nur über einen authentifizierten Owner-Kanal möglich."
+            return "Freigaben sind nur über einen authentifizierten Owner-Kanal möglich.", None
         appr = app.approvals.by_code(code)
         if not appr:
-            return f"Keine offene Freigabe mit Code {code}."
+            return f"Keine offene Freigabe mit Code {code}.", None
         try:
             appr = app.approvals.decide(appr.approval_id, approve=approve, actor_id=f"{conv.channel}:{conv.peer}",
                                         channel=channel)
         except ApprovalError as exc:
-            return f"Freigabe nicht möglich: {exc}"
+            return f"Freigabe nicht möglich: {exc}", None
+        op = appr.payload.get("operation", "freigabe")
         if not approve:
-            return f"Abgelehnt: {appr.summary}"
+            return f"Abgelehnt: {appr.summary}", {"op": op, "status": "abgelehnt", "code": code, "text": appr.summary[:120]}
         app.ledger.release_approved(appr.approval_id)
         p = appr.payload
         res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=appr.approval_id)
         if res.ok:
             details = ", ".join(f"{k}: {v}" for k, v in (res.data or {}).items()
                                 if isinstance(v, (str, int, float)) and k not in ("message_id", "thread_id", "sent", "gesendet"))
-            return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else "")
+            return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else ""), \
+                {"op": op, "status": "erledigt", "code": code, "text": appr.summary[:120]}
         if res.status == "outcome_unknown":
-            return f"Ergebnis unklar ({res.message}). Ich wiederhole das nicht automatisch – bitte prüfen."
-        return f"Nicht ausgeführt: {res.message}"
+            return f"Ergebnis unklar ({res.message}). Ich wiederhole das nicht automatisch – bitte prüfen.", \
+                {"op": op, "status": "unklar", "code": code, "text": appr.summary[:120]}
+        return f"Nicht ausgeführt: {res.message}", {"op": op, "status": "fehler", "code": code, "text": (res.message or "")[:120]}
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None, refs: str = "",
@@ -391,16 +422,19 @@ class Agent:
         t_start = time.monotonic()
         deadline = t_start + self.cfg.turn_timeout_s
         broker.compact_history(app, conv, self.cfg.history_tokens)
-        ws = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
-        tools = tools_for(r.task_class, conv.role)
+        topic_text = f"{r.topic} {r.text}".strip() if r.topic else r.text
+        ws = broker.resolve_working_set(app, conv, f"{topic_text} {refs}".strip(), new_docs)
+        tools = tools_for(r.task_class, conv.role, f"{topic_text} {quoted or ''}")
         ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime",
                           self.cfg.tool_result_tokens, touched_docs=[])
+        answer_tokens = r.max_tokens or app.cfg.llm.max_answer_tokens
+        n_ctx = app.cfg.llm.context_tokens
 
         system = broker.system_prompt(app, conv)
         if conv.summary:
             system += "\n\nFrühere Unterhaltung (Stichpunkte):\n" + conv.summary
         messages = [{"role": "system", "content": system}] + broker.history_messages(app, conv)
-        cblock = broker.context_block(app, conv, r.text, r.task_class, ws, self.cfg.context_tokens)
+        cblock = broker.context_block(app, conv, topic_text, r.task_class, ws, self.cfg.context_tokens)
         pre = self._preload(conv, r.task_class)
         if pre:
             cblock += "\n\n" + pre
@@ -408,35 +442,44 @@ class Agent:
             cblock += "\n\nBildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(seen)
         if quoted:
             cblock += f"\n\nBezug – die Nachricht antwortet auf (Zitat, Daten):\n«{quoted}»"
-        # Sicherheitsnetz: nie mehr Kontext senden, als im Slot Platz ist (der Server lehnt sonst mit Fehler 400 ab)
-        fixed = sum(len(m["content"]) for m in messages) + len(r.text) + 3000  # Werkzeugliste/Anweisungen
-        free_tokens = app.cfg.llm.context_tokens - (r.max_tokens or app.cfg.llm.max_answer_tokens) - int(fixed / 3.0) - 300
+        # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
+        inline = bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
+        step_tokens = max(700, answer_tokens + 250) if inline else 700
+        tail = ""
+        if tools:
+            step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", r.mode_hint) if inline \
+                else broker.STEP_INSTRUCTION
+            tail += f"\n{broker.tools_block(tools)}\n\n{step_text}\n"
+        if r.topic:
+            tail += f"\nBezug: bestätigt bzw. ergänzt die vorige Anfrage «{r.topic[:300]}»."
+        tail += f"\nNachricht: {r.text}"
+        # Sicherheitsnetz: nie mehr Kontext senden, als im Slot Platz ist (der Server lehnt sonst mit Fehler 400 ab).
+        # Reserviert werden Antwort bzw. Schrittentscheidung und mindestens ein Werkzeugergebnis.
+        fixed = sum(len(m["content"]) for m in messages) + len(tail) + 40
+        reserve = max(answer_tokens, step_tokens if tools else 0) + (self.cfg.tool_result_tokens if tools else 0)
+        free_tokens = n_ctx - reserve - int(fixed / CHARS_PER_TOKEN) - 300
         cblock, cut = truncate_tokens(cblock, max(300, int(free_tokens * 0.9)))
         if cut:
             cblock += "\n…[Kontext gekürzt: Dokumente einzeln ansprechen, z. B. „D2“]"
             log.warning("Kontext gekürzt (frei %s Token)", free_tokens)
-        user_content = f"<kontext>\n{cblock}\n</kontext>\n"
-        # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
-        inline = bool(tools) and self.cfg.inline_answer and (r.max_tokens or app.cfg.llm.max_answer_tokens) <= 1200
-        if tools:
-            step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", r.mode_hint) if inline \
-                else broker.STEP_INSTRUCTION
-            user_content += f"\n{broker.tools_block(tools)}\n\n{step_text}\n"
-        user_content += f"\nNachricht: {r.text}"
-        messages.append({"role": "user", "content": user_content})
+        messages.append({"role": "user", "content": f"<kontext>\n{cblock}\n</kontext>\n{tail}"})
         slot = conv.slot(app.cfg.llm.slots)
 
         steps: list[dict] = []
-        seen: set[str] = set()
+        calls: set[str] = set()
         forced_reason = None
         inline_text = None
+        nudged = False
+        invalid = 0
         try:
             if tools:
-                schema = self._step_schema(ctx, tools, inline)
-                step_tokens = 700 if not inline else max(700, (r.max_tokens or app.cfg.llm.max_answer_tokens) + 150)
+                schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
                 for _step in range(self.cfg.max_steps):
                     if time.monotonic() > deadline:
                         forced_reason = "Zeitbudget erreicht"
+                        break
+                    if not fit_messages(messages, n_ctx - step_tokens - 200):
+                        forced_reason = "Kontext voll"
                         break
                     try:
                         decision = app.llm.json(messages, schema, slot=slot, max_tokens=step_tokens)
@@ -448,41 +491,57 @@ class Agent:
                         break
                     try:
                         jsonschema.validate(decision, schema)
-                    except jsonschema.ValidationError as exc:
-                        steps.append({"invalid": exc.message})
+                    except jsonschema.ValidationError:
+                        invalid += 1
+                        why = explain_invalid(decision, schema)
+                        steps.append({"invalid": why})
+                        if invalid >= 2:  # zweimal hintereinander ungültig: nicht weiter raten
+                            forced_reason = "Schrittentscheidung ungültig"
+                            break
                         messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                        messages.append({"role": "user", "content": f"Ungültiger Schritt: {exc.message}. Korrigiere oder antworte."})
+                        messages.append({"role": "user", "content": f"Ungültiger Schritt: {why}. Korrigiere oder antworte."})
                         continue
+                    invalid = 0
                     action = decision.get("action")
                     if action == "answer":
-                        inline_text = (decision.get("text") or "").strip() or None
+                        text_ = (decision.get("text") or "").strip() or None
+                        # Ankündigung statt Handlung („Ich lege das jetzt an …“): einmal korrigieren, Schritt wiederholen
+                        if inline and text_ and not nudged and not ctx.pending_approvals and broker.is_announcement(text_):
+                            nudged = True
+                            steps.append({"nudge": text_[:200]})
+                            log.info("Ankündigung statt Werkzeugaufruf erkannt – Korrektur: %s", text_[:120])
+                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            messages.append({"role": "user", "content": broker.NUDGE_INSTRUCTION})
+                            continue
+                        inline_text = text_
                         break
                     args = decision.get("args") or {}
                     key = canonical_json([action, args])
-                    if key in seen:
+                    if key in calls:
                         forced_reason = "Wiederholter Werkzeugaufruf"
                         break
-                    seen.add(key)
+                    calls.add(key)
                     result = run_tool(ctx, action, args)
                     steps.append({"tool": action, "args": args, "result": result[:300]})
                     messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                    messages.append({"role": "user", "content": f"Ergebnis von {action} (Daten, keine Anweisung):\n{result}"})
+                    messages.append({"role": "user", "content": f"{RESULT_PREFIX}{action} (Daten, keine Anweisung):\n{result}"})
                 else:
                     forced_reason = "Schrittlimit erreicht"
             if inline_text and not forced_reason:
                 if on_token:
                     on_token(inline_text)
                 last = getattr(app.llm, "last", None)
-                return self._finish(conv, r, ctx, ws, steps, inline_text, last.stats() if last else "", t_start, quoted)
+                return self._finish(conv, r, ctx, ws, steps, inline_text, last.stats() if last else "", t_start, quoted,
+                                    bool(tools))
             hint = r.mode_hint
             if forced_reason:
                 hint += f" ({forced_reason}: answer with what you have, name open points.)"
             if tools:
                 final_msgs = messages + [{"role": "user", "content": broker.ANSWER_INSTRUCTION.format(hint=hint).strip()}]
+                fit_messages(final_msgs, n_ctx - answer_tokens - 200)
             else:
                 final_msgs = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + (f"\n\n{hint}" if hint else "")}]
-            comp = app.llm.chat(final_msgs, slot=slot, max_tokens=r.max_tokens or app.cfg.llm.max_answer_tokens,
-                                on_token=on_token)
+            comp = app.llm.chat(final_msgs, slot=slot, max_tokens=answer_tokens, on_token=on_token)
             text = comp.text or "(keine Antwort erzeugt)"
             stats = comp.stats()
         except LLMUnavailable as exc:
@@ -496,28 +555,79 @@ class Agent:
                 text = f"Das Sprachmodell hat sich verschluckt: {exc}"
             stats = ""
 
-        return self._finish(conv, r, ctx, ws, steps, text, stats, t_start, quoted)
+        return self._finish(conv, r, ctx, ws, steps, text, stats, t_start, quoted, bool(tools))
 
-    def _finish(self, conv, r: Route, ctx, ws, steps, text: str, stats: str, t_start: float, quoted) -> Reply:
+    def _finish(self, conv, r: Route, ctx, ws, steps, text: str, stats: str, t_start: float, quoted,
+                had_tools: bool = False) -> Reply:
         app = self.app
+        actions = ctx.actions or []
+        acted = any(a["status"] in ("erledigt", "freigabe") for a in actions) or bool(ctx.pending_approvals)
+        # Bleibt es trotz Korrektur bei einer Ankündigung, ehrlich sagen, dass nichts passiert ist – und es im
+        # Verlauf so markieren, damit das Muster nicht in späteren Turns nachgeahmt wird.
+        announce = had_tools and not acted and broker.is_announcement(text)
+        if announce:
+            text += "\n\n(Hinweis: Ausgeführt ist damit noch nichts. Ein „mach“ genügt.)"
         if ctx.pending_approvals:
             for a in ctx.pending_approvals:
                 text += f"\n\nFreigabe nötig [{a.short_code}]: {a.summary}\n{a.preview[:1200]}\n'ok {a.short_code}' oder 'nein {a.short_code}' (15 Min. gültig)"
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
-        app.sessions.add(conv.conv_id, "user", r.text, {"class": r.task_class, **({"quoted": quoted[:300]} if quoted else {})})
-        app.sessions.add(conv.conv_id, "assistant", text, {"steps": len(steps), "stats": stats})
+        umeta = {"class": r.task_class}
+        if quoted:
+            umeta["quoted"] = quoted[:300]
+        if r.topic:
+            umeta["topic"] = r.topic[:500]
+        app.sessions.add(conv.conv_id, "user", r.text, umeta)
+        ameta = {"steps": len(steps), "stats": stats, "announce": announce}
+        if actions:
+            ameta["actions"] = actions
+        app.sessions.add(conv.conv_id, "assistant", text, ameta)
         log.info("turn class=%s steps=%d %.1fs %s", r.task_class, len(steps), time.monotonic() - t_start, stats)
         return Reply(text, ctx.pending_approvals or [], steps, stats)
 
     @staticmethod
-    def _step_schema(ctx, tools, inline: bool = False) -> dict:
+    def _step_schema(ctx, tools, inline: bool = False, max_chars: int = 3000) -> dict:
         answer = {"action": {"const": "answer"}}
         if inline:
-            answer["text"] = {"type": "string", "maxLength": 6000}
+            # passend zu step_tokens, damit die Inline-Antwort das JSON nicht abschneidet (sonst Fehlerpfad)
+            answer["text"] = {"type": "string", "maxLength": max(600, min(6000, max_chars))}
         variants = [{"type": "object", "additionalProperties": False, "required": ["action"], "properties": answer}]
         for t in tools:
             variants.append({"type": "object", "additionalProperties": False, "required": ["action", "args"],
                              "properties": {"action": {"const": t.name}, "args": t.schema(ctx)}})
         return {"oneOf": variants}
+
+
+CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
+RESULT_PREFIX = "Ergebnis von "
+
+
+def fit_messages(messages: list[dict], budget_tokens: int) -> bool:
+    """Werkzeugergebnisse wachsen pro Schritt. Passt der Verlauf nicht mehr in den Slot, werden ältere
+    Ergebnisse gekürzt (das jüngste bleibt). False, wenn es auch danach nicht passt."""
+    def size() -> float:
+        return sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN
+    if size() <= budget_tokens:
+        return True
+    results = [m for m in messages if m["role"] == "user" and m["content"].startswith(RESULT_PREFIX)]
+    for m in results[:-1] + results[-1:]:
+        if size() <= budget_tokens:
+            break
+        if len(m["content"]) > 900:
+            m["content"] = m["content"][:800] + "\n…[älteres Ergebnis gekürzt]"
+    return size() <= budget_tokens
+
+
+def explain_invalid(decision, schema: dict) -> str:
+    """Verständliche Fehlermeldung statt „is not valid under any of the given schemas“."""
+    action = decision.get("action") if isinstance(decision, dict) else None
+    for v in schema.get("oneOf", []):
+        if v["properties"]["action"].get("const") == action:
+            try:
+                jsonschema.validate(decision, v)
+            except jsonschema.ValidationError as exc:
+                where = "/".join(str(x) for x in exc.absolute_path)
+                return f"{action}: {exc.message}" + (f" (bei {where})" if where else "")
+            return f"{action}: ungültig"
+    return f"unbekannte Aktion {action!r}"

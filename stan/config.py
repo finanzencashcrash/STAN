@@ -53,7 +53,7 @@ class EmbedConfig:
 @dataclass
 class AgentConfig:
     max_steps: int = 5
-    turn_timeout_s: float = 900.0
+    turn_timeout_s: float = 420.0  # Obergrenze pro Turn; normal sind 5 Schritte in 1–3 Minuten durch
     history_tokens: int = 3000
     context_tokens: int = 5000
     tool_result_tokens: int = 1500
@@ -298,7 +298,7 @@ embed:
 
 agent:
   max_steps: 5
-  turn_timeout_s: 900
+  turn_timeout_s: 420      # Obergrenze pro Turn (Sekunden), danach antwortet STAN mit dem Stand
   history_tokens: 3000
   context_tokens: 5000
   tool_result_tokens: 1500
