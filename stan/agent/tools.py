@@ -214,6 +214,19 @@ def t_mail_send(ctx, a):
     return _exec(ctx, "mail.send", {"draft": a["draft"]})
 
 
+def t_mail_trash(ctx, a):
+    return _exec(ctx, "mail.trash", {"mails": a["mails"]})
+
+
+def t_mail_ads(ctx, a):
+    """Werbe-Kandidaten sammeln (nur lesen). Löschen läuft separat über mail_trash mit Freigabe."""
+    mails = ctx.app.google.mail_list("in:inbox (category:promotions OR unsubscribe)", a.get("max", 20))
+    return _fmt({"kandidaten": [{"id": m["handle"], "von": m["from"][:60], "betreff": m["subject"][:90],
+                                 "newsletter": m["bulk"], "ungelesen": "UNREAD" in m["labels"]} for m in mails],
+                 "hinweis": "Nur Vorschläge. Wichtige Mails (Rechnungen, Behörden, Uni, Bestellungen) NICHT aufnehmen. "
+                            "Dem Owner die Liste zeigen, Papierkorb nur per mail_trash mit Freigabe."})
+
+
 def t_mail_attachment(ctx, a):
     return _exec(ctx, "mail.import_attachment", a)
 
@@ -376,6 +389,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("mail_send", "Einen Entwurf (ENT…) senden – braucht Owner-Freigabe.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["draft"], "properties": {
              "draft": {"enum": _handles(c, "draft")}}}, t_mail_send, owner_only=True),
+    Tool("mail_ads", "Werbe-/Newsletter-Kandidaten im Posteingang auflisten (löscht nichts).",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {
+             "max": {"type": "integer", "minimum": 1, "maximum": 25}}}, t_mail_ads, owner_only=True),
+    Tool("mail_trash", "Mails in den Papierkorb verschieben (30 Tage rückholbar) – braucht Owner-Freigabe, "
+         "nur Mails, die der Owner als Werbung bestätigt hat.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["mails"], "properties": {
+             "mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"enum": _handles(c, "mail")}}}},
+         t_mail_trash, owner_only=True),
     Tool("mail_attachment", "Anhang einer Mail als Dokument importieren.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail", "filename"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "filename": S}}, t_mail_attachment, owner_only=True),
@@ -448,7 +469,7 @@ TOOLSETS: dict[str, list[str]] = {
     "documents": ["list_documents", "name_document", "read_document", "search"],
     "identity": ["memory", "propose_identity"],
     "general": ["search", "read_document", "table_query", "calc", "memory", "add_task", "add_event"],
-    "mail": ["mail_search", "mail_read", "mail_draft", "mail_send", "mail_attachment"],
+    "mail": ["mail_search", "mail_read", "mail_ads", "mail_trash", "mail_draft", "mail_send", "mail_attachment"],
     "calendar": ["calendar_list", "calendar_add", "calendar_change", "calendar_delete", "add_task"],
     "web": ["web_search", "web_open"],
     "weather": ["weather"],

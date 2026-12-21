@@ -52,6 +52,11 @@ class FakeGoogle:
         path = req.url.path
         if path.endswith("/users/me/messages") and req.method == "GET":
             return httpx.Response(200, json={"messages": [{"id": k} for k in self.messages]})
+        m = re.search(r"/users/me/messages/(\w+)/trash$", path)
+        if m and req.method == "POST":
+            self.messages[m.group(1)]["labelIds"] = ["TRASH"]
+            self.trashed = getattr(self, "trashed", []) + [m.group(1)]
+            return httpx.Response(200, json={"id": m.group(1)})
         m = re.search(r"/users/me/messages/(\w+)/attachments/(\w+)$", path)
         if m:
             return httpx.Response(200, json={"data": base64.urlsafe_b64encode(make_pdf(["Anhang Seite 1"])).decode()})
@@ -162,6 +167,31 @@ def test_send_blocked_when_draft_changed_after_approval(gapp):
     g.drafts["d1"]["raw"] = g.drafts["d1"]["raw"].replace("Antwort A", "Antwort B (geändert)")
     res = gapp.executor.run("mail.send", {"draft": "ENT1"}, role="runtime", approval_id=a.approval_id)
     assert res.status == "blocked" and not g.sent
+
+
+def test_trash_ads_needs_approval_and_never_deletes(gapp):
+    g = gapp.fake_google
+    g.add_mail("a1", "Shop <news@shop.de>", "50% auf alles", "Werbung", bulk=True)
+    g.add_mail("a2", "Prof. Meier <meier@uni.de>", "Klausur", "Wichtig")
+    gapp.google.mail_list()
+    r = gapp.executor.run("mail.trash", {"mails": ["M1"]}, role="runtime")
+    assert r.status == "approval_required" and not getattr(g, "trashed", [])
+    assert "50% auf alles" in r.approval.preview and "nichts wird endgültig gelöscht" in r.approval.preview
+    reply = gapp.agent.handle(owner_conv(gapp), f"ok {r.approval.short_code}")
+    assert "Erledigt" in reply.text and g.trashed == ["a1"] and g.messages["a2"]["labelIds"] != ["TRASH"]
+    assert not any(q.method == "DELETE" for q in g.requests)
+
+
+def test_trash_blocked_below_confirmed_writes(gapp):
+    gapp.cfg.google.stage = "drafts"
+    gapp.fake_google.add_mail("a1", "Shop <news@shop.de>", "Sale", "x", bulk=True)
+    gapp.google.mail_list()
+    r = gapp.executor.run("mail.trash", {"mails": ["M1"]}, role="runtime")
+    if r.status == "approval_required":
+        r = gapp.executor.run("mail.trash", {"mails": ["M1"]}, role="runtime",
+                              approval_id=gapp.approvals.decide(r.approval.approval_id, approve=True, actor_id="t",
+                                                                channel="cli_local").approval_id)
+    assert r.status == "failed" and "Stufe" in r.message
 
 
 def test_stage_read_only_blocks_drafts(gapp):

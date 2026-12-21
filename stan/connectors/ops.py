@@ -71,6 +71,32 @@ def _send(app, a, scope):
     return OpResult({"gesendet": True, **res}, target_ref=f"gmail:sent:{res.get('message_id')}")
 
 
+def _trash_describe(app, a, scope):
+    lines = []
+    for h in a["mails"]:
+        try:
+            _, d = app.google.resolve(h, "mail")
+        except Exception as exc:
+            raise OperationError(f"Mail {h} unbekannt: {exc}") from exc
+        lines.append(f"{h}: {str(d.get('from', '?'))[:40]} – {str(d.get('subject', ''))[:70]}")
+    return (f"{len(lines)} Mail(s) in den Papierkorb verschieben",
+            "\n".join(lines) + "\n\nPapierkorb: 30 Tage rückholbar, nichts wird endgültig gelöscht.")
+
+
+def _trash(app, a, scope):
+    _need(app, "confirmed_writes")
+    done, failed = [], []
+    for h in a["mails"]:
+        try:
+            _call(app.google.mail_trash, h)
+            done.append(h)
+        except OperationError as exc:
+            failed.append(f"{h}: {exc}")
+    if not done and failed:
+        raise OperationError(failed[0])
+    return OpResult({"im_papierkorb": len(done), "fehler": failed}, target_ref="gmail:trash")
+
+
 def _import_att(app, a, scope):
     info = _call(app.google.mail_get, a["mail"])
     att = next((x for x in info["attachments"] if x["filename"] == a["filename"]), None)
@@ -215,6 +241,11 @@ def register(ex) -> None:
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
         _send, roles={"owner", "runtime", "system"}, approval="always", external=True, describe=_send_describe,
         target_state=_send_state, side_effects=["externe E-Mail"]))
+    ex.register(Operation("mail.trash", {
+        "type": "object", "additionalProperties": False, "required": ["mails"],
+        "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
+        _trash, roles={"owner", "runtime"}, approval="always", external=True, describe=_trash_describe,
+        side_effects=["Mails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.import_attachment", {
         "type": "object", "additionalProperties": False, "required": ["mail", "filename"],
         "properties": {"mail": HANDLE, "filename": {"type": "string", "minLength": 1, "maxLength": 255}}},

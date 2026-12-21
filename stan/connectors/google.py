@@ -6,6 +6,7 @@ Prompts, Logs oder Knowledge.
 
 Rechte (minimal für die gewünschten Funktionen):
 - gmail.readonly  – Mails lesen
+- gmail.modify    – Mails in den Papierkorb verschieben (nie endgültig löschen)
 - gmail.compose   – Entwürfe anlegen und (nur nach Freigabe) senden
 - calendar.events – Termine lesen und (nur nach Freigabe) anlegen/ändern/löschen
 
@@ -39,6 +40,7 @@ GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 CAL = "https://www.googleapis.com/calendar/v3"
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
           "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/gmail.modify",
           "https://www.googleapis.com/auth/calendar.events"]
 TZ = ZoneInfo("Europe/Berlin")
 WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
@@ -272,6 +274,8 @@ class Google:
                 msg = r.json().get("error", {}).get("message", r.text[:200])
             except Exception:
                 msg = r.text[:200]
+            if r.status_code == 403 and "scope" in msg.lower():
+                msg += " – Berechtigung fehlt, bitte einmal `stan google login` neu ausführen"
             raise GoogleError(f"Google-API {r.status_code}: {msg}")
         return r.json() if r.content else {}
 
@@ -302,6 +306,11 @@ class Google:
                                            "Precedence", "Message-ID", "References")]])
             out.append(self._summary(m))
         return out
+
+    def mail_trash(self, handle: str) -> None:
+        """In den Papierkorb (30 Tage rückholbar) – kein endgültiges Löschen."""
+        ext, _ = self.resolve(handle, "mail")
+        self._req("POST", f"{GMAIL}/messages/{ext}/trash")
 
     def _walk(self, part: dict, texts: dict, atts: list) -> None:
         mime = part.get("mimeType", "")
