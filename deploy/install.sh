@@ -14,6 +14,11 @@ if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; th
   exit 1
 fi
 echo "== Python-Umgebung ($("$PY" --version))"
+# Eine Umgebung mit anderem Python (z. B. von einem abgebrochenen Erstlauf) wird neu angelegt
+if [ -x "$PREFIX/venv/bin/python" ] && ! "$PREFIX/venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  echo "   alte Umgebung mit zu altem Python wird neu angelegt"
+  rm -rf "$PREFIX/venv"
+fi
 "$PY" -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
 "$PREFIX/venv/bin/pip" install -q "$REPO[ocr]"
