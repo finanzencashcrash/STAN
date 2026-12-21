@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .. import PIPELINE_VERSION, schemas
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
-from ..util import dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
 from .parsers import ParseError, parse, sniff_kind
 
 MAX_BYTES = 200 * 1024 * 1024
@@ -362,7 +362,7 @@ class DocumentService:
         if m.get("aliases"):
             bits.append("alias: " + ", ".join(m["aliases"]))
         if m.get("dataset_ids"):
-            bits.append("Tabellen: " + ", ".join(m["dataset_ids"]))
+            bits.append("Tabellen: " + compact_ids(m["dataset_ids"]))
         if m.get("supersedes"):
             bits.append(f"ersetzt {m['supersedes']}")
         if m.get("status") in ("needs_review", "failed"):

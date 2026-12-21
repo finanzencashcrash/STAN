@@ -21,7 +21,7 @@ from typing import Callable
 
 from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
-from ..util import canonical_json
+from ..util import approx_tokens, canonical_json, compact_ids, truncate_tokens
 from . import broker
 from .router import Route, route
 from .tools import TurnContext, run_tool, tools_for
@@ -258,7 +258,7 @@ class Agent:
         if d["duplicate"]:
             parts.append("(bereits vorhanden)")
         if d["dataset_ids"]:
-            parts.append("Tabellen: " + ", ".join(d["dataset_ids"]))
+            parts.append("Tabellen: " + compact_ids(d["dataset_ids"]))
         if d.get("supersedes"):
             parts.append(f"ersetzt {d['supersedes']}")
         if d["warnings"]:
@@ -408,6 +408,13 @@ class Agent:
             cblock += "\n\nBildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(seen)
         if quoted:
             cblock += f"\n\nBezug – die Nachricht antwortet auf (Zitat, Daten):\n«{quoted}»"
+        # Sicherheitsnetz: nie mehr Kontext senden, als im Slot Platz ist (der Server lehnt sonst mit Fehler 400 ab)
+        fixed = sum(len(m["content"]) for m in messages) + len(r.text) + 3000  # Werkzeugliste/Anweisungen
+        free_tokens = app.cfg.llm.context_tokens - (r.max_tokens or app.cfg.llm.max_answer_tokens) - int(fixed / 3.0) - 300
+        cblock, cut = truncate_tokens(cblock, max(300, int(free_tokens * 0.9)))
+        if cut:
+            cblock += "\n…[Kontext gekürzt: Dokumente einzeln ansprechen, z. B. „D2“]"
+            log.warning("Kontext gekürzt (frei %s Token)", free_tokens)
         user_content = f"<kontext>\n{cblock}\n</kontext>\n"
         # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
         inline = bool(tools) and self.cfg.inline_answer and (r.max_tokens or app.cfg.llm.max_answer_tokens) <= 1200
@@ -482,7 +489,11 @@ class Agent:
             text = f"Das Sprachmodell antwortet nicht ({exc}). Befehle wie /docs, /status und /freigaben gehen weiterhin."
             stats = ""
         except LLMError as exc:
-            text = f"Das Sprachmodell hat sich verschluckt: {exc}"
+            if "exceeds the available context" in str(exc) or "exceed_context" in str(exc):
+                text = "Das war zu viel auf einmal für den Arbeitsspeicher des Modells. Mit /neu das Gespräch leeren " \
+                       "oder ein einzelnes Dokument per ID ansprechen (z. B. „D2“)."
+            else:
+                text = f"Das Sprachmodell hat sich verschluckt: {exc}"
             stats = ""
 
         return self._finish(conv, r, ctx, ws, steps, text, stats, t_start, quoted)

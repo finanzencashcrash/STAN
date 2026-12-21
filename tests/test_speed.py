@@ -115,3 +115,26 @@ def test_worker_saves_slots_periodically_and_respects_vision(app):
     app.ledger.add("reflection", {})
     w.tick()
     assert app.db.one("SELECT status FROM tasks WHERE kind='reflection'")["status"] == "ready"
+
+
+def test_many_tables_do_not_blow_the_context(app):
+    """Regression: PDF mit 39 Tabellen schickte 20k Token an einen Slot mit 16k."""
+    from conftest import make_pdf
+    from stan.agent import broker
+    from stan.util import approx_tokens
+    d = ingest_many_tables(app, 39)
+    conv = owner_conv(app)
+    ctx = broker.context_block(app, conv, "Was steht in D1?", "general", [d], 5000)
+    assert approx_tokens(ctx) < 5200 and "weitere Tabellen" in ctx
+    assert ctx.count("Tabelle `") <= broker.MAX_TABLES_PER_DOC
+    app.cfg.llm.context_tokens = 4000  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
+    app.llm.answers = ["ok"]
+    app.agent.handle(conv, "Zeig mir D1")
+    sent = sum(len(m["content"]) for m in app.llm.calls[-1][1])
+    assert sent / 3.0 < 4000
+
+
+def ingest_many_tables(app, n):
+    from conftest import ingest, make_xlsx
+    sheets = {f"Blatt{i}": [["Modul", "Note", "ECTS"], ["A", 1.7, 6], ["B", 2.3, 6]] for i in range(n)}
+    return ingest(app, "Viele.xlsx", make_xlsx(sheets))["document_id"]

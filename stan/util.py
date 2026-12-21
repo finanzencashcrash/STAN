@@ -119,3 +119,11 @@ def truncate_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
     return text[:limit], True
+
+
+def compact_ids(ids: list[str], keep: int = 4) -> str:
+    """["T3","T4",…,"T39"] -> "T3, T4, T5, T6 … T39 (37)" – lange ID-Listen blähen sonst Prompt und Antworten auf."""
+    ids = list(ids)
+    if len(ids) <= keep + 1:
+        return ", ".join(ids)
+    return ", ".join(ids[:keep]) + f" … {ids[-1]} ({len(ids)})"

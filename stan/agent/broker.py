@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-from ..util import approx_tokens, berlin
+from ..util import approx_tokens, berlin, compact_ids
 
 # Statischer Präfix (wird vom Prompt-Cache wiederverwendet). Anweisungen bewusst knapp und auf Englisch:
 # ~40 % weniger Tokens als dieselben Regeln auf Deutsch; Antwortsprache bleibt Deutsch.
@@ -49,6 +49,7 @@ STEP_INSTRUCTION_INLINE = """Next step as JSON:
 - else {"action": "<tool>", "args": {…}}. Never repeat a call with identical args."""
 
 # Klassen ohne Dokumentbezug: kein Arbeitsset, keine Dokumentliste im Kontext (kürzerer Prompt = schneller)
+MAX_TABLES_PER_DOC = 5  # große PDFs liefern oft dutzende Tabellen: nur wenige beschreiben, Rest per Werkzeug
 LEAN_CLASSES = {"weather", "reminder", "news", "history", "research"}
 
 ANSWER_INSTRUCTION = "Write the reply now. German, short, citations in [ ]. {hint}"
@@ -153,11 +154,21 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
             if not m:
                 continue
             lines.append("- " + app.documents.catalog_line(m))
-            for ds_id in m.get("dataset_ids") or []:
+            ds_ids = m.get("dataset_ids") or []
+            for n, ds_id in enumerate(ds_ids[:MAX_TABLES_PER_DOC]):
                 ds = app.tables.get(conv.scope, ds_id)
-                if ds:
-                    sample = app.tables.sample(conv.scope, ds, 3) if task_class in ("table", "calc", "general") else None
-                    lines.append("  " + ds.describe(sample).replace("\n", "\n  "))
+                if not ds:
+                    continue
+                sample = app.tables.sample(conv.scope, ds, 3) if task_class in ("table", "calc", "general") and n < 3 else None
+                desc = "  " + ds.describe(sample).replace("\n", "\n  ")
+                if len(desc) > 1400:
+                    desc = desc[:1400] + " …"
+                if used + sum(approx_tokens(x) for x in lines) + approx_tokens(desc) > budget_tokens:
+                    break
+                lines.append(desc)
+            if len(ds_ids) > MAX_TABLES_PER_DOC:
+                lines.append(f"  … und {len(ds_ids) - MAX_TABLES_PER_DOC} weitere Tabellen ({compact_ids(ds_ids[MAX_TABLES_PER_DOC:], 2)}); "
+                             "mit describe_table einzeln ansehen.")
         block = "\n".join(lines)
         parts.append(block)
         used += approx_tokens(block)
