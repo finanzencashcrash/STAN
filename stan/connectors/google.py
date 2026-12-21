@@ -307,6 +307,45 @@ class Google:
             out.append(self._summary(m))
         return out
 
+    ADS_QUERY = "in:inbox -is:starred -is:important (category:promotions OR category:social OR unsubscribe)"
+
+    def _ids(self, query: str, limit: int) -> list[str]:
+        ids, token = [], None
+        while len(ids) < limit:
+            params = {"q": query, "maxResults": min(100, limit - len(ids))}
+            if token:
+                params["pageToken"] = token
+            data = self._req("GET", f"{GMAIL}/messages", params=params)
+            ids += [m["id"] for m in data.get("messages", [])]
+            token = data.get("nextPageToken")
+            if not token:
+                break
+        return ids[:limit]
+
+    def ads_scan(self, limit: int = 300) -> dict:
+        """Werbe-Kandidaten nach Absender gruppieren (nur lesen)."""
+        groups: dict[str, dict] = {}
+        ids = self._ids(self.ADS_QUERY, limit)
+        for mid in ids:
+            m = self._req("GET", f"{GMAIL}/messages/{mid}", params=[
+                ("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject")])
+            hd = self._headers(m.get("payload", {}))
+            name, addr = parseaddr(hd.get("from", ""))
+            addr = addr.lower() or "unbekannt"
+            g = groups.setdefault(addr, {"absender": addr, "name": name[:40], "anzahl": 0,
+                                         "beispiel": hd.get("subject", "")[:70]})
+            g["anzahl"] += 1
+        return {"geprueft": len(ids), "absender": sorted(groups.values(), key=lambda g: -g["anzahl"])}
+
+    def sender_ids(self, addr: str, limit: int = 500) -> list[str]:
+        return self._ids(f'{self.ADS_QUERY} from:"{addr}"', limit)
+
+    def trash_ids(self, ids: list[str]) -> int:
+        for i in range(0, len(ids), 500):
+            self._req("POST", f"{GMAIL}/messages/batchModify",
+                      json={"ids": ids[i:i + 500], "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"]})
+        return len(ids)
+
     def mail_trash(self, handle: str) -> None:
         """In den Papierkorb (30 Tage rückholbar) – kein endgültiges Löschen."""
         ext, _ = self.resolve(handle, "mail")

@@ -97,6 +97,37 @@ def _trash(app, a, scope):
     return OpResult({"im_papierkorb": len(done), "fehler": failed}, target_ref="gmail:trash")
 
 
+ADDR = {"type": "string", "pattern": r"^[^\s\"<>]{3,200}@[^\s\"<>]{3,200}$"}
+MAX_SWEEP = 1000
+
+
+def _sweep_ids(app, senders):
+    per = {}
+    for s in senders:
+        per[s] = _call(app.google.sender_ids, s, 500)
+    return per
+
+
+def _trash_senders_describe(app, a, scope):
+    per = _sweep_ids(app, a["senders"])
+    total = sum(len(v) for v in per.values())
+    if not total:
+        raise OperationError("Keine passenden Werbemails im Posteingang gefunden")
+    lines = [f"{s}: {len(v)} Mails" for s, v in sorted(per.items(), key=lambda kv: -len(kv[1])) if v]
+    return (f"{total} Werbemails von {len(lines)} Absendern in den Papierkorb",
+            "\n".join(lines) + "\n\nNur Posteingang, ohne markierte/wichtige Mails (Kategorie Werbung/Social/Abmelde-Link). "
+            "Papierkorb: 30 Tage rückholbar, nichts wird endgültig gelöscht.")
+
+
+def _trash_senders(app, a, scope):
+    _need(app, "confirmed_writes")
+    ids = [i for v in _sweep_ids(app, a["senders"]).values() for i in v][:MAX_SWEEP]
+    if not ids:
+        raise OperationError("Keine passenden Werbemails im Posteingang gefunden")
+    n = _call(app.google.trash_ids, ids)
+    return OpResult({"im_papierkorb": n}, target_ref="gmail:trash")
+
+
 def _import_att(app, a, scope):
     info = _call(app.google.mail_get, a["mail"])
     att = next((x for x in info["attachments"] if x["filename"] == a["filename"]), None)
@@ -246,6 +277,11 @@ def register(ex) -> None:
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
         _trash, roles={"owner", "runtime"}, approval="always", external=True, describe=_trash_describe,
         side_effects=["Mails in den Gmail-Papierkorb"]))
+    ex.register(Operation("mail.trash_senders", {
+        "type": "object", "additionalProperties": False, "required": ["senders"],
+        "properties": {"senders": {"type": "array", "minItems": 1, "maxItems": 100, "items": ADDR}}},
+        _trash_senders, roles={"owner", "runtime"}, approval="always", external=True,
+        describe=_trash_senders_describe, side_effects=["Werbemails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.import_attachment", {
         "type": "object", "additionalProperties": False, "required": ["mail", "filename"],
         "properties": {"mail": HANDLE, "filename": {"type": "string", "minLength": 1, "maxLength": 255}}},

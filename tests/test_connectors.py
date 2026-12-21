@@ -52,6 +52,10 @@ class FakeGoogle:
         path = req.url.path
         if path.endswith("/users/me/messages") and req.method == "GET":
             return httpx.Response(200, json={"messages": [{"id": k} for k in self.messages]})
+        if path.endswith("/messages/batchModify"):
+            body = json.loads(req.content)
+            self.trashed = getattr(self, "trashed", []) + body["ids"]
+            return httpx.Response(200, json={})
         m = re.search(r"/users/me/messages/(\w+)/trash$", path)
         if m and req.method == "POST":
             self.messages[m.group(1)]["labelIds"] = ["TRASH"]
@@ -180,6 +184,20 @@ def test_trash_ads_needs_approval_and_never_deletes(gapp):
     reply = gapp.agent.handle(owner_conv(gapp), f"ok {r.approval.short_code}")
     assert "Erledigt" in reply.text and g.trashed == ["a1"] and g.messages["a2"]["labelIds"] != ["TRASH"]
     assert not any(q.method == "DELETE" for q in g.requests)
+
+
+def test_sweep_by_sender_groups_and_trashes_many(gapp):
+    g = gapp.fake_google
+    for i in range(30):
+        g.add_mail(f"s{i}", "Shop <news@shop.de>", f"Angebot {i}", "Werbung", bulk=True)
+    g.add_mail("w1", "Prof <meier@uni.de>", "Klausur", "Wichtig")
+    scan = gapp.google.ads_scan(100)
+    top = scan["absender"][0]
+    assert top["absender"] == "news@shop.de" and top["anzahl"] == 30  # Fake ignoriert die Suchanfrage, gruppiert aber korrekt
+    r = gapp.executor.run("mail.trash_senders", {"senders": ["news@shop.de"]}, role="runtime")
+    assert r.status == "approval_required" and "Papierkorb" in r.approval.preview
+    reply = gapp.agent.handle(owner_conv(gapp), f"ok {r.approval.short_code}")
+    assert "Erledigt" in reply.text and len(g.trashed) >= 30
 
 
 def test_trash_blocked_below_confirmed_writes(gapp):
