@@ -64,6 +64,16 @@ STAN schaltet Thinking zusätzlich per `chat_template_kwargs.enable_thinking=fal
 - `-c 32768` bei 2 Slots ergibt 16k Token pro Gespräch. Die Budgets in `stan.yaml` (`agent.history_tokens`, `agent.context_tokens`, `agent.tool_result_tokens`) halten jede Anfrage deutlich darunter. `stan doctor` warnt, wenn sie nicht passen.
 - Es gibt genau **einen** generierenden Aufruf zur Zeit (Lock). Hintergrundkompilierung läuft nur, wenn RAM und Last es erlauben (`resources.*`), und pausiert bei interaktiver Nutzung.
 
+## Aktualisieren
+
+```bash
+cd ~/stan && deploy/update.sh
+```
+
+Das holt den neuesten Code, kopiert ihn in die Programmumgebung (`~/.local/share/stan/venv`) und startet
+`stan` und `stan-whatsapp` neu. Ein bloßes `git pull` reicht nicht: Der Dienst läuft aus der Kopie.
+Das Modell (`stan-llm`) wird nicht neu geladen. Konfiguration, Daten und die WhatsApp-Kopplung bleiben erhalten.
+
 ## Ersteinrichtung
 
 ```bash
