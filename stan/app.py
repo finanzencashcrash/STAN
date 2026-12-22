@@ -118,6 +118,11 @@ class App:
         return SessionStore(self.layout.root / "sessions" / "sessions.sqlite")
 
     @cached_property
+    def kairos(self):
+        from .kairos.service import KairosService
+        return KairosService(self)
+
+    @cached_property
     def finance(self):
         from .finance.service import FinanceService
         return FinanceService(self)

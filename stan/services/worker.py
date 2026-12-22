@@ -119,7 +119,7 @@ class Worker:
                 self.run_skill(task, lease)
             elif task.kind == "weekly_plan":
                 from .weekly import build_week
-                text = build_week(app)
+                text = build_week(app) + app.kairos.week_section()
                 app.ledger.finish(lease, "done", result={"chars": len(text)})
                 app.channels.notify_owner(text, push="STAN: Wochenplan", push_kind="reminders")
             elif task.kind == "backup":
@@ -138,7 +138,8 @@ class Worker:
                 app.ledger.finish(lease, "done", result=res.data)
                 if res.ok and res.data.get("changed") and app.cfg.whatsapp.enabled and app.cfg.whatsapp.daily_briefing:
                     from .briefing import build_briefing
-                    app.channels.notify_owner(build_briefing(app))
+                    # Kairos-Teil nur in der Nachricht, nicht in der gespeicherten Briefing-Datei
+                    app.channels.notify_owner(build_briefing(app) + app.kairos.briefing_section())
             else:
                 app.ledger.finish(lease, "blocked", error=f"unbekannte Task-Art {task.kind}")
         except LeaseLost:
@@ -225,6 +226,14 @@ class Worker:
         wa = app.cfg.whatsapp
         if wa.enabled and wa.weekly_plan and now.weekday() == 6 and now.hour >= wa.weekly_plan_hour:
             app.ledger.add("weekly_plan", {}, priority=6, dedupe_key=f"weekly:{now.date().isoformat()}")
+        kc = app.cfg.kairos
+        if kc.enabled and kc.reminders and now.hour >= kc.remind_hour:
+            try:
+                msg = app.kairos.reminders()
+                if msg:
+                    app.channels.notify_owner(msg, push="STAN: Kairos", push_kind="reminders")
+            except Exception as exc:
+                log.warning("Kairos-Erinnerungen: %s", exc)
         bk = app.cfg.backup
         if bk.enabled and bk.repo and now.hour >= bk.schedule_hour:
             app.ledger.add("backup", {}, priority=3, dedupe_key=f"backup:{now.date().isoformat()}")

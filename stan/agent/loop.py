@@ -44,6 +44,7 @@ HELP = """STAN-Befehle:
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
 • /erinnerungen – geplante Erinnerungen · /woche – Wochenplan · /recherche THEMA – Hintergrundrecherche
+• /kairos – Stand aus Kairos (heute, morgen, aufgaben, warten, fristen, woche) · /eingang TEXT – in den Kairos-Eingang
 • /plan – Lebensfinanzplan (Fragen, Ergebnis) · /plan pdf · /plan neu · /plan löschen
 • /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
@@ -78,6 +79,13 @@ class Agent:
         # Lebensplan zuerst: eigener, getrennter Ablauf (nicht im Chatverlauf, nicht im Gedächtnis)
         suffix = ""
         if text and not attachments and not quoted:
+            try:
+                kr = self.app.kairos.handle(conv, text)
+            except Exception:
+                log.exception("Kairos fehlgeschlagen")
+                kr = None
+            if kr is not None:
+                return Reply(kr.text, files=kr.files)
             try:
                 fin = self.app.finance.handle(conv, text)
             except Exception:

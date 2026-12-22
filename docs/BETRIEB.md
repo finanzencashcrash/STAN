@@ -541,3 +541,30 @@ Person. Gesichert wird die Datei mit dem verschlüsselten Borg-Backup. `/neu` l�
 Für freigegebene Kontakte (`whatsapp.shared_contacts`) läuft alles genauso, jeweils mit eigenem Plan.
 
 Hinweis: Rechenmodell zur Orientierung, keine Anlage- oder Steuerberatung, keine Produktempfehlungen.
+
+## Kairos (Laptop) über Tailscale
+
+Kairos bleibt die Wahrheit für Aufgaben, Projekte und Routinen. STAN ist der Zugang per WhatsApp und Sprache.
+Ist Kairos offen, schickt es alle 5 Minuten einen Stand (heute, Tagesplan heute/morgen, Wochenüberblick, offene
+Aufgaben, Fristen) an STAN und holt ab, was du STAN gegeben hast. Das landet in Kairos **nur als Vorschlag im
+Eingang**. Ist der Laptop aus, arbeitet STAN mit dem letzten Stand und sagt dazu, von wann er ist.
+
+Einrichtung:
+1. Tailscale auf PC und Laptop installieren und mit demselben Konto anmelden (`tailscale ip -4` zeigt die 100.x-Adresse).
+2. Auf dem PC: `stan kairos token` – erzeugt das Token in `secrets.env` und zeigt die Adresse für Kairos.
+3. `stan.yaml`: `kairos: {enabled: true}`, dann `systemctl --user restart stan`.
+4. Kairos → Einstellungen → „STAN“: Adresse (`http://<Rechnername>:8771` oder `http://100.x.y.z:8771`) und Token
+   eintragen, „Jetzt abgleichen“.
+5. Prüfen: `stan kairos status`.
+
+Im Chat: „Wie sieht mein Tagesplan aus?“, „Was ist überfällig?“, „Worauf warte ich?“, „/kairos fristen“,
+„/kairos woche“, „Kairos: Rückruf Meier morgen 14 Uhr“ (in den Eingang), „Plan mir den Umzug im März“ (Schritte
+als Vorschlag, erst nach „ja“ in die Warteschlange). Morgen-Briefing und Sonntags-Wochenplan enthalten den
+Kairos-Teil. Erinnerungen (ab `kairos.remind_hour`, je Eintrag einmal): Nachfassen fällig, Kündigungsfristen
+(30/14/7/3/1/0 Tage), Geburtstage heute/morgen.
+
+Schutz: Der Empfang lauscht nur auf der Tailscale-Adresse (nie 0.0.0.0), nimmt nur Absender aus dem Tailnet an und
+verlangt das Token. Kairos selbst sendet nur an Adressen im Tailnet oder an sich selbst. Kairos-Daten liegen in
+`~/stan-data/kairos/kairos.sqlite` (0600), nicht im Gedächtnis, nicht in der Suche, nicht im Chatverlauf, nur für
+dich (nie für freigegebene Kontakte). Termine schreibt nur Kairos als Zeitblöcke; STAN trägt Termine weiterhin
+nur auf deinen ausdrücklichen Wunsch ein.

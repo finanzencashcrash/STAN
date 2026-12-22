@@ -90,6 +90,8 @@ def cmd_serve(args) -> int:
     from .llm import warm
     threading.Thread(target=warm.startup, args=(app,), name="stan-warmup", daemon=True).start()
     api = create_app(app, worker)
+    if app.cfg.kairos.enabled:
+        _start_kairos_server(app)
     host = args.host or app.cfg.web.host
     if host not in ("127.0.0.1", "localhost", "::1"):
         logging.warning("Web-UI lauscht auf %s – nur in vertrauenswürdigem Netz verwenden!", host)
@@ -98,6 +100,48 @@ def cmd_serve(args) -> int:
     finally:
         worker.stop()
         warm.save_all(app, wait_s=30)
+    return 0
+
+
+def _start_kairos_server(app) -> None:
+    """Empfang für Kairos nur auf der Tailscale-Adresse (nie 0.0.0.0)."""
+    import threading
+    import uvicorn
+    from .kairos.server import create_api, ip_allowed, tailscale_ip, token
+    host = app.cfg.kairos.host or tailscale_ip()
+    if not host or not ip_allowed(host):
+        logging.warning("Kairos: keine Tailscale-Adresse gefunden (tailscale ip -4) – Empfang aus. kairos.host setzen?")
+        return
+    if not token(app):
+        logging.warning("Kairos: STAN_KAIROS_TOKEN fehlt – `stan kairos token` ausführen")
+        return
+    srv = uvicorn.Server(uvicorn.Config(create_api(app), host=host, port=app.cfg.kairos.port, log_level="warning"))
+    srv.install_signal_handlers = lambda: None
+    threading.Thread(target=srv.run, name="stan-kairos", daemon=True).start()
+    logging.info("Kairos-Empfang auf http://%s:%s", host, app.cfg.kairos.port)
+
+
+def cmd_kairos(args) -> int:
+    from .kairos.server import tailscale_ip, token
+    from .kairos.service import new_token
+    app = _app(args)
+    if args.action == "token":
+        sec = app.cfg.config_path.parent / "secrets.env"
+        lines = sec.read_text().splitlines() if sec.exists() else []
+        tok = new_token()
+        lines = [ln for ln in lines if not ln.startswith("STAN_KAIROS_TOKEN=")] + [f"STAN_KAIROS_TOKEN={tok}"]
+        sec.write_text("\n".join(lines) + "\n")
+        os.chmod(sec, 0o600)
+        ip = app.cfg.kairos.host or tailscale_ip()
+        print("Neues Token (in Kairos → Einstellungen → STAN einfügen):\n")
+        print(f"  {tok}\n")
+        print(f"Adresse für Kairos: http://{ip or '<Tailscale-IP>'}:{app.cfg.kairos.port}")
+        print("Danach: kairos.enabled: true in stan.yaml und `systemctl --user restart stan`.")
+        return 0
+    age = app.kairos.store.age_hours()
+    print(f"Kairos: {'an' if app.cfg.kairos.enabled else 'aus'} · Tailscale-IP: {app.cfg.kairos.host or tailscale_ip() or 'nicht gefunden'}"
+          f" · Token: {'✓' if token(app) else '✗'}")
+    print("Letzter Stand: " + ("keiner" if age is None else f"vor {age:.1f} h") + f" · Warteschlange: {app.kairos.store.queued_count()}")
     return 0
 
 
@@ -508,6 +552,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("worker", help="Hintergrund-Tasks im Vordergrund abarbeiten")
     s.add_argument("--ticks", type=int, default=10)
     s.set_defaults(fn=cmd_worker)
+    s = sub.add_parser("kairos", help="Kairos-Verbindung: token | status")
+    s.add_argument("action", choices=["token", "status"], nargs="?", default="status")
+    s.set_defaults(fn=cmd_kairos)
     s = sub.add_parser("backup", help="Backup: check | run | restore-test ZIEL")
     s.add_argument("action", choices=["check", "run", "restore-test"])
     s.add_argument("target", nargs="?")

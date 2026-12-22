@@ -95,6 +95,15 @@ class WebConfig:
 
 
 @dataclass
+class KairosConfig:
+    enabled: bool = False
+    host: str = ""          # Tailscale-IP dieses PCs (leer = automatisch per `tailscale ip -4`)
+    port: int = 8771
+    reminders: bool = True  # Nachfassen, Kündigungsfristen, Geburtstage per WhatsApp
+    remind_hour: int = 8
+
+
+@dataclass
 class BackupConfig:
     enabled: bool = False
     repo: str | None = None  # z. B. /mnt/stan-backup/borg
@@ -225,6 +234,7 @@ class Config:
     whatsapp: WhatsAppConfig = field(default_factory=WhatsAppConfig)
     web: WebConfig = field(default_factory=WebConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
+    kairos: KairosConfig = field(default_factory=KairosConfig)
     resources: ResourceConfig = field(default_factory=ResourceConfig)
     google: GoogleConfig = field(default_factory=GoogleConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
@@ -280,6 +290,7 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         whatsapp=_merge(WhatsAppConfig, data.get("whatsapp")),
         web=_merge(WebConfig, data.get("web")),
         backup=_merge(BackupConfig, data.get("backup")),
+        kairos=_merge(KairosConfig, data.get("kairos")),
         resources=_merge(ResourceConfig, data.get("resources")),
         google=_merge(GoogleConfig, data.get("google")),
         learning=_merge(LearningConfig, data.get("learning")),
@@ -345,6 +356,14 @@ web:
   host: 127.0.0.1
   port: 8770
   password_hash: null      # mit `stan passwd` setzen
+
+# Kairos (Laptop) über Tailscale: `stan kairos token`, siehe docs/BETRIEB.md
+kairos:
+  enabled: false
+  host: ""                 # leer = Tailscale-IP automatisch
+  port: 8771
+  reminders: true          # Nachfassen, Kündigungsfristen, Geburtstage per WhatsApp
+  remind_hour: 8
 
 backup:
   enabled: false
