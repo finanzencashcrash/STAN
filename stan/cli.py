@@ -145,6 +145,17 @@ def cmd_kairos(args) -> int:
     return 0
 
 
+def cmd_eval(args) -> int:
+    from .evaluate import run
+    app = _app(args)
+    if args.keywords:
+        app.cfg.agent.free_mode = False
+    if not app.llm.health().get("ok"):
+        print("llama-server nicht bereit")
+        return 1
+    return run(app)
+
+
 def cmd_chat(args) -> int:
     app = _app(args)
     conv = app.sessions.get_or_create("cli", getpass.getuser(), "owner", "owner")
@@ -552,6 +563,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("worker", help="Hintergrund-Tasks im Vordergrund abarbeiten")
     s.add_argument("--ticks", type=int, default=10)
     s.set_defaults(fn=cmd_worker)
+    s = sub.add_parser("eval", help="Werkzeugwahl des Modells testen (führt nichts aus)")
+    s.add_argument("--keywords", action="store_true", help="zum Vergleich mit dem alten Stichwort-Routing")
+    s.set_defaults(fn=cmd_eval)
     s = sub.add_parser("kairos", help="Kairos-Verbindung: token | status")
     s.add_argument("action", choices=["token", "status"], nargs="?", default="status")
     s.set_defaults(fn=cmd_kairos)

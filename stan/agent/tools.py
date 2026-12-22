@@ -28,6 +28,9 @@ class TurnContext:
     tool_result_tokens: int = 1500
     touched_docs: list[str] | None = None
     pending_approvals: list | None = None
+    # Nachricht des Turns (für Werkzeuge, die lange Texte übernehmen) und fertige Antwort, die 1:1 rausgeht
+    message: str = ""
+    final: tuple[str, list] | None = None
     # Was in diesem Turn tatsächlich passiert ist (für den gespeicherten Verlauf und die Zusammenfassung)
     actions: list | None = None
 
@@ -392,6 +395,9 @@ def t_skill_edit_step(ctx, a):
 
 def t_skill_run(ctx, a):
     app = ctx.app
+    # lange Eingaben (Stellenanzeige) nicht durchs Modell abschreiben lassen: leer = aktuelle bzw. letzte lange Nachricht
+    if len(a.get("input") or "") < 200 and ctx.message and len(ctx.message) > 300:
+        a = {**a, "input": ctx.message}
     if not app.skills.get(a["name"]):
         return _fmt({"fehler": f"Skill {a['name']} gibt es nicht"})
     if app.stop.active():
@@ -769,6 +775,74 @@ EVERYDAY = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete
 
 def tools_for_all(role: str) -> list[Tool]:
     return [] if role == "shared" else [TOOLS[n] for n in EVERYDAY]
+
+
+# ---------------- Abläufe, die vorher per Stichwort abgefangen wurden ----------------
+def t_lebensplan(ctx, a):
+    fin = ctx.app.finance
+    arg = {"starten": None, "neu": "neu", "zeigen": "", "pdf": "pdf", "grafik": "grafik", "genauer": "genauer"}.get(a["was"])
+    if a["was"] == "frage":
+        r = fin.qa(ctx.conv, a.get("frage") or ctx.message)
+    elif a["was"] == "starten":
+        got = fin.store.get(ctx.conv.scope)
+        r = fin.command(ctx.conv, "") if got and got[1].get("status") == "done" else fin.start(ctx.conv)
+    else:
+        r = fin.command(ctx.conv, arg)
+    ctx.final = (r.text, r.files)
+    ctx.record("lebensplan", "erledigt", text=a["was"])
+    return _fmt({"status": "erledigt"})
+
+
+def t_quiz_start(ctx, a):
+    ctx.final = (ctx.app.learning.start(ctx.conv, [a["document_id"]] if a.get("document_id") else None), [])
+    return _fmt({"status": "erledigt"})
+
+
+def t_research(ctx, a):
+    return _fmt({"status": "erledigt", "hinweis": ctx.app.agent._research(ctx.conv, a["thema"])})
+
+
+TOOLS.update({t.name: t for t in [
+    Tool("lebensplan", "Lebensfinanzplan (Rente, Vermögen, Kaufen oder Mieten) für den Fragenden. was=starten (Fragen "
+         "beginnen), zeigen, frage (Folgefrage zum fertigen Plan, frage=…), pdf, grafik, genauer, neu. Nur wenn der Owner "
+         "selbst so etwas will – nicht bei Stellenanzeigen oder Mails, die das Wort nur enthalten.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
+             "was": {"enum": ["starten", "zeigen", "frage", "pdf", "grafik", "genauer", "neu"]},
+             "frage": {"type": "string", "maxLength": 300}}}, t_lebensplan, owner_only=True),
+    Tool("quiz_start", "Lernabfrage mit Karteikarten starten.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"type": "string"}}},
+         t_quiz_start, owner_only=True),
+    Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["thema"], "properties": {
+             "thema": {"type": "string", "minLength": 3, "maxLength": 300}}}, t_research, owner_only=True),
+]})
+
+
+FREE_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
+              "mail_search", "mail_read", "mail_draft", "mail_send", "ads_scan", "mail_trash_senders", "mail_trash",
+              "set_reminder", "list_reminders", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
+              "search", "read_document", "list_documents", "name_document", "table_query", "describe_table", "edit_table",
+              "calc", "memory", "add_task", "record_decision", "chat_search", "send_message",
+              "web_search", "web_open", "weather", "news",
+              "skill_list", "skill_show", "skill_save", "skill_edit_step", "skill_run",
+              "kairos_read", "kairos_capture", "lebensplan", "make_cards", "quiz_start", "research"]
+
+
+def tools_free(app, role: str) -> list[Tool]:
+    """Alle eingerichteten Werkzeuge – immer dieselbe Liste, damit der Prompt-Anfang im Cache bleibt."""
+    off = set()
+    if not (app.cfg.google.enabled and app.google.connected()):
+        off |= {n for n in FREE_TOOLS if n.startswith(("calendar_", "mail_", "ads_"))}
+    if not app.cfg.kairos.enabled:
+        off |= {"kairos_read", "kairos_capture"}
+    if not app.cfg.online.searxng_url:
+        off |= {"web_search", "research"}
+    if not app.cfg.skills.enabled:
+        off |= {n for n in FREE_TOOLS if n.startswith("skill_")}
+    if not app.cfg.learning.enabled:
+        off |= {"make_cards", "quiz_start"}
+    out = [TOOLS[n] for n in FREE_TOOLS if n not in off and n in TOOLS]
+    return [t for t in out if not t.owner_only] if role == "shared" else out
 
 
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:

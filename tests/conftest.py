@@ -53,6 +53,7 @@ def app(tmp_path, monkeypatch):
     (cfg_path.parent / "secrets.env").write_text("STAN_WEB_SECRET=test-secret-123456789\n"
                                                  "STAN_SIDECAR_TOKEN=sidecar-token-abcdefghijklmnop\n")
     a = App(load_config(cfg_path))
+    a.cfg.agent.free_mode = False  # die Stichwort-Tests; der freie Modus hat eigene (test_free.py)
     a.__dict__["llm"] = FakeLLM()
     return a
 

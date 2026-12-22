@@ -59,6 +59,9 @@ class AgentConfig:
     tool_result_tokens: int = 1500
     # Antwort direkt in der Schrittentscheidung erlauben: spart einen kompletten Modellaufruf
     inline_answer: bool = True
+    # Das Modell wählt bei jeder Nachricht selbst aus allen Werkzeugen (keine Stichwort-Klassen, kein Abfangen).
+    # false = früheres Verhalten mit Stichwort-Routing.
+    free_mode: bool = True
     # Werkzeugliste vorne im Prompt (Cache bei Folgenachrichten); false = wie früher hinter dem Kontext
     tools_in_system: bool = True
 
@@ -349,6 +352,7 @@ agent:
   context_tokens: 5000
   tool_result_tokens: 1500
   inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
+  free_mode: true          # Modell entscheidet selbst; false = Stichwort-Routing wie früher
   tools_in_system: true    # Werkzeugliste vorne im Prompt (schnellere Folgenachrichten)
 
 whatsapp:

@@ -179,6 +179,15 @@ def resolve_working_set(app, conv, text: str, new_docs: list[str]) -> list[str]:
     return out[:6]
 
 
+def date_help() -> str:
+    from datetime import timedelta
+    from ..util import BERLIN, utcnow
+    now = utcnow().astimezone(BERLIN)
+    wd = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+    days = [now + timedelta(days=i) for i in range(0, 15)]
+    return "Datumshilfe: " + ", ".join(f"{wd[d.weekday()]} {d.strftime('%Y-%m-%d')}" for d in days)
+
+
 def context_block(app, conv, text: str, task_class: str, working_set: list[str], budget_tokens: int) -> str:
     from datetime import timedelta
     from ..util import BERLIN, utcnow

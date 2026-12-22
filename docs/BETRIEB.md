@@ -584,3 +584,10 @@ Grenzen eines unbeaufsichtigten Laufs: lesen (Mail, Kalender, Dokumente, Kairos,
 und Kairos-Eingang. Kein Senden, Löschen oder Termine. Nach dem Lesen privater Daten ist das Web für diesen Lauf
 gesperrt. `/stop` hält auch die Prüfaufgaben an. Nach drei Fehlschlägen in Folge kommt eine Meldung.
 Einstellungen: `stan.yaml` → `checks:` (enabled, max_active, max_steps).
+
+## Freier Modus (Standard)
+
+Das Modell sieht bei jeder Nachricht dieselbe vollständige Werkzeugliste und entscheidet selbst. Es gibt keine
+Stichwort-Klassen mehr und nichts wird vorher abgefangen. Fest bleiben: Befehle mit `/`, Bestätigungen, ein gerade
+laufender Fragebogen und die Sicherungen (Freigaben, Vorsicht nach fremden Inhalten). Zurück zum alten Verhalten:
+`agent: {free_mode: false}`. Messen: `stan eval` (frei) und `stan eval --keywords` (alt), führt nichts aus.
