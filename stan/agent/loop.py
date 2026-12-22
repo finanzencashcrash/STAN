@@ -27,7 +27,7 @@ from ..ops.approvals import ApprovalError
 from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
 from .router import FOLLOWUP, Route, is_followup, route
-from .tools import TurnContext, run_tool, tools_for
+from .tools import TurnContext, run_tool, tools_for, tools_for_all
 
 log = logging.getLogger("stan.agent")
 QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
@@ -213,6 +213,14 @@ class Agent:
         if not last_user or not last_asst:
             return
         umeta, ameta = last_user.get("meta") or {}, last_asst.get("meta") or {}
+        if r.task_class in REFERABLE and REFER.search(r.text):
+            for h in reversed(hist):
+                cls = next((c for c in (_class_of(a.get("op")) for a in reversed((h.get("meta") or {}).get("actions") or []))
+                            if c), None)
+                if cls:
+                    r.task_class = cls
+                    r.topic = h["content"][:500]
+                    return
         # „ja“ auf ein Angebot, etwas regelmäßig zu prüfen: aus jeder Klasse in die Prüfaufgaben wechseln
         if r.task_class != "checks" and FOLLOWUP.match(r.text.strip()) and CHECK_OFFER.search(last_asst["content"] or ""):
             r.task_class = "checks"
@@ -531,7 +539,7 @@ class Agent:
         """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""
         text, action = self._decide_core(conv, code, approve)
         if action:
-            self.app.sessions.add(conv.conv_id, "user", f"{'ok' if approve else 'nein'} {code}", {"class": "command"})
+            self.app.sessions.add(conv.conv_id, "user", f"{'ok' if approve else 'nein'} {code}", {"class": _class_of(action.get("op")) or "command"})
             self.app.sessions.add(conv.conv_id, "assistant", text, {"actions": [action], "announce": False})
         return text
 
@@ -632,6 +640,7 @@ class Agent:
         forced_reason = None
         inline_text = None
         nudged = False
+        widened = False
         invalid = 0
         try:
             if tools:
@@ -667,6 +676,17 @@ class Agent:
                     action = decision.get("action")
                     if action == "answer":
                         text_ = (decision.get("text") or "").strip() or None
+                        if inline and text_ and not widened and conv.role == "owner" and CANT.search(text_):
+                            widened = True
+                            have = {t.name for t in tools}
+                            tools = tools + [t for t in tools_for_all(conv.role) if t.name not in have]
+                            schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
+                            steps.append({"widened": text_[:200]})
+                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            messages.append({"role": "user", "content": "Du hast doch Werkzeuge dafür. Zusätzlich verfügbar:\n"
+                                             + broker.tools_block([t for t in tools if t.name not in have])
+                                             + "\nFühre den Auftrag jetzt aus."})
+                            continue
                         # Ankündigung statt Handlung („Ich lege das jetzt an …“): einmal korrigieren, Schritt wiederholen
                         if inline and text_ and not nudged and not ctx.pending_approvals and broker.is_announcement(text_):
                             nudged = True
@@ -734,7 +754,7 @@ class Agent:
             if any(a.short_code in text for a in ctx.pending_approvals):
                 text = ""
             for a in ctx.pending_approvals:
-                detail = "" if a.payload.get("operation", "").startswith("calendar.") else f"\n{a.preview[:1200]}"
+                detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{a.preview[:1200]}"
                 text += f"\n\nFreigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', 15 Min. gültig)"
             text = text.strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
@@ -772,6 +792,27 @@ CHECK_OFFER = re.compile(r"prüfaufgabe|(regelmäßig|wiederkehrend|täglich|wö
                          r"|\bprüf\w*\b[^.?!]{0,80}\b(regelmäßig|täglich|wöchentlich|jede woche)[^.!]*\?", re.I)
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
 RESULT_PREFIX = "Ergebnis von "
+
+
+REFERABLE = {"general", "chat", "memory", "message", "planning", "knowledge", "documents"}
+REFER = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|sag\w*\b.{0,15}\bab|streich\w*|storn\w*|verschieb\w*|verleg\w*|"
+                   r"änder\w*|rückgängig|weg damit|wieder weg|(den|die|das|ihn)\b.{0,20}\bweg)\b", re.I)
+CANT = re.compile(r"\bkein\w*\b.{0,30}(tool|werkzeug|zugriff|funktion|möglichkeit)|\b(kann|darf) ich\b.{0,20}\bnicht\b|"
+                  r"\bich kann\b.{0,40}\bnicht\b.{0,30}(löschen|ändern|eintragen|anlegen|senden)|\bmanuell (entfernen|eintragen|löschen)", re.I)
+
+
+def _class_of(op: str | None) -> str | None:
+    """Fachgebiet einer ausgeführten Aktion (Werkzeug- oder Operationsname)."""
+    op = op or ""
+    if op.startswith(("calendar_", "calendar.")):
+        return "calendar"
+    if op.startswith(("mail_", "mail.")):
+        return "mail"
+    if "reminder" in op:
+        return "reminder"
+    if op.startswith(("check_", "check.")):
+        return "checks"
+    return None
 
 
 def _cut_at_quote(text: str | None) -> bool:

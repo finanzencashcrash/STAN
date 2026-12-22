@@ -551,3 +551,27 @@ def test_bare_yes_only_decides_the_approval_just_shown(gapp):
     gapp.llm.answers = ["Gern."]
     gapp.agent.handle(conv, "ja")  # die Freigabe wurde in diesem Chat nicht gezeigt
     assert not gapp.fake_google.events
+
+
+def test_delete_it_again_after_confirmed_change_has_calendar_tools(gapp):
+    conv = owner_conv(gapp)
+    gapp.llm.steps = [{"action": "calendar_add", "args": {"title": "Test", "date": "2027-02-05", "start": "23:00"}},
+                      {"action": "answer"}]
+    gapp.llm.answers = ["Eingetragen."]
+    gapp.agent.handle(conv, "Trag am 5.2. um 23 Uhr einen Termin Test ein")
+    r = gapp.executor.run("calendar.update", {"event": "K1", "date": "2027-02-05", "start": "21:00"}, role="runtime")
+    gapp.agent._decide(conv, r.approval.short_code, approve=True)
+    gapp.llm.steps = [{"action": "calendar_delete", "args": {"event": "K1"}}, {"action": "answer"}]
+    gapp.llm.answers = ["Bitte bestätigen."]
+    rep = gapp.agent.handle(conv, "Den kannst du wieder löschen")
+    assert rep.approvals and rep.approvals[0].payload["operation"] == "calendar.delete"
+    assert "Erledigt" in gapp.agent.handle(conv, "ja").text and not gapp.fake_google.events
+
+
+def test_claim_of_missing_tool_gets_everyday_tools_once(gapp):
+    conv = owner_conv(gapp)
+    gapp.llm.steps = [{"action": "answer", "text": "Ich habe kein Lösch-Tool für Kalendertermine."},
+                      {"action": "set_reminder", "args": {"text": "x", "in_minutes": 5}},
+                      {"action": "answer", "text": "Erledigt."}]
+    rep = gapp.agent.handle(conv, "Sag mir was zu meinen Dokumenten und merk es")
+    assert any("widened" in s for s in rep.steps) and any(s.get("tool") == "set_reminder" for s in rep.steps)

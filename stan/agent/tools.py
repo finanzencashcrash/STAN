@@ -761,6 +761,16 @@ TOOLS.update({t.name: t for t in [
 ]})
 
 
+# Alltagswerkzeuge für den zweiten Versuch, wenn die Klasse zu eng gewählt war
+EVERYDAY = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete", "set_reminder", "list_reminders",
+            "cancel_reminder", "mail_search", "mail_read", "mail_draft", "add_task", "check_create", "check_list",
+            "check_change"]
+
+
+def tools_for_all(role: str) -> list[Tool]:
+    return [] if role == "shared" else [TOOLS[n] for n in EVERYDAY]
+
+
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
     tool = TOOLS.get(name)
     if not tool or (tool.owner_only and ctx.role == "shared"):
