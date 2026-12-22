@@ -118,6 +118,11 @@ class App:
         return SessionStore(self.layout.root / "sessions" / "sessions.sqlite")
 
     @cached_property
+    def finance(self):
+        from .finance.service import FinanceService
+        return FinanceService(self)
+
+    @cached_property
     def agent(self):
         from .agent.loop import Agent
         return Agent(self)

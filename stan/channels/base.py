@@ -151,6 +151,7 @@ class ChannelHub:
             if timer:
                 timer.cancel()
             reply_fn(reply.text)
+            self._send_files(ch, msg, reply)
             if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:
                     ch.send_voice(msg.reply_to or msg.peer, self.app.voice.synthesize(reply.text))
@@ -165,6 +166,14 @@ class ChannelHub:
         finally:
             if timer:
                 timer.cancel()
+
+    def _send_files(self, ch, msg, reply) -> None:
+        for name, data, mime in getattr(reply, "files", None) or []:
+            try:
+                if hasattr(ch, "send_media"):
+                    ch.send_media(msg.reply_to or msg.peer, name, data, mime)
+            except Exception as exc:
+                log.warning("Datei %s nicht gesendet: %s", name, exc)
 
     def _transcribe(self, att: tuple[str, bytes]) -> tuple[str, str | None]:
         voice = self.app.voice

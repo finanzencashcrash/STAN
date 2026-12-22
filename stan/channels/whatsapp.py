@@ -74,6 +74,13 @@ class WhatsAppChannel:
         if r.status_code >= 400:
             raise RuntimeError(f"Sprachnachricht fehlgeschlagen: {r.text[:200]}")
 
+    def send_media(self, to: str, filename: str, data: bytes, mime: str, caption: str = "") -> None:
+        """Bild (inline) oder Dokument (PDF) senden."""
+        r = self._http.post("/send_media", json={"to": to, "b64": base64.b64encode(data).decode(), "mimetype": mime,
+                                                  "filename": filename, "caption": caption}, timeout=60)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Datei senden fehlgeschlagen: {r.text[:200]}")
+
     def progress(self, to: str, text: str) -> None:
         """Zwischenmeldung bei langen Turns; danach wieder „schreibt …“."""
         try:

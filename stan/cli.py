@@ -128,6 +128,8 @@ def cmd_chat(args) -> int:
             if streamed:
                 print()
             print(reply.text)
+        if reply.files:
+            print("  Dateien:", ", ".join(app.finance.export(conv.scope, reply.files)))
         if reply.stats:
             print(f"\n  [{reply.stats}; {len(reply.steps)} Werkzeugschritte]")
 
@@ -140,6 +142,8 @@ def cmd_ask(args) -> int:
     atts = [(Path(f).name, Path(f).read_bytes()) for f in args.file or []]
     reply = app.agent.handle(conv, " ".join(args.text), atts)
     print(reply.text)
+    if reply.files:
+        print("Dateien:", ", ".join(app.finance.export(conv.scope, reply.files)))
     if reply.stats:
         print(f"[{reply.stats}]", file=sys.stderr)
     return 0

@@ -256,6 +256,20 @@ const server = http.createServer(async (req, res) => {
         audio: Buffer.from(body.ogg_b64, "base64"), ptt: true, mimetype: "audio/ogg; codecs=opus" });
       return send(200, { ok: true, id: r?.key?.id || null });
     }
+    if (req.method === "POST" && req.url === "/send_media") {
+      // Bild inline (image/*) oder als Dokument (z. B. PDF des Lebensplans)
+      if (state !== "open") return send(503, { error: `nicht verbunden (${state})` });
+      const body = await readBody(req);
+      if (!body.b64 || !body.mimetype) return send(400, { error: "b64/mimetype fehlt" });
+      const jid = toJid(body.to);
+      const buf = Buffer.from(body.b64, "base64");
+      const cap = body.caption ? (isSelfTarget(jid) && SELF_PREFIX ? SELF_PREFIX + body.caption : body.caption) : undefined;
+      const content = String(body.mimetype).startsWith("image/")
+        ? { image: buf, mimetype: body.mimetype, caption: cap }
+        : { document: buf, mimetype: body.mimetype, fileName: body.filename || "datei", caption: cap };
+      const r = await sendTracked(jid, content);
+      return send(200, { ok: true, id: r?.key?.id || null });
+    }
     if (req.method === "GET" && req.url === "/self") return send(200, { state, ...selfIds() });
     if (req.method === "POST" && req.url === "/typing") {
       const body = await readBody(req);

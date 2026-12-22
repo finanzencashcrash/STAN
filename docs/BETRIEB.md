@@ -492,3 +492,33 @@ löscht STAN nie selbst (kein `prune`).
 
 Den Suchindex, die Knowledge-Projektionen und den Status kann STAN jederzeit aus Originalen und Manifesten
 neu aufbauen. Die Originale unter `documents/originals/` werden nie verändert.
+
+## Lebensplan (Lebensfinanzplanung)
+
+Rechnet ein Finanzleben Jahr für Jahr bis 100: Einkommen, Ausgaben, Miete, Konto, Depot, Rente und bis zu fünf
+Immobilien (Kauf, Kredit, Vermietung, Bestand). Der Rechenkern (`stan/finance/engine.py`) ist 1:1 aus Life
+(`finanzencashcrash/lifee`, `src/engine.ts`) bzw. der Excel „Lebenserwartungsbilder“ übernommen und wird gegen
+deren Werte geprüft (`tests/test_finance_engine.py`). Das Sprachmodell rechnet nie selbst.
+
+Start: „Stan, rechne meinen Lebensplan“, „Wann kann ich in Rente?“, „Kaufen oder mieten?“ oder `/plan`.
+STAN fragt dann eine Sache pro Nachricht (10 Fragen, bei Immobilien mehr). „weiß nicht“ nimmt einen vorsichtigen
+Richtwert, der im Ergebnis genannt wird. „zurück“, „pause“/„weiter“ und „abbrechen“ gehen jederzeit. Unplausible
+Werte (Ausgaben über Netto, Rente über Netto) fragt er nach. Ein anderes Anliegen mitten in den Fragen
+(„erinner mich morgen …“) pausiert den Plan.
+
+Ergebnis: Klartext plus eine Grafik des Vermögensverlaufs. Danach frei fragen, zum Beispiel „mit 63 in Rente?“,
+„300 € mehr sparen“, „frühester Rentenbeginn“, „bestes Kaufjahr“, „Börse schlecht“, „Kauf oder Miete“,
+„wie viel für 500.000 € mit 50?“. Durchgespieltes wird mit „übernehmen“ zum Plan (alter Stand bleibt als
+Variante). Dauerhafte Änderungen („mein Netto ist jetzt 3.200“) rechnet er neu. „genauer“ fragt Details ab
+(Gehaltssteigerung, Rendite, Inflation, Notgroschen, einmalige Ausgaben).
+
+Befehle: `/plan` (Ergebnis, ohne neue Fragen), `/plan pdf` (eine Seite, ohne Einzeljahre), `/plan grafik`,
+`/plan genauer`, `/plan neu`, `/plan varianten`, `/plan löschen ja`.
+
+Datenschutz: Pläne liegen nur in `~/stan-data/finance/plans.sqlite` (Rechte 0600), getrennt je Person (Scope).
+Sie stehen nicht im Chatverlauf, nicht im Gedächtnis und nicht in der Suche. Kein anderes Gespräch, auch nicht
+deins, kann den Plan einer anderen Person lesen. Für Folgefragen sieht das Sprachmodell nur den Plan der fragenden
+Person. Gesichert wird die Datei mit dem verschlüsselten Borg-Backup. `/neu` löscht den Plan nicht.
+Für freigegebene Kontakte (`whatsapp.shared_contacts`) läuft alles genauso, jeweils mit eigenem Plan.
+
+Hinweis: Rechenmodell zur Orientierung, keine Anlage- oder Steuerberatung, keine Produktempfehlungen.

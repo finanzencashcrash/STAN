@@ -111,7 +111,10 @@ def create_app(app, worker=None) -> FastAPI:
 
         def work():
             try:
-                reply = app.agent.handle(conv(), text, attachments, on_token=lambda t: q.put(("token", t)))
+                c = conv()
+                reply = app.agent.handle(c, text, attachments, on_token=lambda t: q.put(("token", t)))
+                if reply.files:
+                    reply.text += "\n\nDateien abgelegt: " + ", ".join(app.finance.export(c.scope, reply.files))
                 q.put(("done", {"text": reply.text, "stats": reply.stats, "steps": reply.steps}))
             except Exception as exc:  # pragma: no cover
                 q.put(("done", {"text": f"Fehler: {exc}", "stats": "", "steps": []}))

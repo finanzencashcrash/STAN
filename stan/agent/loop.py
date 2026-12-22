@@ -44,6 +44,7 @@ HELP = """STAN-Befehle:
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
 • /erinnerungen – geplante Erinnerungen · /woche – Wochenplan · /recherche THEMA – Hintergrundrecherche
+• /plan – Lebensfinanzplan (Fragen, Ergebnis) · /plan pdf · /plan neu · /plan löschen
 • /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
@@ -56,6 +57,8 @@ class Reply:
     approvals: list = field(default_factory=list)
     steps: list[dict] = field(default_factory=list)
     stats: str = ""
+    # Dateien zur Antwort (Name, Inhalt, MIME), z. B. Grafik/PDF des Lebensplans
+    files: list[tuple[str, bytes, str]] = field(default_factory=list)
 
 
 def approval_channel(conv) -> str | None:
@@ -72,6 +75,24 @@ class Agent:
     # ---------------- Eingang ----------------
     def handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
                on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
+        # Lebensplan zuerst: eigener, getrennter Ablauf (nicht im Chatverlauf, nicht im Gedächtnis)
+        suffix = ""
+        if text and not attachments and not quoted:
+            try:
+                fin = self.app.finance.handle(conv, text)
+            except Exception:
+                log.exception("Lebensplan fehlgeschlagen")
+                fin = None
+            if fin is not None and fin.text is not None:
+                return Reply(fin.text, files=fin.files)
+            suffix = fin.suffix if fin is not None else ""
+        reply = self._handle(conv, text, attachments, on_token, quoted)
+        if suffix:
+            reply.text += suffix
+        return reply
+
+    def _handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
+                on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
         app = self.app
         text = (text or "").strip()
         quoted = (quoted or "").strip()[:2000] or None
