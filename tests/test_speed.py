@@ -138,3 +138,19 @@ def ingest_many_tables(app, n):
     from conftest import ingest, make_xlsx
     sheets = {f"Blatt{i}": [["Modul", "Note", "ECTS"], ["A", 1.7, 6], ["B", 2.3, 6]] for i in range(n)}
     return ingest(app, "Viele.xlsx", make_xlsx(sheets))["document_id"]
+
+
+def test_tools_sit_in_stable_prefix(app):
+    conv = app.sessions.get_or_create("cli", "prefix", "owner", "owner")
+    app.llm.steps = [{"action": "answer", "text": "eins"}, {"action": "answer", "text": "zwei"}]
+    app.agent.handle(conv, "Erinner mich bitte: welche Erinnerungen habe ich?")
+    app.agent.handle(conv, "Welche Erinnerungen stehen morgen an?")
+    first, second = app.llm.calls[-2][1], app.llm.calls[-1][1]
+    assert "Tools:" in first[0]["content"] and "Tools:" not in first[-1]["content"]
+    assert first[0]["content"] == second[0]["content"]  # identischer Anfang -> wiederverwendbar
+
+    app.cfg.agent.tools_in_system = False
+    app.llm.steps = [{"action": "answer", "text": "drei"}]
+    app.agent.handle(conv, "Welche Erinnerungen habe ich noch?")
+    old = app.llm.calls[-1][1]
+    assert "Tools:" in old[-1]["content"] and "Tools:" not in old[0]["content"]

@@ -555,6 +555,16 @@ class Agent:
         n_ctx = app.cfg.llm.context_tokens
 
         system = broker.system_prompt(app, conv)
+        # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
+        inline = bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
+        # Werkzeuge und Schrittanweisung sind je Aufgabenklasse gleich: vorne stehen sie im Prompt-Cache
+        # und werden bei Folgenachrichten nicht neu eingelesen
+        static = ""
+        if tools:
+            step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", "") if inline else broker.STEP_INSTRUCTION
+            static = f"{broker.tools_block(tools)}\n\n{step_text.strip()}"
+        if static and self.cfg.tools_in_system:
+            system += "\n\n" + static
         if conv.summary:
             system += "\n\nFrühere Unterhaltung (Stichpunkte):\n" + conv.summary
         messages = [{"role": "system", "content": system}] + broker.history_messages(app, conv)
@@ -566,16 +576,17 @@ class Agent:
             cblock += "\n\nBildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(seen)
         if quoted:
             cblock += f"\n\nBezug – die Nachricht antwortet auf (Zitat, Daten):\n«{quoted}»"
-        # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
-        inline = bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
         step_tokens = max(700, answer_tokens + 250) if inline else 700
         # Werkzeuge mit großen Argumenten (ganzer Skill): sonst wird das JSON abgeschnitten -> Fehlerpfad
         step_tokens = max([step_tokens] + [t.arg_tokens for t in tools])
         tail = ""
-        if tools:
-            step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", r.mode_hint) if inline \
-                else broker.STEP_INSTRUCTION
-            tail += f"\n{broker.tools_block(tools)}\n\n{step_text}\n"
+        if static:
+            if not self.cfg.tools_in_system:
+                tail += f"\n{static}\n"
+            if inline and r.mode_hint:
+                tail += f"\n{r.mode_hint}"
+            if self.cfg.tools_in_system:
+                tail += "\nNächster Schritt als JSON."
         if r.topic:
             tail += f"\nBezug: bestätigt bzw. ergänzt die vorige Anfrage «{r.topic[:300]}»."
         tail += f"\nNachricht: {r.text}"

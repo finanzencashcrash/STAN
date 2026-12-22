@@ -59,6 +59,8 @@ class AgentConfig:
     tool_result_tokens: int = 1500
     # Antwort direkt in der Schrittentscheidung erlauben: spart einen kompletten Modellaufruf
     inline_answer: bool = True
+    # Werkzeugliste vorne im Prompt (Cache bei Folgenachrichten); false = wie früher hinter dem Kontext
+    tools_in_system: bool = True
 
 
 @dataclass
@@ -346,6 +348,7 @@ agent:
   context_tokens: 5000
   tool_result_tokens: 1500
   inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
+  tools_in_system: true    # Werkzeugliste vorne im Prompt (schnellere Folgenachrichten)
 
 whatsapp:
   enabled: false
