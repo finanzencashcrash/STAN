@@ -263,3 +263,20 @@ def test_github_tools_offered_when_asked(app):
     app.agent.handle(conv, "Such auf GitHub nach vorhandenen Umsetzungen für Bewerbungs-Generatoren und bau das als Skill nach")
     names = [v["properties"]["action"]["const"] for v in app.llm.calls[0][2]["oneOf"]]
     assert "github_search" in names and "skill_save" in names
+
+
+def test_application_automation_is_installed_and_runs_from_an_ad(app):
+    from conftest import ingest
+    from stan.agent.loop import unwrap_answer
+    ingest(app, "Lebenslauf.md", b"# Lebenslauf\nBWL-Student, Excel.")
+    ingest(app, "Bewerbungsautomatisierung.md", b"# Regeln\nNichts erfinden.")
+    ingest(app, "humanizer.md", b"# Humanizer\nKurze Saetze.")
+    c = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
+    r = app.agent.handle(c, "Entwickle eine Automatisierung: ich schreibe dir eine Stellenanzeige, du machst das Anschreiben")
+    sk = app.skills.get("bewerbung")
+    assert "Angelegt" in r.text and sk and len(sk["documents"]) == 3 and sk["steps"][-1]["tool"] == "mail_draft"
+    r = app.agent.handle(c, "Stellenanzeige: Werkstudent Controlling bei Beispiel GmbH in Kiel, Excel erforderlich.")
+    assert "läuft" in r.text and app.llm.calls == []
+    assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='skill_run'")["n"] == 1
+    assert unwrap_answer('{"action": "answer", "text": "Ja,\\nfertig."}') == "Ja,\nfertig."
+    assert unwrap_answer('{"action": "answer", "text": "abgeschnitten') == "abgeschnitten"

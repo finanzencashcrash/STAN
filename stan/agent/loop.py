@@ -139,6 +139,11 @@ class Agent:
         hit = self._confirm_last(conv, text) if text and not attachments else None
         if hit is not None:
             return Reply(hit)
+        hit = self._application(conv, text) if text and not attachments else None
+        if hit is not None:
+            app.sessions.add(conv.conv_id, "user", text[:1500], {"class": "skill"})
+            app.sessions.add(conv.conv_id, "assistant", hit, {"announce": False})
+            return Reply(hit)
         if not text:
             if ingest_notes:
                 ws = broker.resolve_working_set(app, conv, "", new_docs)
@@ -188,6 +193,20 @@ class Agent:
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
+
+    def _application(self, conv, text: str) -> str | None:
+        """Bewerbungs-Ablauf anlegen bzw. auf „Stellenanzeige: …“ direkt starten (Text nicht durchs Modell kopieren)."""
+        from ..services import application as A
+        app = self.app
+        if conv.role != "owner" or not app.cfg.skills.enabled or text.startswith(("/", "!")):
+            return None
+        exists = app.skills.get(A.NAME)
+        if A.AD.match(text) and len(text) > 40 and exists and exists.get("title") == A.TITLE:
+            return self._skill_command(conv, f"{A.NAME} {text}")
+        # fest anlegen nur, wenn die eigenen Bewerbungsregeln da sind; sonst baut das Modell den Ablauf wie bisher
+        if not exists and A.BUILD.search(text) and "github" not in text.lower() and "regeln" in A.find_documents(app):
+            return A.install(app)
+        return None
 
     def _confirm_last(self, conv, text: str) -> str | None:
         """„ja“/„nein“ direkt nach einer Freigabe-Frage entscheidet genau diese eine."""
@@ -675,7 +694,7 @@ class Agent:
                     invalid = 0
                     action = decision.get("action")
                     if action == "answer":
-                        text_ = (decision.get("text") or "").strip() or None
+                        text_ = unwrap_answer(decision.get("text") or "") or None
                         if inline and text_ and not widened and conv.role == "owner" and CANT.search(text_):
                             widened = True
                             have = {t.name for t in tools}
@@ -729,7 +748,7 @@ class Agent:
             else:
                 final_msgs = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + (f"\n\n{hint}" if hint else "")}]
             comp = app.llm.chat(final_msgs, slot=slot, max_tokens=answer_tokens, on_token=on_token)
-            text = comp.text or "(keine Antwort erzeugt)"
+            text = unwrap_answer(comp.text) or "(keine Antwort erzeugt)"
             stats = comp.stats()
         except LLMUnavailable as exc:
             text = f"Das Sprachmodell antwortet nicht ({exc}). Befehle wie /docs, /status und /freigaben gehen weiterhin."
@@ -827,6 +846,21 @@ def _class_of(op: str | None) -> str | None:
     if op.startswith(("check_", "check.")):
         return "checks"
     return None
+
+
+def unwrap_answer(text: str) -> str:
+    """Schreibt das Modell statt Text den Datensatz {"action":"answer","text":…}, nur den Text zeigen."""
+    t = (text or "").strip()
+    if not t.startswith(("{", "```")) or '"action"' not in t[:60]:
+        return t
+    body = t.strip("`").removeprefix("json").strip()
+    try:
+        return str(json.loads(body).get("text") or "").strip() or t
+    except ValueError:
+        m = re.search(r'"text"\s*:\s*"(.*?)(?:"\s*\}\s*)?$', body, re.S)
+        if not m:
+            return t
+        return m.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
 
 
 def _cut_at_quote(text: str | None) -> bool:

@@ -67,7 +67,7 @@ MAX_TABLES_PER_DOC = 5  # große PDFs liefern oft dutzende Tabellen: nur wenige 
 LEAN_CLASSES = {"weather", "reminder", "news", "history", "research"}
 
 ANSWER_INSTRUCTION = ("Write the reply now. German, short, citations in [ ]. Report only what the tool results above "
-                      "show was done; say plainly what was not executed. No announcements. {hint}")
+                      "show was done; say plainly what was not executed. No announcements. Plain text, never JSON. {hint}")
 
 
 # Ankündigung statt Ergebnis: „Ich lege das jetzt an …“, „Einen Moment, ich prüfe …“, „Wird gemacht.“
