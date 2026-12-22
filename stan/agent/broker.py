@@ -48,14 +48,14 @@ STEP_INSTRUCTION = """Next step as JSON:
 - Task needs a tool (look up, create, change, delete, send)? Call it NOW: {"action": "<tool>", "args": {…}}.
 - User confirms ("ja", "mach", "los", "ok") something you proposed: call the tool now, details from the conversation.
 - {"action": "answer"} only when the result is complete, you must ask back, or nothing is to be done.
-- Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args."""
+- Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args. Inside JSON strings quote with „…“, never with the \\" character."""
 
 STEP_INSTRUCTION_INLINE = """Next step as JSON:
 - Task needs a tool (look up, create, change, delete, send)? Call it NOW: {"action": "<tool>", "args": {…}}.
 - User confirms ("ja", "mach", "los", "ok") something you proposed: call the tool now, details from the conversation.
 - {"action": "answer", "text": "<German, short, citations in [ ]>"} only for a finished result, a real question back, or chat. {hint}
   The text states what WAS done (or the approval code), never what you are about to do.
-- Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args."""
+- Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args. Inside JSON strings quote with „…“, never with the \\" character."""
 
 # Korrektur, wenn das Modell eine Aktion nur ankündigt (höchstens einmal pro Turn)
 NUDGE_INSTRUCTION = ("That was only an announcement – nothing has been executed. Do not announce. "

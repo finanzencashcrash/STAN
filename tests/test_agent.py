@@ -246,3 +246,10 @@ def test_style_prompt_small_and_emoji_free(app):
     emoji = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
     for text in ("/hilfe", "/briefing", "/freigaben", "/karten", "/lernen"):
         assert not emoji.search(app.agent.handle(conv, text).text), text
+
+
+def test_answer_cut_off_at_quote_is_regenerated(app):
+    app.llm.steps = [{"action": "answer", "text": "Termin „Test"}]
+    app.llm.answers = ["Termin „Test“ steht für morgen 23 Uhr."]
+    r = app.agent.handle(owner_conv(app), "Was ist mit meinen Erinnerungen zum Termin Test?")
+    assert r.text.startswith("Termin „Test“ steht")

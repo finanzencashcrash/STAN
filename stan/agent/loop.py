@@ -675,7 +675,7 @@ class Agent:
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                             messages.append({"role": "user", "content": broker.NUDGE_INSTRUCTION})
                             continue
-                        inline_text = text_
+                        inline_text = None if _cut_at_quote(text_) else text_
                         break
                     args = decision.get("args") or {}
                     key = canonical_json([action, args])
@@ -772,6 +772,11 @@ CHECK_OFFER = re.compile(r"prüfaufgabe|(regelmäßig|wiederkehrend|täglich|wö
                          r"|\bprüf\w*\b[^.?!]{0,80}\b(regelmäßig|täglich|wöchentlich|jede woche)[^.!]*\?", re.I)
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
 RESULT_PREFIX = "Ergebnis von "
+
+
+def _cut_at_quote(text: str | None) -> bool:
+    """„Zitat" mit geradem Anführungszeichen beendet den JSON-Text vorzeitig: offenes „ = abgeschnitten."""
+    return bool(text) and text.count("„") > text.count("“") + text.count("”") + text.count('"')
 
 
 def fit_messages(messages: list[dict], budget_tokens: int) -> bool:
