@@ -83,6 +83,16 @@ class Agent:
                on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
         # Lebensplan zuerst: eigener, getrennter Ablauf (nicht im Chatverlauf, nicht im Gedächtnis)
         suffix = ""
+        if text and not attachments:
+            try:
+                job = self._job(conv, text.strip())
+            except Exception as exc:
+                log.exception("Bewerbung fehlgeschlagen")
+                job = f"Die Stellenanzeige konnte ich nicht verarbeiten: {exc}"
+            if job is not None:
+                self.app.sessions.add(conv.conv_id, "user", text.strip()[:1500], {"class": "skill"})
+                self.app.sessions.add(conv.conv_id, "assistant", job[:2000], {"announce": False})
+                return Reply(job)
         if text and not attachments and not quoted:
             try:
                 kr = self.app.kairos.handle(conv, text)
@@ -193,6 +203,28 @@ class Agent:
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
+
+    def _job(self, conv, text: str) -> str | None:
+        """Stellenanzeige (irgendwo in der Nachricht): erst bewerten, wenn gewünscht, sonst Anschreiben starten."""
+        from ..services import application as A
+        app = self.app
+        if conv.role != "owner" or text.startswith(("/", "!")):
+            return None
+        key = f"last_ad:{conv.conv_id}"
+        if A.is_job_ad(text):
+            app.finance.store.clear_flow(conv.scope)  # ein laufender Fragebogen ist damit erledigt
+            with app.db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, text[:12000]))
+            sk = app.skills.get(A.NAME) if app.cfg.skills.enabled else None
+            if A.wants_rating(text) or not sk:
+                out = A.rate_fit(app, text, slot=conv.slot(app.cfg.llm.slots))
+                return out + ("\n\nSoll ich das Anschreiben machen? Dann schreib „Anschreiben“." if sk else "")
+            return self._skill_command(conv, f"{A.NAME} {text}")
+        if len(text) < 80 and A.WRITE.match(text):
+            row = app.db.one("SELECT value FROM meta WHERE key=?", (key,))
+            if row and app.skills.get(A.NAME):
+                return self._skill_command(conv, f"{A.NAME} {row['value']}")
+        return None
 
     def _application(self, conv, text: str) -> str | None:
         """Bewerbungs-Ablauf anlegen bzw. auf „Stellenanzeige: …“ direkt starten (Text nicht durchs Modell kopieren)."""
@@ -412,6 +444,7 @@ class Agent:
             return HELP
         if c in ("neu", "reset"):
             app.sessions.reset(conv.conv_id)
+            app.finance.store.clear_flow(conv.scope)  # offene Fragen des Lebensplans beenden
             return "Unterhaltung zurückgesetzt. Gespeichertes Wissen bleibt erhalten."
         if c in ("docs", "dokumente"):
             docs = app.documents.list(conv.scope)

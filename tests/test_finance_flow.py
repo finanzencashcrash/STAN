@@ -235,3 +235,24 @@ def test_triggers_understand_everyday_phrasing(app):
         assert TRIGGER.search(t), t
     for t in ["Wie wird das Wetter?", "Erinner mich an die Miete", "Schreib eine Mail an Prof. Meier"]:
         assert not TRIGGER.search(t), t
+
+
+AD = ("Erste Stellenanzeige, davor bewerte den Fit von 1-10:\nGrowth Manager (m/w/d)\nBeispiel GmbH\nStellenbeschreibung\n"
+      "Wir bieten betriebliche Altersvorsorge. " + "Du baust Automationen und pflegst das CRM. " * 6)
+
+
+def test_job_ad_never_starts_the_life_plan(app):
+    from conftest import ingest
+    ingest(app, "Lebenslauf.md", b"# Lebenslauf\nBWL, Excel.")
+    c = conv(app)
+    app.llm.answers = ["Fit: 6/10"]
+    r = say(app, c, AD)
+    assert r.text.startswith("Fit: 6/10") and app.finance.store.flow("owner") is None
+
+
+def test_stop_anywhere_and_neu_end_the_questions(app):
+    c = conv(app)
+    say(app, c, "/plan")
+    assert "verworfen" in say(app, c, "Junge stop").text
+    say(app, c, "/plan", "/neu")
+    assert app.finance.store.flow("owner") is None

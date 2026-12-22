@@ -34,7 +34,8 @@ TRIGGER = re.compile(
     r"(kaufen|kauf)\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bmiet\w*|miet\w*\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bkauf\w*|"
     r"lohnt sich\b.{0,30}\b(wohnung|immobilie|haus|eigentumswohnung|hauskauf|wohnungskauf)|"
     r"(rechne|berechne|plan)\w*\b.{0,25}\b(meine?n? )?(finanzen|rente|altersvorsorge|vermögen|ruhestand))", re.I)
-EXIT = re.compile(r"^\s*(abbrechen|abbruch|stopp?|aufhören|beenden|cancel|vergiss es)\b", re.I)
+# in kurzen Nachrichten an beliebiger Stelle („Junge stop“, „… abbrechen“)
+EXIT = re.compile(r"^(?=.{0,80}$).*?\b(abbrechen|abbruch|stopp?|aufhören|beenden|cancel|vergiss es)\b", re.I)
 PAUSE = re.compile(r"^\s*(pause|später|spaeter|unterbrech\w*|mach (ich )?später weiter)\b", re.I)
 BACK = re.compile(r"^\s*(zurück|zurueck|eine frage zurück|vorherige frage|korrigier\w*)\b", re.I)
 RESUME = re.compile(r"^\s*(weiter|weitermachen|fortsetzen|mach weiter|plan weiter|weiter mit (dem )?plan)\W*$", re.I)
@@ -122,7 +123,8 @@ class FinanceService:
                 return FinReply("Gern. Dein Plan bleibt gespeichert, „/plan“ zeigt ihn jederzeit wieder.")
             if not self._other_topic(conv, text):
                 return self.qa(conv, text)
-        if TRIGGER.search(text):
+        # lange Texte (Anzeigen, Mails) enthalten oft „Altersvorsorge“ – das ist kein Auftrag
+        if len(text) <= 300 and TRIGGER.search(text):
             got = self.store.get(scope)
             if got and got[1].get("status") == "done":
                 return self.qa(conv, text)
@@ -216,7 +218,7 @@ class FinanceService:
             self.store.clear_flow(scope)
             return self.start(conv)
         plan, meta = got
-        if EXIT.match(text):
+        if EXIT.search(text):
             self.store.clear_flow(scope)
             if meta.get("status") != "done":
                 self.store.delete(scope, MAIN)
@@ -269,7 +271,7 @@ class FinanceService:
 
     def _answer(self, conv, plan, meta, st, qid, q, text) -> FinReply:
         scope = conv.scope
-        if self._strong_other(conv, text):
+        if self._strong_other(conv, text) or len(text) > 250:
             self.store.set_flow(scope, "paused", st)
             return FinReply(None, suffix="\n\n(Dein Lebensplan ist pausiert. „weiter“ macht bei der letzten Frage weiter.)")
         ans = q.parse(text, plan, st["ctx"])
