@@ -685,7 +685,8 @@ class Agent:
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                             messages.append({"role": "user", "content": "Du hast doch Werkzeuge dafür. Zusätzlich verfügbar:\n"
                                              + broker.tools_block([t for t in tools if t.name not in have])
-                                             + "\nFühre den Auftrag jetzt aus."})
+                                             + "\nTermine löschen: calendar_delete, ändern: calendar_change (Kennung K… aus dem Kalender). "
+                                             "Führe den Auftrag jetzt aus."})
                             continue
                         # Ankündigung statt Handlung („Ich lege das jetzt an …“): einmal korrigieren, Schritt wiederholen
                         if inline and text_ and not nudged and not ctx.pending_approvals and broker.is_announcement(text_):
