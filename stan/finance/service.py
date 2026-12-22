@@ -26,12 +26,14 @@ CMD = re.compile(r"^[/!](plan|finanzplan|lebensplan)\b\s*(.*)$", re.I | re.S)
 APPROVAL = re.compile(r"^(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$", re.I)
 TRIGGER = re.compile(
     r"\b(lebens(finanz)?plan\w*|finanzplan\w*|lebensfinanz\w*|lebenserwartungsbild\w*|vermögensplan\w*|"
-    r"altersvorsorge|rentenlücke|ruhestandsplan\w*|"
-    r"(reicht|langt) (mein|das|unser) geld|wie viel (vermögen|geld) (hab|habe|hätte) ich (mit|bei|in der|zur) rente|"
-    r"wann kann ich (frühestens )?in rente|in rente gehen kann|frühestens in rente|"
-    r"(kaufen|kauf) (oder|vs\.?|gegen) miet\w*|miet\w* (oder|vs\.?|gegen) kauf\w*|"
-    r"lohnt sich (eine?|die|das|der) (wohnung|immobilie|haus|eigentumswohnung|hauskauf|wohnungskauf)|"
-    r"(rechne|berechne|plan)\w* (mir |mal )?(mein(e|en)? )?(finanzen|finanzielle zukunft|rente|vermögen|leben))", re.I)
+    r"altersvorsorge|rentenlücke|ruhestandsplan\w*|finanzielle zukunft|"
+    r"(reicht|langt)\b.{0,20}\b(mein|das|unser)\b.{0,10}\bgeld|"
+    r"wie viel\b.{0,25}\b(vermögen|geld|rente)\b.{0,30}\b(rente|ruhestand|alter|später)|"
+    r"wann\b.{0,25}\b(in rente|in den ruhestand|aufhören zu arbeiten|nicht mehr arbeiten)|"
+    r"(früh\w*|vorzeitig)\b.{0,20}\b(in rente|in den ruhestand)|"
+    r"(kaufen|kauf)\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bmiet\w*|miet\w*\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bkauf\w*|"
+    r"lohnt sich\b.{0,30}\b(wohnung|immobilie|haus|eigentumswohnung|hauskauf|wohnungskauf)|"
+    r"(rechne|berechne|plan)\w*\b.{0,25}\b(meine?n? )?(finanzen|rente|altersvorsorge|vermögen|ruhestand))", re.I)
 EXIT = re.compile(r"^\s*(abbrechen|abbruch|stopp?|aufhören|beenden|cancel|vergiss es)\b", re.I)
 PAUSE = re.compile(r"^\s*(pause|später|spaeter|unterbrech\w*|mach (ich )?später weiter)\b", re.I)
 BACK = re.compile(r"^\s*(zurück|zurueck|eine frage zurück|vorherige frage|korrigier\w*)\b", re.I)
@@ -49,7 +51,11 @@ LABELS = {"kosten": "Ausgaben", "miete": "Miete", "bank": "Konto", "depot": "Dep
           "rente": "Rente", "rentenalter": "Rentenalter", "immo": "Immobilie", "o_kaufjahr": "Kaufjahr",
           "o_nutzung": "Nutzung", "o_miete": "Mieteinnahme", "o_ek": "Eigenkapital", "o_zins": "Kreditzins",
           "d_gehalt": "Gehaltssteigerung", "d_zusatz": "Nebeneinkünfte", "d_rendite": "Rendite",
-          "d_inflation": "Inflation", "d_notgroschen": "Notgroschen"}
+          "d_inflation": "Inflation", "d_notgroschen": "Notgroschen", "karriere": "Einkommensentwicklung",
+          "beruf": "Beruf", "wohnen": "Wohnen", "b_rate": "Kreditrate", "b_zins": "Kreditzins", "ruhestand": "Ruhestand",
+          "studium_ende": "Berufseinstieg", "studium_netto": "Einstiegsgehalt", "arbeitsbeginn": "Arbeitsbeginn",
+          "o_ort": "Kaufnebenkosten", "rentenalter": "Rentenalter"}
+NO_DEFAULT_NOTE = {"renteninfo"}  # wird im Ergebnis eigens erklärt
 
 
 @dataclass
@@ -183,21 +189,24 @@ class FinanceService:
         plan = new_plan()
         self.store.save(scope, plan, {"status": "intake", "defaults": []})
         st = {"current": I.QUICK[0], "queue": I.QUICK[1:], "ctx": {}, "hist": [], "defaults": [], "phase": "quick"}
+        plan["profil"] = {}
         self.store.set_flow(scope, "intake", st)
-        intro = ("Gern. Ich rechne dein Finanzleben Jahr für Jahr bis 100 durch: Einkommen, Ausgaben, Erspartes, Rente "
-                 "und, wenn du willst, Immobilien. Dafür stelle ich dir ein paar kurze Fragen, eine nach der anderen. "
-                 "Grob schätzen reicht. „weiß nicht“, „zurück“ und „pause“ gehen jederzeit.\n"
+        intro = ("Gern. Ich rechne dein Finanzleben Jahr für Jahr bis 100 durch: Arbeit, Ausgaben, Erspartes, Rente und, "
+                 "wenn du willst, Immobilien. Dafür stelle ich dir kurze Fragen, eine nach der anderen. Grob schätzen reicht. "
+                 "Zinsen, Inflation, Steuern und Rentenwerte setze ich selbst nach aktuellem Stand. "
+                 "„weiß nicht“, „zurück“ und „pause“ gehen jederzeit.\n"
                  "Deine Angaben bleiben nur bei dir gespeichert. " + DISCLAIMER)
         return FinReply(intro + "\n\n" + self._ask(scope, st, plan))
 
     def _ask(self, scope, st, plan=None) -> str:
         plan = plan or self.store.get(scope)[0]
         n = len(st["hist"]) + 1
-        total = n + len([x for x in st["queue"] if not x.startswith("__")])
+        total = n + len([x for x in st["queue"] if not x.startswith("__") and I.QUESTIONS[x].ask_if(plan, st["ctx"])])
         if st.get("confirm"):
             return st["confirm"]["text"] + " (ja/nein)"
-        return I.question_text(st["current"], plan, st["ctx"], n if st["phase"] == "quick" else None,
-                               total if st["phase"] == "quick" else None)
+        quick = st["phase"] == "quick"
+        return I.question_text(st["current"], plan, st["ctx"], n if quick else None,
+                               total if quick and n >= 3 else None)
 
     def _intake(self, conv, text: str, fl: dict) -> FinReply:
         scope = conv.scope
@@ -245,7 +254,7 @@ class FinanceService:
                                 + self._ask(scope, st, plan))
             value = q.default(plan, st["ctx"])
             note = q.default_text(plan, st["ctx"], value)
-            if note:
+            if note and qid not in NO_DEFAULT_NOTE:
                 st["defaults"].append(f"{LABELS.get(qid, qid)}: {note}")
         else:
             return self._answer(conv, plan, meta, st, qid, q, text)
@@ -290,6 +299,8 @@ class FinanceService:
             if d == "__swap_o_ek_o_rest" and "o_ek" in queue:
                 queue[queue.index("o_ek")] = "o_rest"
         queue = [x for x in extra if not x.startswith("__")] + queue
+        while queue and not I.QUESTIONS[queue[0]].ask_if(plan, st["ctx"]):
+            queue.pop(0)
         self.store.save(scope, plan, meta)
         if not queue:
             return self._finish(scope, plan, meta, st, note)
@@ -306,8 +317,9 @@ class FinanceService:
                     sz["kaufjahr"] = min(o1["kaufjahr"] + 10, last)
                 if sz["name"] == "Kauf früh":
                     sz["kaufjahr"] = plan["startjahr"]
-        if st.get("phase") == "quick" and not st["ctx"].get("bankmin_set"):
-            plan["bankMin"] = max(2500, round((plan["fixkosten"] + plan["variableKosten"] + plan["miete"]) * 3 / 500) * 500)
+        if st.get("phase") == "quick":
+            I.set_public(plan)
+        I.derive(plan)
         defaults = list(dict.fromkeys((meta.get("defaults") or []) + st["defaults"]))
         s = summary(plan, defaults)
         text = result_text(s, plan.get("name", MAIN))
@@ -326,8 +338,7 @@ class FinanceService:
         got = self.store.get(scope)
         if not got or got[1].get("status") != "done":
             return self.start(conv)
-        st = {"current": I.DEEP[0], "queue": I.DEEP[1:], "ctx": {"bankmin_set": True}, "hist": [], "defaults": [],
-              "phase": "deep"}
+        st = {"current": I.DEEP[0], "queue": I.DEEP[1:], "ctx": {}, "hist": [], "defaults": [], "phase": "deep"}
         self.store.set_flow(scope, "intake", st)
         return FinReply("Gut, ein paar Details, die das Ergebnis genauer machen. „weiß nicht“ behält den bisherigen Wert.\n\n"
                         + self._ask(scope, st, got[0]))
@@ -386,6 +397,7 @@ class FinanceService:
         stamp = datetime.now(BERLIN).strftime("%d.%m.%Y %H:%M")
         self.store.save(scope, plan, meta, name=f"Vorheriger Plan {stamp}")
         new = var["plan"]
+        I.derive(new)
         s = summary(new, meta.get("defaults"))
         text = result_text(s, new.get("name", MAIN))
         self.store.save(scope, new, {"status": "done", "defaults": meta.get("defaults", []), "result": s, "text": text})
@@ -393,6 +405,7 @@ class FinanceService:
                         [("lebensplan.png", chart_png(s), "image/png")])
 
     def recompute(self, scope, plan, meta) -> dict:
+        I.derive(plan)
         s = summary(plan, meta.get("defaults"))
         text = result_text(s, plan.get("name", MAIN))
         self.store.save(scope, plan, {**meta, "status": "done", "result": s, "text": text})

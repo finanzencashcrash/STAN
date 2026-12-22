@@ -501,12 +501,31 @@ Immobilien (Kauf, Kredit, Vermietung, Bestand). Der Rechenkern (`stan/finance/en
 deren Werte geprüft (`tests/test_finance_engine.py`). Das Sprachmodell rechnet nie selbst.
 
 Start: „Stan, rechne meinen Lebensplan“, „Wann kann ich in Rente?“, „Kaufen oder mieten?“ oder `/plan`.
-STAN fragt dann eine Sache pro Nachricht (10 Fragen, bei Immobilien mehr). „weiß nicht“ nimmt einen vorsichtigen
+STAN fragt dann eine Sache pro Nachricht (etwa 15 Fragen, bei Immobilien mehr): Alter, Beruf (angestellt, verbeamtet,
+selbstständig, Studium, Rente), Netto, berufliche Zukunft (Auswahl mit Beispielbeträgen statt Prozent), Ausgaben,
+Wohnen (Miete, Eigentum mit Wert/Restschuld/Rate/Zins, mietfrei), Konto, Depot, was mit übrigem Geld passiert
+(ETF, gemischt, Konto), Rentenalter, Renteninformation (sonst Schätzung), Arbeitsbeginn, ob das Ersparte im
+Ruhestand erhalten oder ausgegeben werden soll, Immobilienkauf (Jahr, Preis, Bundesland, Nutzung, Eigenkapital).
+
+Nicht gefragt, sondern recherchiert und festgeschrieben (`stan/finance/assumptions.py`, Stand Dezember 2026):
+Bauzins 10 J. 4,0 % (Anschluss 4,5 %), Tilgung 2 %, Inflation 2,5 %, Tagesgeld 2,25 %, Renditen real nach Steuern
+(ETF 3,5 %, gemischt 2 %), Rentenwert 42,52 €, Durchschnittsentgelt, Beitragsbemessungsgrenzen, Rentenniveau
+(48 % bis 2031, 46,4 % bis 2040), Abschläge, Beamtenversorgung, Sozialversicherung, Einkommensteuer 2026,
+Besteuerungsanteil der Rente, Grunderwerbsteuer je Bundesland, Notar und Makler. **Jährlich aktualisieren**
+(Rentenwert im Juli, Steuer- und SV-Werte im Januar, Zinsen bei Bedarf).
+
+Rente ohne Renteninformation: Netto -> Brutto (Steuerklasse I, vereinfacht), Entgeltpunkte aus Gehalt und Arbeitsjahren,
+Rentenniveau beim Rentenbeginn, 0,3 % Abschlag je Monat früher, dann Netto nach Kranken-/Pflegeversicherung und Steuer.
+Beamte: 1,79375 % je Dienstjahr (max. 71,75 %), 3,6 % Abschlag je Jahr früher, abzüglich Steuer und PKV.
+Ruhestand „ausgeben“: STAN sucht die größte zusätzliche Monatsausgabe, bei der das Geld in mindestens 85 % von
+120 Börsenverläufen bis zum Ende reicht. „weiß nicht“ nimmt einen vorsichtigen
 Richtwert, der im Ergebnis genannt wird. „zurück“, „pause“/„weiter“ und „abbrechen“ gehen jederzeit. Unplausible
 Werte (Ausgaben über Netto, Rente über Netto) fragt er nach. Ein anderes Anliegen mitten in den Fragen
 („erinner mich morgen …“) pausiert den Plan.
 
-Ergebnis: Klartext plus eine Grafik des Vermögensverlaufs. Danach frei fragen, zum Beispiel „mit 63 in Rente?“,
+Ergebnis: Klartext (inkl. was ab Rentenbeginn woher kommt) plus eine Grafik mit zwei Teilen: Vermögen über das
+Leben (Konto, Depot, Immobilie, Ereignisse wie Kauf, schuldenfrei, Depot leer) und „Woher kommt dein Geld?“
+(Arbeit, Rente, Mieteinnahmen, Entnahme aus Depot/Konto gegen die Ausgabenlinie). Danach frei fragen, zum Beispiel „mit 63 in Rente?“,
 „300 € mehr sparen“, „frühester Rentenbeginn“, „bestes Kaufjahr“, „Börse schlecht“, „Kauf oder Miete“,
 „wie viel für 500.000 € mit 50?“. Durchgespieltes wird mit „übernehmen“ zum Plan (alter Stand bleibt als
 Variante). Dauerhafte Änderungen („mein Netto ist jetzt 3.200“) rechnet er neu. „genauer“ fragt Details ab

@@ -522,15 +522,18 @@ def _rng(seed: int):
 
 
 def rendite_spanne(p: dict, vol: float = 0.15, pfade: int = 400, seed: int = 7) -> dict:
-    """Zufällige reale Depotrenditen (Mittel = Eingabe, Schwankung = vol), gleiche Plan-Logik je Pfad."""
+    """Zufällige reale Depotrenditen, gleiche Plan-Logik je Pfad. Die Eingabe-Rendite gilt als jährliches Wachstum
+    (geometrisch): Der Mittelwert der Zufallsjahre liegt um vol²/2 höher, damit der mittlere Verlauf zur Hauptrechnung
+    passt (in Life war die Eingabe der arithmetische Mittelwert – der Median lag dadurch spürbar unter der Hauptrechnung)."""
     n = n_years(p)
     rand = _rng(seed)
+    mu = p["depotRendite"] + vol * vol / 2
 
     def gauss():
         return math.sqrt(-2 * math.log(1 - rand())) * math.cos(2 * math.pi * rand())
     allv, ok = [], 0
     for _ in range(pfade):
-        rs = [max(-0.6, p["depotRendite"] + vol * gauss()) for _ in range(n)]
+        rs = [max(-0.6, mu + vol * gauss()) for _ in range(n)]
         rows = compute(p, depot_renditen=rs, with_irr=False)
         allv.append([r["vermoegen"] for r in rows])
         ok += _financed(rows)

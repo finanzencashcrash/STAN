@@ -21,7 +21,11 @@ def summary(plan: dict, defaults: list[str] | None = None) -> dict:
     rows = E.compute(P)
     a = E.analyse(P, rows)
     ra = E.rente_analyse(P, rows)
-    rb = E.rentenbeginn_sweep(P)
+    if plan.get("profil"):
+        from .advisor import rentenbeginn
+        fr = rentenbeginn(plan)[0]
+    else:
+        fr = E.rentenbeginn_sweep(P)["fruehester"]
     sp = E.rendite_spanne(P, pfade=200)
     bei_t = next((r["t"] for r in rows if r["alter"] == P["rentenalter"]), len(rows) - 1)
     out = {
@@ -34,7 +38,7 @@ def summary(plan: dict, defaults: list[str] | None = None) -> dict:
         "sparMonatStart": rows[0]["sparbeitrag"] / 12, "sparquoteStart": a["sparquoteStart"],
         "zusatzRenteMonat": ra["sichereZusatzrenteMonat"],
         "depotErschoepftAlter": ra["depotErschoepft"]["alter"] if ra["depotErschoepft"] else None,
-        "fruehesterRentenbeginn": rb["fruehester"],
+        "fruehesterRentenbeginn": fr,
         "meilensteine": a["meilensteine"],
         "peakAlter": a["peak"]["alter"], "peak": a["peak"]["vermoegen"],
         "spanne": {"p10Rente": sp["p10"][bei_t], "p50Rente": sp["p50"][bei_t], "p90Rente": sp["p90"][bei_t],
@@ -43,8 +47,11 @@ def summary(plan: dict, defaults: list[str] | None = None) -> dict:
         "objekte": [], "kaufVsMiete": None, "defaults": defaults or [],
         "annahmen": {"depotRendite": P["depotRendite"], "inflation": P["inflation"],
                      "gehaltswachstum": P["gehaltswachstum"], "bankMin": P["bankMin"]},
-        "serie": [{"alter": r["alter"], "bank": r["bankEnde"], "depot": r["depotEnde"], "immo": r["immoEK"],
-                   "luecke": r["ungedeckt"] > 0} for r in rows],
+        "serie": [_flows(r) for r in rows],
+        "renteErklaerung": (plan.get("profil") or {}).get("rente_erklaerung", ""),
+        "entnahmeMonat": plan.get("entnahmeMonat") or 0,
+        "uebergang": _uebergang(rows, P),
+        "events": _events(P, rows),
         "spanneSerie": {"p10": sp["p10"], "p90": sp["p90"]},
     }
     for i, o in enumerate(P["objekte"]):
@@ -64,6 +71,45 @@ def summary(plan: dict, defaults: list[str] | None = None) -> dict:
     return out
 
 
+def _flows(r: dict) -> dict:
+    """Woher kommt das Geld in diesem Jahr (alles real, €/Jahr)?"""
+    aus = r["lebenskosten"] + r["persMiete"] + r["eigentuemerkosten"] + r["schuldendienst"] + r["zusatzAusgaben"]
+    zufluss = r["einkommen"] + r["mieteinnahmen"]
+    luecke = max(0.0, aus - zufluss)
+    depot = min(luecke, r["depotZuBank"]) if luecke > 0 else 0.0
+    return {"alter": r["alter"], "bank": r["bankEnde"], "depot": r["depotEnde"], "immo": r["immoEK"],
+            "luecke": r["ungedeckt"] > 0,
+            "arbeit": r["einkommen"] if r["phase"] == "Erwerb" else 0.0,
+            "rente": r["einkommen"] if r["phase"] == "Ruhestand" else 0.0,
+            "mieten": r["mieteinnahmen"], "ausDepot": depot, "ausKonto": max(0.0, luecke - depot),
+            "ausgaben": aus}
+
+
+def _uebergang(rows, P) -> dict | None:
+    r = next((x for x in rows if x["alter"] == P["rentenalter"]), None)
+    if not r:
+        return None
+    f = _flows(r)
+    return {"ausgabenMonat": f["ausgaben"] / 12, "renteMonat": f["rente"] / 12, "mietenMonat": f["mieten"] / 12,
+            "ausVermoegenMonat": (f["ausDepot"] + f["ausKonto"]) / 12}
+
+
+def _events(P, rows) -> list[dict]:
+    ev = []
+    for i, o in enumerate(P["objekte"]):
+        if o["aktiv"] and not o.get("bestand"):
+            ev.append({"alter": P["startalter"] + o["kaufjahr"] - P["startjahr"], "text": f"Kauf {i + 1}"})
+        if o["aktiv"]:
+            fr = next((r["alter"] for r in rows if r["jahr"] > o["kaufjahr"] and r["restschuld"][i] <= 0.5), None)
+            if fr:
+                ev.append({"alter": fr, "text": "schuldenfrei"})
+    leer = next((r for i, r in enumerate(rows) if i and r["depotEnde"] <= 0 < rows[i - 1]["depotEnde"]
+                 and r["alter"] >= P["rentenalter"]), None)
+    if leer:
+        ev.append({"alter": leer["alter"], "text": "Depot leer"})
+    return ev
+
+
 def result_text(s: dict, name: str = "") -> str:
     """Klartext, auch für Menschen ohne Finanzwissen."""
     L = [f"Dein Lebensplan{f' ({name})' if name and name != 'Mein Lebensplan' else ''}, in heutigem Geld gerechnet:"]
@@ -75,15 +121,31 @@ def result_text(s: dict, name: str = "") -> str:
                  f"etwa {eur(s['lueckeSumme'])}.")
     L.append(f"• Deine Rente von etwa {eur_m(s['renteMonat'])} im Monat ersetzt rund {pct(s['ersatzquote'])} deines "
              f"letzten Nettos.")
-    cf = s["rentenCashflowMonat"]
-    L.append(f"• Im ersten Rentenjahr {'bleiben dir' if cf >= 0 else 'fehlen dir'} monatlich etwa {eur_m(abs(cf))} "
-             f"{'übrig' if cf >= 0 else ', die aus dem Ersparten kommen'}.")
+    u = s.get("uebergang")
+    if u and s["rentenalter"] > s["alter"]:
+        teil = f"Ab {s['rentenalter']} endet dein Arbeitseinkommen. Du brauchst dann etwa {eur_m(u['ausgabenMonat'])} im Monat"
+        quellen = [f"Rente {eur_m(u['renteMonat'])}"]
+        if u["mietenMonat"] > 1:
+            quellen.append(f"Mieteinnahmen {eur_m(u['mietenMonat'])}")
+        if u["ausVermoegenMonat"] > 1:
+            quellen.append(f"aus deinem Ersparten {eur_m(u['ausVermoegenMonat'])}")
+        L.append(f"• {teil}: " + ", ".join(quellen) + ".")
+    elif u:
+        L.append(f"• Du brauchst etwa {eur_m(u['ausgabenMonat'])} im Monat. Die Rente deckt {eur_m(u['renteMonat'])}"
+                 + (f", {eur_m(u['ausVermoegenMonat'])} kommen aus dem Ersparten." if u["ausVermoegenMonat"] > 1 else "."))
+    leer = next((e for e in s.get("events", []) if e["text"] == "Depot leer"), None)
+    if leer:
+        L.append(f"• Dein Depot ist mit etwa {leer['alter']} aufgebraucht" + (", danach reicht das Konto." if s["finanziert"] else "."))
+    if s.get("entnahmeMonat"):
+        L.append(f"• Wie gewünscht gibst du im Ruhestand zusätzlich etwa {eur_m(s['entnahmeMonat'])} im Monat aus deinem Ersparten "
+                 f"aus. Das ist so bemessen, dass es auch bei schlechter Börse in 85 von 100 Fällen bis {s['endalter']} reicht. "
+                 f"Läuft es normal, bleibt am Ende eine Reserve übrig, und du kannst später mehr ausgeben.")
     if s["sparMonatStart"] > 0:
         L.append(f"• Heute legst du etwa {eur_m(s['sparMonatStart'])} im Monat zurück, also {pct(s['sparquoteStart'])} "
                  f"deines Nettos.")
     else:
         L.append(f"• Heute gibst du etwa {eur_m(-s['sparMonatStart'])} im Monat mehr aus, als reinkommt.")
-    if s["finanziert"] and s["zusatzRenteMonat"] > 0:
+    if s["finanziert"] and s["zusatzRenteMonat"] > 0 and not s.get("entnahmeMonat"):
         L.append(f"• In der Rente könntest du zusätzlich etwa {eur_m(s['zusatzRenteMonat'])} im Monat ausgeben, und es "
                  f"reicht trotzdem bis {s['endalter']}.")
     if s["fruehesterRentenbeginn"] and s["fruehesterRentenbeginn"] < s["rentenalter"]:
@@ -108,8 +170,12 @@ def result_text(s: dict, name: str = "") -> str:
     L.append(f"• Börse schwankt: Bei Rentenbeginn liegt dein Vermögen in 8 von 10 Fällen zwischen {eur(sp['p10Rente'])} "
              f"und {eur(sp['p90Rente'])}. Das Geld reicht in {pct(sp['erfolg'])} der Fälle.")
     an = s["annahmen"]
-    L.append(f"\nAnnahmen: Rendite {pct(an['depotRendite'], 1)} pro Jahr nach Steuern und Inflation, Inflation "
-             f"{pct(an['inflation'], 1)}, Gehalt +{pct(an['gehaltswachstum'], 2)} pro Jahr, Notgroschen {eur(an['bankMin'])}.")
+    from . import assumptions as AS
+    if s.get("renteErklaerung"):
+        L.append(f"\nSo ist deine Rente gerechnet: {s['renteErklaerung']}")
+    L.append(f"{'' if s.get('renteErklaerung') else chr(10)}Annahmen (Stand {AS.STAND}): Rendite {pct(an['depotRendite'], 1)} pro Jahr "
+             f"nach Steuern und Inflation, Inflation {pct(an['inflation'], 1)}, Einkommen +{pct(an['gehaltswachstum'], 1)} pro Jahr, "
+             f"Bauzins {pct(AS.BAUZINS_10J, 1)}, Notgroschen {eur(an['bankMin'])}.")
     if s["defaults"]:
         L.append("Richtwerte statt deiner Angaben: " + "; ".join(s["defaults"]))
     L.append("\nFrag einfach weiter, zum Beispiel: „Was, wenn ich mit 63 in Rente gehe?“, „Was, wenn ich 300 € mehr spare?“, "
@@ -120,7 +186,8 @@ def result_text(s: dict, name: str = "") -> str:
 
 
 # ---------------- Grafik / PDF (PyMuPDF) ----------------
-COL = {"bank": (0.18, 0.77, 0.71), "depot": (0.23, 0.53, 1.0), "immo": (0.91, 0.77, 0.42), "red": (0.9, 0.3, 0.3)}
+COL = {"bank": (0.18, 0.77, 0.71), "depot": (0.23, 0.53, 1.0), "immo": (0.91, 0.77, 0.42), "red": (0.9, 0.3, 0.3),
+       "arbeit": (0.62, 0.62, 0.66), "rente": (0.67, 0.47, 0.95), "mieten": (0.91, 0.77, 0.42)}
 FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
          "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"]
 
@@ -194,6 +261,14 @@ def _chart(page, pen, rect, s: dict, dark: bool):
         xr = x0 + ri * bw
         page.draw_line((xr, y0), (xr, y1), color=COL["red"], width=1)
         pen.text((xr + 3, y0 + 10), f"Rente mit {s['rentenalter']}", 8, COL["red"])
+    for k, e in enumerate(s.get("events", [])):
+        ei = next((i for i, d in enumerate(ser) if d["alter"] == e["alter"]), None)
+        if ei is None:
+            continue
+        xe = x0 + (ei + 0.5) * bw
+        ye = y0 + 24 + (k % 3) * 12
+        page.draw_line((xe, ye + 2), (xe, y1), color=fg, width=0.3, dashes="[1 2] 0")
+        pen.text((xe + 2, ye), f"{e['text']} ({e['alter']})", 7, fg)
     lx = x0
     for key, lab in (("bank", "Konto"), ("depot", "Depot"), ("immo", "Immobilie (Wert minus Kredit)")):
         page.draw_rect(pymupdf.Rect(lx, y0 - 16, lx + 9, y0 - 7), color=None, fill=COL[key])
@@ -202,17 +277,72 @@ def _chart(page, pen, rect, s: dict, dark: bool):
     pen.text((x1 - 175, y0 - 8), "- - Spanne bei Börsenschwankung", 8, fg)
 
 
+def _flow_chart(page, pen, rect, s: dict, dark: bool):
+    """Woher kommt dein Geld: Arbeit, Rente, Mieten, Entnahme aus Depot/Konto – gegen die Ausgaben (Linie)."""
+    import math
+    import pymupdf
+    fg = (1, 1, 1) if dark else (0, 0, 0)
+    grid = (0.25, 0.25, 0.25) if dark else (0.85, 0.85, 0.85)
+    x0, y0, x1, y1 = rect
+    ser = s["serie"]
+    keys = [("arbeit", "Arbeit"), ("rente", "Rente"), ("mieten", "Mieteinnahmen"), ("ausDepot", "aus dem Depot"),
+            ("ausKonto", "vom Konto")]
+    colors = {"arbeit": COL["arbeit"], "rente": COL["rente"], "mieten": COL["mieten"], "ausDepot": COL["depot"],
+              "ausKonto": COL["bank"]}
+    hi = max(max(sum(d[k] for k, _ in keys) for d in ser), max(d["ausgaben"] for d in ser), 1) / 12 * 1.1
+    def Y(v):
+        return y1 - v / hi * (y1 - y0)
+    step = 10 ** math.floor(math.log10(hi / 4))
+    for m in (1, 2, 2.5, 5, 10):
+        if hi / (step * m) <= 5:
+            step *= m
+            break
+    v = 0.0
+    while v <= hi:
+        page.draw_line((x0, Y(v)), (x1, Y(v)), color=grid, width=0.5)
+        pen.text((x0 - 46, Y(v) + 3), short(v) + " €", 8, fg)
+        v += step
+    n = len(ser)
+    bw = (x1 - x0) / n
+    for i, d in enumerate(ser):
+        bx, base = x0 + i * bw, 0.0
+        for k, _ in keys:
+            val = d[k] / 12
+            if val > 0:
+                page.draw_rect(pymupdf.Rect(bx + bw * 0.1, Y(base + val), bx + bw * 0.9, Y(base)), color=None, fill=colors[k])
+                base += val
+        if d["alter"] % 10 == 0:
+            pen.text((bx - 4, y1 + 16), str(d["alter"]), 8, fg)
+    pts = [(x0 + (i + 0.5) * bw, Y(d["ausgaben"] / 12)) for i, d in enumerate(ser)]
+    for a, b in zip(pts, pts[1:]):
+        page.draw_line(a, b, color=COL["red"], width=1.4)
+    ri = next((i for i, d in enumerate(ser) if d["alter"] == s["rentenalter"]), None)
+    if ri is not None and s["rentenalter"] > s["alter"]:
+        xr = x0 + ri * bw
+        page.draw_line((xr, y0), (xr, y1), color=COL["red"], width=0.6, dashes="[3 2] 0")
+    lx = x0
+    for k, lab in keys:
+        page.draw_rect(pymupdf.Rect(lx, y0 - 16, lx + 9, y0 - 7), color=None, fill=colors[k])
+        pen.text((lx + 13, y0 - 8), lab, 8, fg)
+        lx += 13 + len(lab) * 5 + 16
+    page.draw_line((lx, y0 - 11), (lx + 14, y0 - 11), color=COL["red"], width=1.4)
+    pen.text((lx + 18, y0 - 8), "Ausgaben", 8, fg)
+
+
 def chart_png(s: dict) -> bytes:
     import pymupdf
     doc = pymupdf.open()
-    page = doc.new_page(width=900, height=520)
+    page = doc.new_page(width=900, height=900)
     page.draw_rect(page.rect, color=None, fill=(0, 0, 0))
     pen = _Pen(page)
     pen.text((30, 34), "Dein Vermögen über das Leben (heutiges Geld)", 16, (1, 1, 1))
     end = "Geld reicht bis " + str(s["endalter"]) if s["finanziert"] else f"Lücke ab {s['lueckeAlter']}"
     pen.text((30, 54), f"Mit {s['rentenalter']}: {eur(s['vermoegenBeiRente'])}   ·   {end}", 11, (0.8, 0.8, 0.8))
-    _chart(page, pen, (80, 95, 870, 470), s, dark=True)
-    pen.text((30, 505), "Alter", 8, (0.6, 0.6, 0.6))
+    _chart(page, pen, (80, 95, 870, 450), s, dark=True)
+    pen.text((30, 520), "Woher kommt dein Geld? (pro Monat, heutiges Geld)", 14, (1, 1, 1))
+    pen.text((30, 538), "Balken über der roten Linie werden gespart, darunter fehlt Geld.", 9, (0.7, 0.7, 0.7))
+    _flow_chart(page, pen, (80, 575, 870, 860), s, dark=True)
+    pen.text((30, 885), "Alter", 8, (0.6, 0.6, 0.6))
     png = page.get_pixmap(dpi=144).tobytes("png")
     doc.close()
     return png
@@ -229,7 +359,8 @@ def report_pdf(s: dict, name: str) -> bytes:
           ("Vermögen mit " + str(s["endalter"]), eur(s["endvermoegen"]) if s["finanziert"] else f"Lücke ab {s['lueckeAlter']}"),
           ("Rente im Monat", f"{eur_m(s['renteMonat'])} ({pct(s['ersatzquote'])} vom letzten Netto)"),
           ("Sparrate heute", f"{eur_m(s['sparMonatStart'])} / Monat ({pct(s['sparquoteStart'])})"),
-          ("Zusätzlich in der Rente", f"{eur_m(max(0, s['zusatzRenteMonat']))} / Monat" if s["finanziert"] else "–"),
+          (("Aus dem Ersparten im Ruhestand", f"{eur_m(s['entnahmeMonat'])} / Monat zusätzlich") if s.get("entnahmeMonat") else
+           ("Zusätzlich in der Rente möglich", f"{eur_m(max(0, s['zusatzRenteMonat']))} / Monat" if s["finanziert"] else "–")),
           ("Frühester Rentenbeginn", f"mit {s['fruehesterRentenbeginn']}" if s["fruehesterRentenbeginn"] else "–"),
           ("Spanne bei Rentenbeginn", f"{eur(s['spanne']['p10Rente'])} bis {eur(s['spanne']['p90Rente'])}"),
           ("Geld reicht in", f"{pct(s['spanne']['erfolg'])} der Börsenverläufe")]
@@ -240,8 +371,10 @@ def report_pdf(s: dict, name: str) -> bytes:
         pen.text((x, y + 13), v, 11)
         if i % 2 == 1:
             y += 34
-    _chart(page, pen, (90, y + 30, 560, y + 300), s, dark=False)
-    y += 345
+    _chart(page, pen, (90, y + 30, 560, y + 230), s, dark=False)
+    pen.text((40, y + 270), "Woher kommt dein Geld? (pro Monat)", 10)
+    _flow_chart(page, pen, (90, y + 300, 560, y + 440), s, dark=False)
+    y += 480
     for o in s["objekte"]:
         frei = f", schuldenfrei mit {o['schuldenfreiAlter']}" if o["schuldenfreiAlter"] else ""
         pen.text((40, y), f"Immobilie {o['nr']}: {'Bestand' if o['bestand'] else 'Kauf ' + str(o['kaufjahr'])}, "
@@ -260,10 +393,18 @@ def report_pdf(s: dict, name: str) -> bytes:
         pen.text((40, y + 6), "Meilensteine: " + ", ".join(f"{short(m['wert'])} € mit {m['alter']}" for m in ms), 9)
         y += 20
     an = s["annahmen"]
-    pen.text((40, y + 10), f"Annahmen: Rendite {pct(an['depotRendite'], 1)} real nach Steuern, Inflation {pct(an['inflation'], 1)}, "
-                           f"Gehalt +{pct(an['gehaltswachstum'], 2)} p.a., Notgroschen {eur(an['bankMin'])}.", 8, (0.3, 0.3, 0.3))
+    from . import assumptions as AS
+    lines = [f"Annahmen (Stand {AS.STAND}): Rendite {pct(an['depotRendite'], 1)} real nach Steuern, Inflation {pct(an['inflation'], 1)}, "
+             f"Einkommen +{pct(an['gehaltswachstum'], 1)} p.a., Bauzins {pct(AS.BAUZINS_10J, 1)}, Notgroschen {eur(an['bankMin'])}."]
+    if s.get("renteErklaerung"):
+        lines.append(s["renteErklaerung"])
     if s["defaults"]:
-        pen.text((40, y + 24), ("Richtwerte: " + "; ".join(s["defaults"]))[:180], 8, (0.3, 0.3, 0.3))
+        lines.append("Richtwerte: " + "; ".join(s["defaults"]))
+    yy = y + 10
+    for ln in lines:
+        while ln:
+            pen.text((40, yy), ln[:125], 7, (0.3, 0.3, 0.3))
+            ln, yy = ln[125:], yy + 11
     data = doc.tobytes()
     doc.close()
     return data
