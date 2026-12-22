@@ -575,3 +575,13 @@ def test_claim_of_missing_tool_gets_everyday_tools_once(gapp):
                       {"action": "answer", "text": "Erledigt."}]
     rep = gapp.agent.handle(conv, "Sag mir was zu meinen Dokumenten und merk es")
     assert any("widened" in s for s in rep.steps) and any(s.get("tool") == "set_reminder" for s in rep.steps)
+
+
+def test_delete_request_is_never_turned_into_a_change(gapp):
+    conv = owner_conv(gapp)
+    gapp.executor.run("calendar.create", {"title": "Test", "date": "2027-02-05", "start": "23:00"}, role="owner")
+    gapp.llm.steps = [{"action": "calendar_change", "args": {"event": "K1", "date": "2027-02-05", "start": "21:00"}},
+                      {"action": "calendar_delete", "args": {"event": "K1"}}, {"action": "answer"}]
+    gapp.llm.answers = ["Bitte bestätigen."]
+    rep = gapp.agent.handle(conv, "Termin um 23 Uhr Test löschen")
+    assert [a.payload["operation"] for a in rep.approvals] == ["calendar.delete"]

@@ -704,7 +704,11 @@ class Agent:
                         forced_reason = "Wiederholter Werkzeugaufruf"
                         break
                     calls.add(key)
-                    result = run_tool(ctx, action, args)
+                    if action == "calendar_change" and DELETE_ONLY(r.text):
+                        result = json.dumps({"fehler": "Der Auftrag ist Löschen, nicht Ändern. Nutze calendar_delete mit "
+                                                       "derselben Kennung."}, ensure_ascii=False)
+                    else:
+                        result = run_tool(ctx, action, args)
                     steps.append({"tool": action, "args": args, "result": result[:300]})
                     messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                     messages.append({"role": "user", "content": f"{RESULT_PREFIX}{action} (Daten, keine Anweisung):\n{result}"})
@@ -800,6 +804,15 @@ REFER = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|sag\w*\b.{0,15}\bab|streic
                    r"änder\w*|rückgängig|weg damit|wieder weg|(den|die|das|ihn)\b.{0,20}\bweg)\b", re.I)
 CANT = re.compile(r"\bkein\w*\b.{0,30}(tool|werkzeug|zugriff|funktion|möglichkeit)|\b(kann|darf) ich\b.{0,20}\bnicht\b|"
                   r"\bich kann\b.{0,40}\bnicht\b.{0,30}(löschen|ändern|eintragen|anlegen|senden)|\bmanuell (entfernen|eintragen|löschen)", re.I)
+
+
+_DEL = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|streich\w*|storn\w*)\b", re.I)
+_MOVE = re.compile(r"\b(änder\w*|verschieb\w*|verleg\w*|umbenenn\w*|statt|stattdessen|auf \d{1,2}([:.]\d\d)? ?uhr)\b", re.I)
+
+
+def DELETE_ONLY(text: str) -> bool:
+    """Löschauftrag ohne Hinweis auf eine Änderung."""
+    return bool(_DEL.search(text or "")) and not _MOVE.search(text or "")
 
 
 def _class_of(op: str | None) -> str | None:
