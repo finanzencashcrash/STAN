@@ -19,10 +19,12 @@ class FakeLLM:
         self.steps: list = []
         self.answers: list = []
         self.calls: list = []
+        self.json_max_tokens: list = []
         self.last = None
 
     def json(self, messages, schema, slot=None, max_tokens=512, **kw):
         self.calls.append(("json", messages, schema))
+        self.json_max_tokens.append(max_tokens)
         if not self.steps:
             return {"action": "answer"}
         nxt = self.steps.pop(0)

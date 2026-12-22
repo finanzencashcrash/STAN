@@ -28,7 +28,7 @@ class Route:
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
             "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news",
-            "erinnerungen", "woche", "recherche"}
+            "erinnerungen", "woche", "recherche", "skill", "skills"}
 
 # Ansprache „Stan, …“ / „Hey Stan …“ wird entfernt – der Name ist fest, der Rest ist die eigentliche Nachricht.
 ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hallo|moin|servus|ok|okay|sag mal)[\s,]+)?stan\b[\s,:!.?-]*", re.I)
@@ -41,10 +41,15 @@ PRE_RULES: list[tuple[str, str]] = [
     (r"^(erinner\w* mich|remind me)\b|\b(erinner\w* mich|weck mich)\b.{0,60}\b(um|morgen|übermorgen|heute|in \d+|"
      r"am|jeden|jede|täglich|wöchentlich|montags?|dienstags?|mittwochs?|donnerstags?|freitags?|samstags?|sonntags?|"
      r"\d{1,2}[:.]\d{2}|\d{1,2} uhr)|\berinnerung(en)?\b", "reminder"),
+    # Eigene Abläufe bauen/ändern: „erstelle eine Automatisierung …“, „optimiere den Bewerbungsworkflow“
+    (r"automatisier|automation|workflow|\bskills?\b|\b(erstell|bau|leg|richt|ergänz|optimier|überarbeit|änder|"
+     r"verbesser)\w*\b.{0,60}\b(ablauf|abläufe|routine)\w*|\b(optimier|ergänz|überarbeit|verbesser|erweiter)\w*\b"
+     r".{0,60}\b(fehlende\w*|funktion\w*|schritte?)\b", "skill"),
 ]
 
 # Regeln, die nur greifen, wenn der passende Connector eingerichtet ist (feature, muster, klasse)
 FEATURE_RULES: list[tuple[str, str, str]] = [
+    ("github", r"\bgithub\b|\bgit-?repo", "skill"),
     ("learning", r"^(lernen|lern mit mir|frag mich ab|abfrage|quiz)\b|\b(frag mich\b.{0,40}\bab|lass uns lernen|"
                  r"(lern|kartei)karten abfragen|abfragen bitte)\b", "quiz"),
     ("learning", r"\b(lernkarte|karteikarte|lernstand|lernfortschritt)\w*", "learning"),
@@ -118,7 +123,13 @@ FOLLOWUP = re.compile(
     r"^\s*((ja|jo|jep|jup|yes|ok|okay|klar|gerne?|bitte|genau|richtig|passt|einverstanden|unbedingt|"
     r"auf jeden fall|mach|machs|mach'?s|mach das|mach mal|mach weiter|tu das|tus|los|leg los|weiter|nur zu|"
     r"und|und\?|hallo|nochmal|noch mal|versuch'?s? (es )?nochmal|probier'?s? nochmal|jetzt|sofort|"
-    r"go|do it|ausführen|eintragen|anlegen|senden|schicken|löschen|erledigen)[\s,.!?]*)+$", re.I)
+    r"go|do it|ausführen|eintragen|anlegen|senden|schicken|löschen|erledigen|umsetzen|setz (es|das|sie) um|"
+    r"fang an|mach einfach|einfach machen|frag nicht( jedes mal| immer| mehr| nach| so viel)?|nicht fragen|"
+    r"hör auf zu fragen|ohne (nach)?fragen|alles|alle|beides|überarbeite (es|das|sie|ihn)|"
+    r"überarbeiten|ergänzen|optimieren|verbessern)[\s,.!?]*)+$", re.I)
+# Am Ablauf weiterbauen: bleibt im Bau-Modus, auch ohne „Skill“/„Workflow“ im Satz
+IMPROVE = re.compile(r"\b(optimier|ergänz|überarbeit|verbesser|erweiter|änder|korrigier|anpass|pass\w* an|füg\w* hinzu|"
+                     r"fehlt|fehlend|nimm|streich|kürz|schritt)\w*", re.I)
 # Klassen, deren Werkzeuge ein Folge-„ja“ nicht verlieren darf
 NO_INHERIT = {"chat", "general", "command", "quiz", "research", "history"}
 
@@ -131,6 +142,8 @@ def is_followup(text: str, last_assistant: str, last_class: str | None, current_
     t = text.strip()
     last = (last_assistant or "").strip()
     asked = bool(last) and "?" in last.splitlines()[-1]
+    if last_class == "skill" and current_class == "general" and IMPROVE.search(t):
+        return True
     if current_class == "chat":  # „ok“/„okay“ ist nur nach Rückfrage oder bloßer Ankündigung ein Auftrag
         return bool(FOLLOWUP.match(t)) and (asked or announced)
     if FOLLOWUP.match(t):

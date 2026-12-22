@@ -65,7 +65,7 @@ class Worker:
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
-                                                    "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
+                                                    "skill_run", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
         if got:
             self.run_task(*got)
 
@@ -115,6 +115,8 @@ class Worker:
                 app.ledger.finish(lease, "done", result={k: res[k] for k in ("document_id", "sources", "topic")})
                 if task.scope == "owner":
                     app.channels.notify_owner(summary_line(res), push="STAN: Recherche fertig", push_kind="reminders")
+            elif task.kind == "skill_run":
+                self.run_skill(task, lease)
             elif task.kind == "weekly_plan":
                 from .weekly import build_week
                 text = build_week(app)
@@ -148,6 +150,31 @@ class Worker:
             log.exception("Task %s fehlgeschlagen", task.task_id)
             status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
             app.ledger.finish(lease, status, error=f"{type(exc).__name__}: {exc}", retry_after_s=60 * task.attempts)
+
+    def run_skill(self, task, lease) -> None:
+        """Skill-Lauf: Schritte nacheinander, Lease-Heartbeat je Schritt, Ergebnis an Owner und in den Chatverlauf.
+        Kein automatischer Neustart (max_attempts=1): sonst entstünden doppelte Mailentwürfe."""
+        from .skills import SkillError, report, run_skill
+        app = self.app
+        p = task.payload
+        conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
+        try:
+            res = run_skill(app, task.scope, p["name"], p.get("input", ""), p.get("documents"), conv=conv,
+                            heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
+        except SkillError as exc:
+            app.ledger.finish(lease, "done", result={"error": str(exc)})
+            if task.scope == "owner":
+                app.channels.notify_owner(f"Ablauf {p['name']} nicht gestartet: {exc}")
+            return
+        app.ledger.check_fence(lease)
+        app.ledger.finish(lease, "done", result={k: res[k] for k in ("skill", "error", "document_id")} |
+                          {"steps": len(res["outputs"])})
+        text = report(res)
+        if conv:  # damit „mach den zweiten Absatz kürzer“ danach weiß, worum es geht
+            app.sessions.add(conv.conv_id, "assistant", text, {"actions": res["actions"], "announce": False,
+                                                                "skill": res["skill"]})
+        if task.scope == "owner":
+            app.channels.notify_owner(text, push=f"STAN: {res['title']} fertig", push_kind="reminders")
 
     def save_slots(self) -> None:
         """Prompt-Cache regelmäßig sichern, aber nur, wenn das Modell gerade nichts zu tun hat."""

@@ -349,6 +349,44 @@ Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, M
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
 
+## Skills: eigene Abläufe
+
+STAN kann sich mehrstufige Abläufe selbst bauen, verbessern und ausführen, z. B. „Bewerbung aus Stellenanzeige
+bis zum Mailentwurf“. Ein Skill ist kein Programmcode. Er ist eine geprüfte Kette aus vorhandenen Bausteinen:
+
+- **Schritt** = Anweisung + optional *ein* Werkzeug (`web_open`, `mail_draft`, `calendar_add`, `github_read` …).
+- **uses:** welche Daten der Schritt sieht: `eingabe` (z. B. die Stellenanzeige), `schritt2`, Dokumente wie `D3`.
+  Lange Vorgaben (Workflow-Datei, Humanizer, Lebenslauf) stehen als Dokument im Skill und werden nicht abgeschrieben.
+  Liegt eine neue Version des Lebenslaufs vor, nimmt STAN automatisch die aktuelle.
+- **bind:** ein Werkzeug-Argument kommt unverändert aus einem Schritt, z. B. `body = schritt3`. Der Mailtext ist dann
+  genau der überarbeitete Text, und das Modell füllt nur Empfänger und Betreff.
+
+So geht es im Chat:
+
+```
+Erstelle eine Automatisierung: Ich schicke dir eine Stellenanzeige, du schreibst mit D4 (Workflow),
+D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. Auslöser: Stellenanzeige.
+```
+
+- Danach genügt eine Nachricht mit „Stellenanzeige: …“ (Text, Link oder PDF), oder `/skill bewerbung …`.
+  Der Ablauf läuft im Hintergrund. Jeder Schritt bekommt nur seine Daten, so passt auch ein langer Ablauf
+  in den 16k-Slot. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
+- „optimiere/ergänze die fehlenden Schritte“, „nimm den Humanizer auch in Schritt 2“: STAN ändert den Skill direkt.
+  Jede Fassung wird unter `ROOT/skills/.history/` gesichert.
+- `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
+- Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
+  Ein Lauf wird nie automatisch wiederholt, damit keine doppelten Entwürfe entstehen.
+
+**GitHub als Vorbild:** „Such auf GitHub nach Umsetzungen für Anschreiben-Generatoren und bau das als Skill nach“.
+STAN liest öffentliche Repositories nur lesend (README, Dateien) und übernimmt die *Idee* als Skill. Er führt
+nichts daraus aus. Optional ein Token mit Leserechten in `secrets.env`: `STAN_GITHUB_TOKEN=…` (sonst 60 Abfragen
+pro Stunde). Ausschalten mit `github.enabled: false`.
+
+**Indeed und LinkedIn:** Für Bewerber gibt es keine offizielle Schnittstelle zum Hochladen. Indeed Apply ist nur
+für Arbeitgeber und Partner mit Vertrag. LinkedIn verbietet Bots in den Nutzungsbedingungen, das Konto kann
+gesperrt werden. STAN lädt dort deshalb nichts hoch. Sinnvoll ist ein zusätzlicher Skill-Schritt
+„Bewerbungspaket“: Kurzprofil, Antworten auf typische Screening-Fragen und Anschreiben zum Einfügen.
+
 ## Ausführen statt Ankündigen
 
 Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne das Werkzeug aufzurufen. STAN fängt das ab:
@@ -369,6 +407,9 @@ Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne d
   durch Werkzeugergebnisse über den Slot (16k), werden ältere Ergebnisse gekürzt. `agent.turn_timeout_s`
   ist jetzt 420 s. Wer die alte `stan.yaml` mit `900` hat, kann den Wert dort anpassen.
 - **Mail-Werkzeuge:** Die Aufräum-Werkzeuge (Werbung, Papierkorb) bekommt das Modell nur, wenn es ums Aufräumen geht.
+- **Kein „Soll ich?“ in Schleife:** Hat der Owner etwas beauftragt, das keine Freigabe braucht, führt STAN es aus.
+  „ja“, „ja frag nicht jedes mal“ oder „optimiere die fehlenden Funktionen“ bleiben im Bau-Modus des vorigen Turns.
+  Gibt es für etwas kein Werkzeug, sagt STAN das klar, statt es anzukündigen.
 
 Wiederholt STAN trotzdem eine Ankündigung, einmal `/neu` senden: Das leert den alten Verlauf, in dem das Muster steht.
 

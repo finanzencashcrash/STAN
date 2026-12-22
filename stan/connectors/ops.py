@@ -260,7 +260,26 @@ def _search(app, a, scope):
         raise OperationError(f"Websuche nicht erreichbar: {exc}") from exc
 
 
+def _gh_search(app, a, scope):
+    from .github import GitHubError
+    try:
+        return OpResult({"repos": app.github.search(a["query"], a.get("max", 6))})
+    except (GitHubError, httpx.HTTPError) as exc:
+        raise OperationError(f"GitHub-Suche: {exc}") from exc
+
+
+def _gh_describe(app, a, scope):
+    terms = app.web.personal_terms(a["query"])
+    return (f"GitHub-Suche mit persönlichen Begriffen: {a['query']}",
+            f"Suchanfrage: {a['query']}\nPersönliche Begriffe: {', '.join(terms)}\nDie Anfrage geht an api.github.com.")
+
+
 def register(ex) -> None:
+    ex.register(Operation("github.search", {"type": "object", "additionalProperties": False, "required": ["query"],
+                                            "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 200},
+                                                           "max": {"type": "integer", "minimum": 1, "maximum": 10}}},
+                          _gh_search, roles={"owner", "runtime", "system"}, approval=_search_needs_approval,
+                          describe=_gh_describe, side_effects=["Suchanfrage an api.github.com"]))
     ex.register(Operation("mail.draft", {
         "type": "object", "additionalProperties": False, "required": ["body"],
         "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},

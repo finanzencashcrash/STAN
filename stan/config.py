@@ -196,6 +196,24 @@ class ResearchConfig:
 
 
 @dataclass
+class SkillsConfig:
+    """Selbst gebaute Abläufe (Skills): mehrstufig, im Hintergrund, jeder Schritt mit eigenem, kleinem Kontext."""
+    enabled: bool = True
+    max_steps: int = 8                # Schritte pro Skill
+    doc_chars: int = 14000            # je Dokument (Lebenslauf, Vorlagen) im Schritt-Kontext
+    step_tokens: int = 1400           # Antwortlänge je Textschritt
+
+
+@dataclass
+class GitHubConfig:
+    """Lesender Zugriff auf öffentliche GitHub-Repositories (Vorbilder für Skills suchen und lesen).
+    Optionales Token in secrets.env: STAN_GITHUB_TOKEN (erhöht das Abfragelimit, nur Leserechte nötig)."""
+    enabled: bool = True
+    api_url: str = "https://api.github.com"
+    max_file_kb: int = 256
+
+
+@dataclass
 class Config:
     root: Path
     config_path: Path
@@ -215,6 +233,8 @@ class Config:
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
+    github: GitHubConfig = field(default_factory=GitHubConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
@@ -268,6 +288,8 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         voice=_merge(VoiceConfig, data.get("voice")),
         vision=_merge(VisionConfig, data.get("vision")),
         research=_merge(ResearchConfig, data.get("research")),
+        skills=_merge(SkillsConfig, data.get("skills")),
+        github=_merge(GitHubConfig, data.get("github")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
     return cfg
@@ -371,6 +393,16 @@ voice:
 vision:
   enabled: false
   base_url: http://127.0.0.1:8082
+
+# Eigene Abläufe (z. B. „Bewerbung aus Stellenanzeige“), von STAN gebaut und im Hintergrund ausgeführt
+skills:
+  enabled: true
+  max_steps: 8
+  doc_chars: 14000         # je Dokument im Schritt (Lebenslauf, Vorlagen)
+
+# GitHub lesen (Vorbilder für Skills). Optional STAN_GITHUB_TOKEN in secrets.env
+github:
+  enabled: true
 
 notify:
   ntfy_url: null           # z. B. https://ntfy.sh – Topic in secrets.env: STAN_NTFY_TOPIC

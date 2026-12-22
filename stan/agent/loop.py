@@ -44,6 +44,7 @@ HELP = """STAN-Befehle:
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
 • /erinnerungen – geplante Erinnerungen · /woche – Wochenplan · /recherche THEMA – Hintergrundrecherche
+• /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
 Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
@@ -127,6 +128,7 @@ class Agent:
             r.task_class = route(f"{r.text} {refs}", bool(attachments), has_tables, feats).task_class
         if not r.command and not attachments:
             self._inherit_followup(conv, r)
+            self._match_skill(conv, r, new_docs)
         if r.command:
             out = self._command(conv, r)
             return Reply(out)
@@ -162,6 +164,21 @@ class Agent:
             r.task_class = umeta["class"]
             r.topic = (umeta.get("topic") or last_user["content"])[:500]
 
+    # Klassen, die ein Skill-Auslöser übernehmen darf (Kalender, Mail, Erinnerung usw. behalten ihre Werkzeuge)
+    SKILL_OVERRIDABLE = {"general", "chat", "message", "knowledge", "documents", "memory", "planning", "web"}
+
+    def _match_skill(self, conv, r: Route, new_docs: list[str]) -> None:
+        """Passt ein Skill-Auslöser (z. B. „stellenanzeige“), übernimmt die Klasse „skill“: dort kann das Modell
+        den Skill direkt starten. Mitgeschickte Dateien zählen über ihren Titel mit."""
+        app = self.app
+        if conv.role != "owner" or not app.cfg.skills.enabled or r.task_class not in self.SKILL_OVERRIDABLE:
+            return
+        titles = " ".join((app.documents.manifest(conv.scope, d) or {}).get("title") or "" for d in new_docs)
+        sk = app.skills.match(f"{r.text} {titles}")
+        if sk:
+            log.info("Skill-Auslöser %s: Klasse %s -> skill", sk["name"], r.task_class)
+            r.task_class = "skill"
+
     def features(self, conv) -> set[str]:
         """Welche Connector-Regeln der Router anwenden darf (nur eingerichtete, nur für den Owner)."""
         cfg = self.app.cfg
@@ -176,6 +193,8 @@ class Agent:
             f.add("news")
         if cfg.online.searxng_url or cfg.online.fetch_enabled:
             f.add("web")
+        if cfg.github.enabled:
+            f.add("github")
         return f
 
     def _look(self, conv, filename: str, data: bytes, question: str, doc_id: str | None) -> str | None:
@@ -255,6 +274,18 @@ class Agent:
                 return "Newsfeeds (48 h):\n" + "\n".join(f"- {n['title']} <{n['link']}>" for n in items)
             if task_class == "learning":
                 return "Lernstand: " + json.dumps(app.learning.stats(conv.scope), ensure_ascii=False)
+            if task_class == "skill":
+                from ..services.skills import SKILL_TOOLS
+                sks = app.skills.list()
+                lines = [f"- {s['name']}: {s['title']} (Eingabe: {s['input']}; Auslöser: {', '.join(s.get('trigger') or []) or '–'}; "
+                         f"Dokumente: {', '.join(s.get('documents') or []) or '–'}; {len(s['steps'])} Schritte, v{s.get('version')})"
+                         for s in sks]
+                return ("Skills (eigene Abläufe):\n" + ("\n".join(lines) or "- noch keine") +
+                        "\nBausteine für Skill-Schritte: Textschritt (ohne tool) oder ein Werkzeug aus: " + ", ".join(SKILL_TOOLS) +
+                        ". Eine Nachricht, die eine Eingabe für einen Skill ist (z. B. Stellenanzeige), startet ihn mit skill_run."
+                        "\nVerbessern/ergänzen: erst skill_show und die Dokumente lesen, dann sofort skill_save bzw. "
+                        "skill_edit_step aufrufen – nicht erst auflisten und nachfragen. Programmcode kann STAN nicht ändern; "
+                        "was kein Baustein kann, klar benennen.")
             if task_class == "reminder":
                 rs = app.reminders.list(conv.scope, 15)
                 return "Aktive Erinnerungen:\n" + ("\n".join(f"- {r['id']} {r['wann']} ({r['wiederholung']}): {r['text']}"
@@ -344,6 +375,8 @@ class Agent:
         if c == "woche":
             from ..services.weekly import build_week
             return build_week(app)
+        if c in ("skills", "skill"):
+            return self._skill_command(conv, arg)
         if c == "recherche":
             return self._research(conv, arg) if arg else "Nutzung: /recherche THEMA"
         if c == "lernen":
@@ -377,6 +410,27 @@ class Agent:
         except Exception as exc:
             return f"Nicht verfügbar: {exc}"
         return HELP
+
+    def _skill_command(self, conv, arg: str) -> str:
+        from ..services.skills import render
+        app = self.app
+        parts = arg.split(maxsplit=1)
+        if not parts:
+            sks = app.skills.list()
+            return "\n".join(f"• {s['name']}: {s['title']} (Eingabe: {s['input']}; {len(s['steps'])} Schritte, v{s.get('version')})"
+                             for s in sks) or "Noch keine Skills. „Erstelle eine Automatisierung für …“ genügt."
+        name = parts[0].lower()
+        sk = app.skills.get(name) if re.match(r"^[a-z][a-z0-9_-]{1,39}$", name) else None
+        if not sk:
+            return f"Skill {name} gibt es nicht. /skills zeigt alle."
+        if len(parts) == 1:
+            return render(sk)
+        if app.stop.active():
+            return "STOP aktiv – kein neuer Ablauf."
+        docs = [d for d in re.findall(r"\bD\d{1,6}\b", parts[1].upper()) if app.documents.manifest(conv.scope, d)]
+        app.ledger.add("skill_run", {"name": name, "input": parts[1], "documents": docs, "conv_id": conv.conv_id},
+                       scope=conv.scope, priority=4, max_attempts=1)
+        return f"„{sk['title']}“ läuft ({len(sk['steps'])} Schritte). Das Ergebnis kommt hierher."
 
     def _decide(self, conv, code: str, approve: bool) -> str:
         """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""
@@ -445,6 +499,8 @@ class Agent:
         # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
         inline = bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
         step_tokens = max(700, answer_tokens + 250) if inline else 700
+        # Werkzeuge mit großen Argumenten (ganzer Skill): sonst wird das JSON abgeschnitten -> Fehlerpfad
+        step_tokens = max([step_tokens] + [t.arg_tokens for t in tools])
         tail = ""
         if tools:
             step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", r.mode_hint) if inline \
@@ -474,7 +530,7 @@ class Agent:
         try:
             if tools:
                 schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
-                for _step in range(self.cfg.max_steps):
+                for _step in range(max(self.cfg.max_steps, CLASS_MAX_STEPS.get(r.task_class, 0))):
                     if time.monotonic() > deadline:
                         forced_reason = "Zeitbudget erreicht"
                         break
@@ -561,7 +617,7 @@ class Agent:
                 had_tools: bool = False) -> Reply:
         app = self.app
         actions = ctx.actions or []
-        acted = any(a["status"] in ("erledigt", "freigabe") for a in actions) or bool(ctx.pending_approvals)
+        acted = any(a["status"] in ("erledigt", "freigabe", "gestartet") for a in actions) or bool(ctx.pending_approvals)
         # Bleibt es trotz Korrektur bei einer Ankündigung, ehrlich sagen, dass nichts passiert ist – und es im
         # Verlauf so markieren, damit das Muster nicht in späteren Turns nachgeahmt wird.
         announce = had_tools and not acted and broker.is_announcement(text)
@@ -599,6 +655,8 @@ class Agent:
         return {"oneOf": variants}
 
 
+# Bauaufgaben (Skill lesen, Dokumente prüfen, speichern, Schritte nachbessern) brauchen mehr Schritte
+CLASS_MAX_STEPS = {"skill": 8}
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
 RESULT_PREFIX = "Ergebnis von "
 
