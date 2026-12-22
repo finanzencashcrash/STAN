@@ -157,7 +157,7 @@ def test_voice_note_transcribed_and_spoken_reply(app, tmp_path):
     app.llm.answers = [lambda msgs: seen.append(json.dumps(msgs, ensure_ascii=False)) or "Regen. Schirm einpacken [D1 S.2] https://x.y"]
     out = collect(app, [Inbound("whatsapp", "491700000001", "", [("sprachnachricht.ogg", b"OggS")],
                                 message_id="v1", voice=True, reply_to="491700000001")], 1.0)
-    assert out[0].startswith("Regen") and "wie wird das Wetter" in seen[0]
+    assert out[0].startswith("Verstanden: „wie wird das Wetter“") and "Regen" in out[0] and "wie wird das Wetter" in seen[0]
     assert wa.voice and wa.voice[0][1] == b"OggS-fake"
     spoken = calls[0][1].decode()
     assert "D1" not in spoken and "http" not in spoken and spoken.startswith("Regen")

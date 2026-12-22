@@ -150,7 +150,7 @@ class ChannelHub:
             reply = self.app.agent.handle(conv, text, attachments, quoted=msg.quoted)
             if timer:
                 timer.cancel()
-            reply_fn(reply.text)
+            reply_fn(f"Verstanden: „{text[:200]}“\n\n{reply.text}" if spoken else reply.text)
             self._send_files(ch, msg, reply)
             if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:

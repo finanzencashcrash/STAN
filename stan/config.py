@@ -180,7 +180,7 @@ class VoiceConfig:
     """Sprachnachrichten: eingehend lokal transkribieren (faster-whisper), Antwort optional als Sprachnachricht (Piper)."""
     transcribe: bool = True
     whisper_model: str = "small"      # "base" ist ca. 2–3x schneller, etwas ungenauer
-    whisper_beam: int = 1             # 1 = greedy, deutlich schneller als der Standard 5
+    whisper_beam: int = 5             # 1 = schneller, 5 = genauer (kurze Notizen: Unterschied nur wenige Sekunden)
     whisper_threads: int = 0          # 0 = automatisch
     reply_with_voice: bool = False    # true = auf Sprachnachrichten zusätzlich per Sprachnachricht antworten
     piper_bin: str = "piper"

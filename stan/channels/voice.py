@@ -18,6 +18,10 @@ from pathlib import Path
 log = logging.getLogger("stan.voice")
 
 
+# Wortschatz-Hinweis für die Erkennung: Befehle an den Assistenten, damit „lösch den“ nicht zu „oder schon“ wird
+VOCAB = ("Sprachbefehle an den Assistenten Stan: Lösch den Termin. Trag einen Termin ein. Verschieb den Termin auf 23 Uhr. "
+         "Sag den Termin ab. Erinner mich morgen um 9 Uhr. Schreib eine Mail. Ja. Nein. Kairos.")
+
 class VoiceError(RuntimeError):
     pass
 
@@ -66,7 +70,9 @@ class Voice:
                 fh.write(data)
                 fh.flush()
                 segments, _info = self._model.transcribe(fh.name, vad_filter=True, language="de",
-                                                        beam_size=max(1, self.cfg.whisper_beam))
+                                                        beam_size=max(1, self.cfg.whisper_beam),
+                                                        condition_on_previous_text=False,
+                                                        initial_prompt=VOCAB)
                 return " ".join(s.text.strip() for s in segments).strip()
 
     # ---------- ausgehend ----------
