@@ -282,8 +282,20 @@ def t_cal_list(ctx, a):
                              for e in evs], "zeitraum": f"{start.date()} bis {(end - timedelta(days=1)).date()}"})
 
 
+# Nach dem Lesen fremder Inhalte könnte ein Termin aus einer eingeschleusten Anweisung stammen -> Freigabe
+UNTRUSTED = {"mail_read", "mail_search", "web_search", "web_open", "read_document", "news", "github_read"}
+
+
 def t_cal_add(ctx, a):
-    return _exec(ctx, "calendar.create", {k: v for k, v in a.items() if v not in (None, "")})
+    from ..connectors.ops import DIRECT_EVENT
+    conv = ctx.conv
+    direct = (conv is not None and ctx.role != "shared" and getattr(conv, "channel", "") in ("whatsapp", "web", "cli")
+              and not any(x.get("op") in UNTRUSTED for x in ctx.actions or []))
+    token = DIRECT_EVENT.set(direct)
+    try:
+        return _exec(ctx, "calendar.create", {k: v for k, v in a.items() if v not in (None, "")})
+    finally:
+        DIRECT_EVENT.reset(token)
 
 
 def t_cal_change(ctx, a):
@@ -520,7 +532,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("calendar_list", "Google-Kalender lesen. from/to als Datum (Standard: heute + 7 Tage).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
-    Tool("calendar_add", "Termin anlegen (braucht Owner-Freigabe). Ohne start = ganztägig. Zeiten Europe/Berlin.",
+    Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen (sofort, wenn der Owner es verlangt). Ohne start = ganztägig. Zeiten Europe/Berlin.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
              "title": S, "date": DATE, "start": HHMM, "end": HHMM, "duration_min": {"type": "integer", "minimum": 5},
              "location": {"type": "string"}, "description": {"type": "string"},
@@ -648,6 +660,9 @@ def tools_for(task_class: str, role: str, text: str | None = None) -> list[Tool]
     names = TOOLSETS.get(task_class, TOOLSETS["general"])
     if task_class == "mail" and text is not None and not CLEANUP_WORDS.search(text):
         names = [n for n in names if n not in MAIL_CLEANUP]
+    # „trag den Termin aus der Mail ein“: dazu braucht die Mail-Klasse auch das Kalender-Werkzeug
+    if task_class == "mail" and text is not None and re.search(r"kalender|termin|eintrag", text, re.I):
+        names = [*names, "calendar_add"]
     if task_class == "skill" and text is not None and not GITHUB_WORDS.search(text):
         names = [n for n in names if n not in GITHUB_TOOLS]
     out = [TOOLS[n] for n in names]

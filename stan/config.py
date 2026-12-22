@@ -137,6 +137,7 @@ class GoogleConfig:
     auto_drafts: bool = True          # Antwortentwürfe selbstständig im Gmail-Entwürfe-Ordner anlegen
     notify_new_mail: bool = True      # wichtige neue Mails per WhatsApp melden
     calendar_id: str = "primary"
+    confirm_events: bool = False      # true = auch ausdrücklich beauftragte neue Termine erst nach „ja“
     reminder_minutes: int = 60        # Erinnerung vor Terminen (0 = aus)
 
 

@@ -64,7 +64,7 @@ FEATURE_RULES: list[tuple[str, str, str]] = [
                  r"(lern|kartei)karten abfragen|abfragen bitte)\b", "quiz"),
     ("learning", r"\b(lernkarte|karteikarte|lernstand|lernfortschritt)\w*", "learning"),
     ("google", r"\b(e-?mails?|mails?|gmail|posteingang|postfach|entw[uü]rfe?|antwortentwurf|ent\d+|m\d+)\b", "mail"),
-    ("google", r"\b(kalender|termine?|meeting|verabredung|eintragen|trag\w*\b.{0,60}\bein|was (hab|habe) ich (heute|morgen|"
+    ("google", r"\b(kalender\w*|termin\w*|meeting|verabredung|eintragen|trag\w*\b.{0,60}\bein|was (hab|habe) ich (heute|morgen|"
                r"übermorgen|am|diese woche|nächste woche)|wann (ist|hab|habe)|was steht\b.{0,25}\ban|tagesplan|k\d+)\b", "calendar"),
     ("weather", r"\b(wetter|regen\w*|regnet|schnee\w*|temperatur|sonnig|regenschirm|schirm|gewitter|wie warm|wie kalt)\b",
      "weather"),
@@ -134,14 +134,14 @@ FOLLOWUP = re.compile(
     r"auf jeden fall|mach|machs|mach'?s|mach das|mach mal|mach weiter|tu das|tus|los|leg los|weiter|nur zu|"
     r"und|und\?|hallo|nochmal|noch mal|versuch'?s? (es )?nochmal|probier'?s? nochmal|jetzt|sofort|"
     r"go|do it|ausführen|eintragen|anlegen|senden|schicken|löschen|erledigen|umsetzen|setz (es|das|sie) um|"
-    r"fang an|mach einfach|einfach machen|frag nicht( jedes mal| immer| mehr| nach| so viel)?|nicht fragen|"
+    r"doch( (kannst|sollst) (du|das)( das| schon)?)?|du (kannst|sollst) das( doch)?|fang an|mach einfach|einfach machen|frag nicht( jedes mal| immer| mehr| nach| so viel)?|nicht fragen|"
     r"hör auf zu fragen|ohne (nach)?fragen|alles|alle|beides|überarbeite (es|das|sie|ihn)|"
     r"überarbeiten|ergänzen|optimieren|verbessern)[\s,.!?]*)+$", re.I)
 # Am Ablauf weiterbauen: bleibt im Bau-Modus, auch ohne „Skill“/„Workflow“ im Satz
 IMPROVE = re.compile(r"\b(optimier|ergänz|überarbeit|verbesser|erweiter|änder|korrigier|anpass|pass\w* an|füg\w* hinzu|"
                      r"fehlt|fehlend|nimm|streich|kürz|schritt)\w*", re.I)
 # Klassen, deren Werkzeuge ein Folge-„ja“ nicht verlieren darf
-NO_INHERIT = {"chat", "general", "command", "quiz", "research", "history"}
+NO_INHERIT = {"chat", "general", "command", "quiz", "research", "history", "kairos"}
 
 
 def is_followup(text: str, last_assistant: str, last_class: str | None, current_class: str,

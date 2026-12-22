@@ -66,8 +66,8 @@ def test_snapshot_outbox_ack_roundtrip(kapp):
     assert items and items[0]["kind"] == "capture" and items[0]["text"] == "Rückruf Meier morgen 14 Uhr"
     assert c.post("/kairos/v1/outbox/ack", headers=h, json={"acks": [{"id": items[0]["id"], "inboxIds": ["i1"]}]}).json()["acked"] == 1
     assert c.get("/kairos/v1/outbox", headers=h).json()["items"] == []
-    # nichts davon im Chatverlauf
-    assert kapp.sessions.history(me.conv_id, 20) == []
+    # im eigenen Verlauf, damit Folge-Nachrichten Bezug haben
+    assert kapp.sessions.history(me.conv_id, 20)[0]["content"].startswith("Kairos:")
 
 
 def test_queries_answer_from_snapshot_without_llm(kapp):
@@ -81,7 +81,6 @@ def test_queries_answer_from_snapshot_without_llm(kapp):
     assert "Fitnessstudio" in kapp.agent.handle(me, "/kairos fristen").text
     assert "Mo Zahnarzt" in kapp.agent.handle(me, "/kairos woche").text
     assert kapp.llm.calls == []
-    assert kapp.sessions.history(me.conv_id, 20) == []
 
 
 def test_plan_proposal_needs_yes(kapp):
@@ -127,3 +126,14 @@ def test_no_snapshot_gives_helpful_hint(kapp):
 def test_kairos_store_in_backup():
     from stan.bootstrap import BACKUP
     assert "kairos" in BACKUP["include"]
+
+
+def test_calendar_requests_are_not_swallowed_by_kairos(kapp):
+    kapp.kairos.store.put_snapshot(snapshot())
+    me = conv(kapp)
+    for t in ["Nimm nen Kalendereintrag vor (nicht in Kairos sondern direkt in meinem Kalender) 15-22 Uhr Weihnachtsmarkt",
+              "Du hast die Google API, Kairos hat damit nichts zu tun, pack ihn in meinen Kalender, mit dem Termin von morgen "
+              "hat das nichts zu tun check ich nicht",
+              "Ja und du sollst jetzt den Termin heute 15-22 Uhr anlegen"]:
+        assert kapp.kairos.handle(me, t) is None, t
+    assert kapp.kairos.handle(me, "Siehst du mein Kairos Programm?") is not None

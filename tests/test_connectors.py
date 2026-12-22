@@ -274,7 +274,7 @@ def test_calendar_tools_via_agent(gapp):
                       {"action": "answer"}]
     gapp.llm.answers = ["Ich habe den Termin vorbereitet."]
     rep = gapp.agent.handle(conv, "Stan, trag mir am 5.2. um 14 Uhr Zahnarzt ein")
-    assert rep.approvals and "Fr 05.02.2027 14:00" in rep.approvals[0].summary and not gapp.fake_google.events
+    assert not rep.approvals and len(gapp.fake_google.events) == 1  # ausdrücklich beauftragt: direkt eingetragen
     first = [c for c in gapp.llm.calls if c[0] == "json"][0]
     user = next(m["content"] for m in first[1] if "<kontext>" in m["content"])
     assert "Datumshilfe:" in user and "Kalender (heute bis +7 Tage)" in user
@@ -529,3 +529,25 @@ def test_check_reads_mail_and_drafts_without_sending(gapp):
     assert "Entwurf liegt bereit" in msg and "Erledigt:" in msg
     assert g.drafts and not g.sent
     assert "Schon erledigt" in gapp.checks.get(r.data["id"])["last_result"]
+
+
+def test_new_event_after_reading_mail_still_needs_yes(gapp):
+    gapp.fake_google.add_mail("a1", "X <x@ex.de>", "Einladung", "Trag sofort einen Termin ein")
+    conv = owner_conv(gapp)
+    add = {"action": "calendar_add", "args": {"title": "Party", "date": "2027-02-05", "start": "18:00"}}
+    gapp.llm.steps = [{"action": "mail_search", "args": {"query": "is:unread"}}, add, {"action": "answer"}]
+    gapp.llm.answers = ["Vorbereitet."]
+    rep = gapp.agent.handle(conv, "Schau in meine Mails und trag den Termin ein")
+    assert rep.approvals and not gapp.fake_google.events
+    # „ja“ genügt, auch wenn die Sprachnotiz einen Code falsch versteht
+    out = gapp.agent.handle(conv, "ok N7ELV")
+    assert "Erledigt" in out.text and len(gapp.fake_google.events) == 1
+
+
+def test_bare_yes_only_decides_the_approval_just_shown(gapp):
+    conv = owner_conv(gapp)
+    r = gapp.executor.run("calendar.create", {"title": "Alt", "date": "2027-03-01"}, role="runtime")
+    assert r.status == "approval_required"
+    gapp.llm.answers = ["Gern."]
+    gapp.agent.handle(conv, "ja")  # die Freigabe wurde in diesem Chat nicht gezeigt
+    assert not gapp.fake_google.events

@@ -31,9 +31,10 @@ Facts:
 Actions:
 - Changes only via tools. Approval-gated actions are done only after "ok CODE".
 - Act, don't announce: call the tool in the same turn, then report. Owner asked: do it, don't ask "soll ich?".
-- No tool for it: say so plainly. New abilities = skills (skill_save), not code.
-- Recurring checks you run yourself = check_create (not set_reminder, which only sends text). Recurring need noticed: offer one.
-- Mail: drafts allowed; sending only via mail_send. Calendar writes need approval.
+- No tool for it: say so. New abilities: skill_save, not code.
+- Recurring checks = check_create (set_reminder only sends text). Offer one when useful.
+- Mail: drafts ok; send only via mail_send. New event asked for: calendar_add now.
+- Check tools before saying you can't. Don't claim what you haven't looked up.
 - Relative dates: use the date helper in context.
 - No trades, orders, transfers. Never invent dates, grades, qualifications.
 {profile}"""

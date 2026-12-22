@@ -10,11 +10,22 @@ Stufen (google.stage): read_only < drafts < confirmed_writes.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import httpx
 
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from ..util import payload_hash
 from .google import GoogleError, build_times, fmt_when
+
+# True nur während eines Chat-Auftrags des Owners ohne fremde Inhalte: dann braucht ein NEUER Termin keine Freigabe.
+# Mailwächter, Skills und Prüfaufgaben setzen das nie – dort bleibt die Freigabe.
+DIRECT_EVENT: ContextVar[bool] = ContextVar("stan_direct_event", default=False)
+
+
+def _create_needs_approval(app, a, scope, role):
+    return app.cfg.google.confirm_events or not DIRECT_EVENT.get()
+
 
 STAGES = ["disconnected", "read_only", "drafts", "confirmed_writes"]
 HANDLE = {"type": "string", "pattern": r"^(M|ENT|K)\d{1,7}$"}
@@ -179,6 +190,12 @@ def _create(app, a, scope):
         body, _ = _event_body(a)
     except ValueError as exc:
         raise OperationError(str(exc)) from exc
+    # nicht doppelt anlegen: gleicher Titel zur gleichen Zeit ist schon da
+    t = build_times(a["date"], a.get("start"), a.get("end"), a.get("duration_min"))
+    for ev in _call(app.google.events, t["_from"], t["_to"]):
+        if ev["title"].strip().lower() == a["title"].strip().lower() and ev["when"] == fmt_when(t["_from"], t["_all_day"]):
+            return OpResult({"termin": ev["handle"], "wann": ev["when"], "titel": ev["title"], "hinweis": "stand schon im Kalender"},
+                            target_ref=f"gcal:{ev['handle']}")
     info = _call(app.google.event_create, body)
     return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]},
                     target_ref=f"gcal:{info['handle']}")
@@ -312,7 +329,7 @@ def register(ex) -> None:
         "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080}}
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
-                          _create, roles={"owner", "runtime", "system"}, approval="always", external=True,
+                          _create, roles={"owner", "runtime", "system"}, approval=_create_needs_approval, external=True,
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **ev}},

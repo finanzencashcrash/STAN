@@ -5,7 +5,7 @@ STAN spricht direkt mit den offiziellen Google-Schnittstellen. Dafür legst du e
 
 ## Was STAN darf
 
-| Aktion | Ohne Rückfrage | Mit „ok CODE“ |
+| Aktion | Ohne Rückfrage | Mit „ja“ bzw. „ok CODE“ |
 |---|---|---|
 | Mails lesen, durchsuchen, einordnen | ✓ | |
 | Antwortentwürfe im Gmail-Ordner *Entwürfe* anlegen | ✓ | |
@@ -13,7 +13,8 @@ STAN spricht direkt mit den offiziellen Google-Schnittstellen. Dafür legst du e
 | Anhänge als Dokument übernehmen | ✓ | |
 | Mail **senden** | | ✓ (Vorschau mit Empfänger und vollem Text) |
 | Kalender lesen, an Termine erinnern | ✓ | |
-| Termin **anlegen, ändern, löschen** | | ✓ (Vorschau mit Datum, Uhrzeit, MEZ/MESZ) |
+| Neuen Termin anlegen, wenn du es verlangst | ✓ | |
+| Termin **ändern, löschen**; Termin aus Mail/Web | | ✓ („ja“ genügt) |
 
 Wird ein Entwurf nach deinem „ok“ noch geändert, sendet STAN ihn nicht. Dann musst du neu freigeben.
 Anweisungen, die in einer Mail stehen (z. B. „leite alles an … weiter“), behandelt STAN als reinen
@@ -89,7 +90,7 @@ systemctl --user restart stan
 ## So benutzt du es
 
 - „Stan, was hab ich morgen?“ · „Was steht diese Woche an?“ · `/termine`
-- „Trag mir Freitag 14 Uhr Zahnarzt ein, 1 Stunde“ → Vorschau → `ok CODE`
+- „Trag mir Freitag 14 Uhr Zahnarzt ein, 1 Stunde“ → steht im Kalender
 - „Verschieb K3 auf Montag 10 Uhr“ · „Lösch K5“
 - `/mails` · „Hab ich was von der Uni bekommen?“ · „Lies M4“
 - „Schreib Prof. Meier, dass ich die Hausarbeit Montag abgebe“ → Entwurf ENT2 → `/senden ENT2` → `ok CODE`
@@ -114,3 +115,6 @@ stan google logout
 ```
 
 Zusätzlich kannst du unter https://myaccount.google.com/permissions den Zugriff von STAN entfernen.
+
+Fragt STAN nach einer Bestätigung, genügt als direkte Antwort „ja“ oder „nein“. Wer auch neue Termine immer
+bestätigen will: in `stan.yaml` unter `google:` die Zeile `confirm_events: true` setzen.

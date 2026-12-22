@@ -32,6 +32,10 @@ from .tools import TurnContext, run_tool, tools_for
 log = logging.getLogger("stan.agent")
 QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
 SHORT_YES = re.compile(r"^\s*(ok|okay|ja|passt|freigeben|go|mach)\W*$", re.I)
+# Antwort direkt auf die eben gezeigte Freigabe – Code nicht nötig, ein verhörter Code (Sprachnotiz) schadet nicht
+CONFIRM_YES = re.compile(r"^\s*(?i:ja|jo|ok|okay|passt|freigeben|genau|bestätige\w*|mach( das)?|leg (ihn|es) an)\b[\s,.!]*"
+                         r"((?i:bitte|gerne?|mach( das)?|leg (ihn|es) an)|(?=[A-Z0-9 ]*[0-9A-Z]{3})[A-Z0-9][A-Z0-9 ]{2,10})?[\s.!]*$")
+CONFIRM_NO = re.compile(r"^\s*(nein|nee|ne|nö|doch nicht|abbrechen|ablehnen|lass es|stopp?)[\s.!]*$", re.I)
 SHORT_NO = re.compile(r"^\s*(nein|ne|nö|ablehnen|lass es|stopp?)\W*$", re.I)
 
 HELP = """STAN-Befehle:
@@ -86,6 +90,9 @@ class Agent:
                 log.exception("Kairos fehlgeschlagen")
                 kr = None
             if kr is not None:
+                # im eigenen Verlauf, damit „doch“, „mach das“ oder „den meinte ich“ danach Bezug haben
+                self.app.sessions.add(conv.conv_id, "user", text, {"class": "kairos"})
+                self.app.sessions.add(conv.conv_id, "assistant", kr.text[:1500], {"announce": False})
                 return Reply(kr.text, files=kr.files)
             try:
                 fin = self.app.finance.handle(conv, text)
@@ -129,6 +136,9 @@ class Agent:
             m = re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)
             if m and (SHORT_YES.match(text) or SHORT_NO.match(text)):
                 return Reply(self._decide(conv, m.group(1), approve=bool(SHORT_YES.match(text))))
+        hit = self._confirm_last(conv, text) if text and not attachments else None
+        if hit is not None:
+            return Reply(hit)
         if not text:
             if ingest_notes:
                 ws = broker.resolve_working_set(app, conv, "", new_docs)
@@ -178,6 +188,21 @@ class Agent:
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         return reply
+
+    def _confirm_last(self, conv, text: str) -> str | None:
+        """„ja“/„nein“ direkt nach einer Freigabe-Frage entscheidet genau diese eine."""
+        yes, no = CONFIRM_YES.match(text), CONFIRM_NO.match(text)
+        if not (yes or no) or not approval_channel(conv):
+            return None
+        hist = self.app.sessions.history(conv.conv_id, limit=2)
+        if not hist or hist[-1]["role"] != "assistant":
+            return None
+        pending = {a.short_code for a in self.app.approvals.pending()}
+        shown = [c for c in dict.fromkeys(re.findall(r"\bok ([A-Z2-9]{5})\b", hist[-1]["content"])) if c in pending]
+        given = set(re.findall(r"\b[A-Z2-9]{5}\b", text))
+        if len(shown) != 1 or (given & pending - set(shown)):
+            return None
+        return self._decide(conv, shown[0], approve=bool(yes))
 
     def _inherit_followup(self, conv, r: Route) -> None:
         """„ja mach“, „los“, „um 15 Uhr“ nach einer Rückfrage: Klasse (und damit Werkzeuge) des vorigen Turns übernehmen.
@@ -705,8 +730,13 @@ class Agent:
         if announce:
             text += "\n\n(Hinweis: Ausgeführt ist damit noch nichts. Ein „mach“ genügt.)"
         if ctx.pending_approvals:
+            # Modelltext, der die Freigabe nur wiederholt, weglassen – sonst steht alles doppelt da
+            if any(a.short_code in text for a in ctx.pending_approvals):
+                text = ""
             for a in ctx.pending_approvals:
-                text += f"\n\nFreigabe nötig [{a.short_code}]: {a.summary}\n{a.preview[:1200]}\n'ok {a.short_code}' oder 'nein {a.short_code}' (15 Min. gültig)"
+                detail = "" if a.payload.get("operation", "").startswith("calendar.") else f"\n{a.preview[:1200]}"
+                text += f"\n\nFreigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', 15 Min. gültig)"
+            text = text.strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
