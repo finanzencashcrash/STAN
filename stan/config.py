@@ -214,6 +214,14 @@ class SkillsConfig:
 
 
 @dataclass
+class ChecksConfig:
+    """Prüfaufgaben: wiederkehrende Aufträge, die STAN selbstständig ausführt (nur lesen, Entwürfe, Erinnerungen)."""
+    enabled: bool = True
+    max_active: int = 20
+    max_steps: int = 8
+
+
+@dataclass
 class GitHubConfig:
     """Lesender Zugriff auf öffentliche GitHub-Repositories (Vorbilder für Skills suchen und lesen).
     Optionales Token in secrets.env: STAN_GITHUB_TOKEN (erhöht das Abfragelimit, nur Leserechte nötig)."""
@@ -244,6 +252,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
+    checks: ChecksConfig = field(default_factory=ChecksConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -300,6 +309,7 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         vision=_merge(VisionConfig, data.get("vision")),
         research=_merge(ResearchConfig, data.get("research")),
         skills=_merge(SkillsConfig, data.get("skills")),
+        checks=_merge(ChecksConfig, data.get("checks")),
         github=_merge(GitHubConfig, data.get("github")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
@@ -414,6 +424,12 @@ vision:
   base_url: http://127.0.0.1:8082
 
 # Eigene Abläufe (z. B. „Bewerbung aus Stellenanzeige“), von STAN gebaut und im Hintergrund ausgeführt
+# Prüfaufgaben: wiederkehrende Aufträge, die STAN selbst ausführt (/checks)
+checks:
+  enabled: true
+  max_active: 20
+  max_steps: 8
+
 skills:
   enabled: true
   max_steps: 8

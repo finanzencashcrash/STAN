@@ -28,13 +28,23 @@ class Route:
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
             "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news",
-            "erinnerungen", "woche", "recherche", "skill", "skills"}
+            "erinnerungen", "woche", "recherche", "skill", "skills", "checks", "check"}
 
 # Ansprache „Stan, …“ / „Hey Stan …“ wird entfernt – der Name ist fest, der Rest ist die eigentliche Nachricht.
 ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hallo|moin|servus|ok|okay|sag mal)[\s,]+)?stan\b[\s,:!.?-]*", re.I)
 
 # Vor allen anderen Regeln: „erinnere mich morgen an den Termin“ ist eine Erinnerung, kein Kalenderauftrag
+_REP = (r"(jede[nsrm]? (tag|morgen|abend|woche|monat|stunde|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)|"
+        r"täglich|werktags|wöchentlich|monatlich|stündlich|regelmäßig|immer wieder|alle \d+ (minuten|stunden|tage)|"
+        r"montags|dienstags|mittwochs|donnerstags|freitags|samstags|sonntags|jeden morgen)")
+_PRUEF = (r"(prüf\w*|überprüf\w*|check\w*|kontrollier\w*|überwach\w*|beobacht\w*|schau\w*( nach)?|such\w*|"
+          r"sieh nach|fass\w*.{0,30}zusammen|werte\w* .{0,30}aus|durchsuch\w*)")
+
 PRE_RULES: list[tuple[str, str]] = [
+    # Wiederkehrende Prüfaufgaben („prüf jeden Freitag …“); reine „erinnere mich“-Sätze bleiben Erinnerungen
+    (rf"^(?!.*\berinner)(?=.*\b{_REP}\b)(?=.*\b{_PRUEF}\b)|\bprüfaufgaben?\b|\bheartbeat\w*|"
+     r"\b(überwach|behalt\w*)\b.{0,60}\b(im auge|für mich)\b|\bhalt\w*\b.{0,40}\bim auge\b|"
+     r"\bsag (mir )?bescheid,? (wenn|sobald|falls)\b", "checks"),
     (r"\b(was (hab|habe|hatte) ich (dir )?.{0,40}\b(gesagt|geschrieben|geschickt|erzählt)|hatten wir (schon|mal|über)|"
      r"haben wir (über|schon)\b.{0,40}(gesprochen|geredet|besprochen)|worüber haben wir|erinnerst du dich|chatverlauf|"
      r"im chat (gesagt|geschrieben)|du hattest (gesagt|geschrieben))", "history"),

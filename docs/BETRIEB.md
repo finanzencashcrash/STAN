@@ -568,3 +568,19 @@ verlangt das Token. Kairos selbst sendet nur an Adressen im Tailnet oder an sich
 `~/stan-data/kairos/kairos.sqlite` (0600), nicht im Gedächtnis, nicht in der Suche, nicht im Chatverlauf, nur für
 dich (nie für freigegebene Kontakte). Termine schreibt nur Kairos als Zeitblöcke; STAN trägt Termine weiterhin
 nur auf deinen ausdrücklichen Wunsch ein.
+
+## Prüfaufgaben (STAN arbeitet selbstständig)
+
+Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
+Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
+Zeitpläne: täglich, werktags, wöchentlich, monatlich, Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
+einen Skill starten. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
+
+Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach
+in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich immer“ geht auch). Ein Lauf kann eine
+weitere Prüfung vorschlagen; angelegt wird sie erst mit `/checks ja`.
+
+Grenzen eines unbeaufsichtigten Laufs: lesen (Mail, Kalender, Dokumente, Kairos, Web), Mail-Entwürfe, Erinnerungen
+und Kairos-Eingang. Kein Senden, Löschen oder Termine. Nach dem Lesen privater Daten ist das Web für diesen Lauf
+gesperrt. `/stop` hält auch die Prüfaufgaben an. Nach drei Fehlschlägen in Folge kommt eine Meldung.
+Einstellungen: `stan.yaml` → `checks:` (enabled, max_active, max_steps).

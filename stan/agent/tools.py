@@ -626,6 +626,7 @@ TOOLSETS: dict[str, list[str]] = {
     "weather": ["weather"],
     "news": ["news", "web_open"],
     "learning": ["make_cards", "learning_stats", "list_documents"],
+    "checks": ["check_create", "check_list", "check_change", "check_run", "skill_list"],
     "skill": ["skill_list", "skill_show", "skill_save", "skill_edit_step", "skill_run", "read_document",
               "list_documents", "github_search", "github_read"],
 }
@@ -653,6 +654,96 @@ def tools_for(task_class: str, role: str, text: str | None = None) -> list[Tool]
     if role == "shared":
         out = [t for t in out if not t.owner_only]
     return out
+
+
+# ---------------- Prüfaufgaben ----------------
+def t_check_create(ctx, a):
+    args = {k: v for k, v in a.items() if v not in (None, "")}
+    if ctx.conv is not None:
+        args["conv_id"] = ctx.conv.conv_id
+    return _exec(ctx, "check.create", args)
+
+
+def t_check_list(ctx, a):
+    cs = ctx.app.checks.list()
+    return _fmt({"pruefaufgaben": [{"id": c["id"], "titel": c["title"], "auftrag": c["instruction"][:300],
+                                    "plan": ctx.app.checks.line(c), "letztes_ergebnis": (c["last_result"] or "")[:300]}
+                                   for c in cs]})
+
+
+def t_check_change(ctx, a):
+    return _exec(ctx, "check.update", {k: v for k, v in a.items() if v not in (None, "")})
+
+
+def t_check_run(ctx, a):
+    from ..services.checks import CheckError
+    try:
+        ctx.app.checks.run_now(a["id"])
+    except CheckError as exc:
+        return _fmt({"fehler": str(exc)})
+    ctx.record("check_run", "erledigt", text=f"Prüfung #{a['id']} gestartet")
+    return _fmt({"status": "erledigt", "hinweis": "läuft im Hintergrund, Ergebnis kommt per Nachricht"})
+
+
+def _check_ids(ctx) -> list[int]:
+    return [c["id"] for c in ctx.app.checks.list()] or [0]
+
+
+def _check_schema(required, extra=None):
+    def schema(ctx):
+        from ..services.checks import PROPS
+        props = dict(PROPS)
+        for k, v in (extra or {}).items():
+            props[k] = v(ctx)
+        return {"type": "object", "additionalProperties": False, "required": required, "properties": props}
+    return schema
+
+
+TOOLS.update({t.name: t for t in [
+    Tool("check_create", "Wiederkehrende Prüfaufgabe anlegen, die STAN selbst ausführt (Mail, Kalender, Web, Kairos …). "
+         "instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. kind: daily|weekdays|weekly|monthly|interval, "
+         "dazu time HH:MM, weekday, day oder every_minutes. notify=always nur, wenn auch „nichts“ gemeldet werden soll. "
+         "Reine Texterinnerungen gehören in set_reminder.", _check_schema(["title", "instruction", "kind"]),
+         t_check_create, owner_only=True, arg_tokens=900),
+    Tool("check_list", "Vorhandene Prüfaufgaben mit Nummer, Zeitplan und letztem Ergebnis.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_check_list, owner_only=True),
+    Tool("check_change", "Prüfaufgabe ändern (action=change), pausieren, fortsetzen oder löschen.",
+         _check_schema(["id", "action"], {"id": lambda c: {"enum": _check_ids(c)},
+                                          "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}}),
+         t_check_change, owner_only=True, arg_tokens=900),
+    Tool("check_run", "Eine Prüfaufgabe sofort ausführen (zum Testen).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["id"],
+                    "properties": {"id": {"enum": _check_ids(c)}}}, t_check_run, owner_only=True),
+]})
+
+
+# ---------------- Kairos (für Prüfaufgaben) ----------------
+def t_kairos_read(ctx, a):
+    from ..kairos import digest as D
+    s = ctx.app.kairos.store.snapshot()
+    if not s:
+        return _fmt({"hinweis": "Noch kein Stand von Kairos"})
+    snap, received = s
+    text = {"tagesplan": lambda: D.day_plan(snap.get("dayPlan") or {}), "morgen": lambda: D.day_plan(snap.get("tomorrowPlan") or {}, "Morgen"),
+            "aufgaben": lambda: D.task_context(snap), "fristen": lambda: D.deadlines(snap),
+            "woche": lambda: snap.get("weekBriefing") or ""}[a.get("was", "aufgaben")]()
+    return f"{text}\n{D.stand(received)}"
+
+
+def t_kairos_capture(ctx, a):
+    ctx.app.kairos.store.enqueue("capture", {"text": a["text"][:2000]})
+    ctx.record("kairos_capture", "erledigt", text=a["text"][:100])
+    return _fmt({"status": "erledigt", "hinweis": "Vorschlag für den Kairos-Eingang vorgemerkt"})
+
+
+TOOLS.update({t.name: t for t in [
+    Tool("kairos_read", "Stand aus Kairos lesen: was=aufgaben|tagesplan|morgen|fristen|woche.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
+             "was": {"enum": ["aufgaben", "tagesplan", "morgen", "fristen", "woche"]}}}, t_kairos_read, owner_only=True),
+    Tool("kairos_capture", "Eintrag als Vorschlag in den Kairos-Eingang legen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
+             "text": {"type": "string", "minLength": 3, "maxLength": 500}}}, t_kairos_capture, owner_only=True),
+]})
 
 
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:

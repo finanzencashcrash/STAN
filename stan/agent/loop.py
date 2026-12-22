@@ -26,7 +26,7 @@ from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
 from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
-from .router import Route, is_followup, route
+from .router import FOLLOWUP, Route, is_followup, route
 from .tools import TurnContext, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
@@ -46,6 +46,7 @@ HELP = """STAN-Befehle:
 • /erinnerungen – geplante Erinnerungen · /woche – Wochenplan · /recherche THEMA – Hintergrundrecherche
 • /kairos – Stand aus Kairos (heute, morgen, aufgaben, warten, fristen, woche) · /eingang TEXT – in den Kairos-Eingang
 • /plan – Lebensfinanzplan (Fragen, Ergebnis) · /plan pdf · /plan neu · /plan löschen
+• /checks – Prüfaufgaben (wiederkehrend, von STAN ausgeführt) · /checks jetzt|pause|weiter|löschen N
 • /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
@@ -187,6 +188,11 @@ class Agent:
         if not last_user or not last_asst:
             return
         umeta, ameta = last_user.get("meta") or {}, last_asst.get("meta") or {}
+        # „ja“ auf ein Angebot, etwas regelmäßig zu prüfen: aus jeder Klasse in die Prüfaufgaben wechseln
+        if r.task_class != "checks" and FOLLOWUP.match(r.text.strip()) and CHECK_OFFER.search(last_asst["content"] or ""):
+            r.task_class = "checks"
+            r.topic = (last_asst["content"] or "")[-500:]
+            return
         announced = ameta["announce"] if "announce" in ameta else broker.is_announcement(last_asst["content"])
         if is_followup(r.text, last_asst["content"], umeta.get("class"), r.task_class, bool(announced)):
             log.info("Folge-Nachricht: Klasse %s -> %s", r.task_class, umeta["class"])
@@ -404,6 +410,8 @@ class Agent:
         if c == "woche":
             from ..services.weekly import build_week
             return build_week(app)
+        if c in ("checks", "check"):
+            return self._checks_command(arg, conv)
         if c in ("skills", "skill"):
             return self._skill_command(conv, arg)
         if c == "recherche":
@@ -439,6 +447,39 @@ class Agent:
         except Exception as exc:
             return f"Nicht verfügbar: {exc}"
         return HELP
+
+    def _checks_command(self, arg: str, conv) -> str:
+        from ..services.checks import CheckError
+        app = self.app
+        parts = arg.lower().split()
+        if not parts:
+            cs = app.checks.list()
+            if not cs:
+                return "Noch keine Prüfaufgaben. Sag zum Beispiel: „Prüf jeden Freitag, ob Mails unbeantwortet sind.“"
+            return "\n".join(app.checks.line(c) for c in cs) + "\n\n/checks jetzt 1 · pause 1 · weiter 1 · löschen 1"
+        if parts[0] == "ja":
+            p = app.checks.proposal()
+            if not p:
+                return "Es liegt kein Vorschlag vor."
+            r = app.executor.run("check.create", {**p, "conv_id": conv.conv_id}, role="owner")
+            if not r.ok:
+                return r.message
+            app.checks.clear_proposal()
+            return f"Angelegt: {r.data['wann']}"
+        if len(parts) < 2 or not parts[1].lstrip("#").isdigit():
+            return "Nutzung: /checks · /checks jetzt 1 · /checks pause 1 · /checks weiter 1 · /checks löschen 1"
+        cid = int(parts[1].lstrip("#"))
+        if parts[0] in ("jetzt", "run", "test"):
+            try:
+                app.checks.run_now(cid)
+            except CheckError as exc:
+                return str(exc)
+            return f"Prüfung #{cid} läuft. Das Ergebnis kommt hierher."
+        action = {"pause": "pause", "weiter": "resume", "löschen": "delete", "loeschen": "delete"}.get(parts[0])
+        if not action:
+            return "Kenne ich nicht: jetzt, pause, weiter, löschen."
+        r = app.executor.run("check.update", {"id": cid, "action": action}, role="owner")
+        return r.message if not r.ok else f"#{cid} „{r.data['title']}“: " + {"pause": "pausiert", "resume": "läuft wieder", "delete": "gelöscht"}[action]
 
     def _skill_command(self, conv, arg: str) -> str:
         from ..services.skills import render
@@ -685,7 +726,9 @@ class Agent:
 
 
 # Bauaufgaben (Skill lesen, Dokumente prüfen, speichern, Schritte nachbessern) brauchen mehr Schritte
-CLASS_MAX_STEPS = {"skill": 8}
+CLASS_MAX_STEPS = {"skill": 8, "checks": 7}
+CHECK_OFFER = re.compile(r"prüfaufgabe|(regelmäßig|wiederkehrend|täglich|wöchentlich|jede woche|jeden \w+)\b[^.?!]{0,80}\bprüf"
+                         r"|\bprüf\w*\b[^.?!]{0,80}\b(regelmäßig|täglich|wöchentlich|jede woche)[^.!]*\?", re.I)
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
 RESULT_PREFIX = "Ergebnis von "
 

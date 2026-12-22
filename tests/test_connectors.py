@@ -514,3 +514,18 @@ def test_google_oauth_loopback_login(app, monkeypatch):
     assert res["scopes"] and seen["body"]["code"] == ["abc"] and seen["body"]["code_verifier"]
     tok = json.loads(app.google.token_file.read_text())
     assert tok["refresh_token"] == "r" and (app.google.token_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_check_reads_mail_and_drafts_without_sending(gapp):
+    from stan.services import checks as C
+    g = gapp.fake_google
+    g.add_mail("a1", "Prof. Meier <meier@uni.de>", "Hausarbeit", "Können Sie mir den Stand schicken?")
+    r = gapp.executor.run("check.create", {"title": "Offene Mails", "instruction": "Prüfe unbeantwortete Mails.",
+                                           "kind": "daily"}, role="owner")
+    gapp.llm.steps = [{"action": "mail_search", "args": {"query": "is:unread"}},
+                      {"action": "mail_draft", "args": {"reply_to": "M1", "body": "Guten Tag, Stand folgt."}},
+                      {"action": "report", "relevant": True, "text": "Meier wartet, Entwurf liegt bereit."}]
+    msg = C.execute(gapp, r.data["id"])
+    assert "Entwurf liegt bereit" in msg and "Erledigt:" in msg
+    assert g.drafts and not g.sent
+    assert "Schon erledigt" in gapp.checks.get(r.data["id"])["last_result"]

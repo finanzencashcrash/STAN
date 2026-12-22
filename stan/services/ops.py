@@ -40,6 +40,8 @@ def _backup(app, args, scope):
 
 def register(ex) -> None:
     register_reminders(ex)
+    from .checks import register as register_checks
+    register_checks(ex)
     empty = {"type": "object", "additionalProperties": False, "properties": {}}
     ex.register(Operation("stop.set", {"type": "object", "additionalProperties": False, "properties": {
         "reason": {"type": "string"}, "actor": {"type": "string"}}}, _stop_set,

@@ -65,7 +65,7 @@ class Worker:
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
-                                                    "skill_run", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
+                                                    "skill_run", "check_run", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
         if got:
             self.run_task(*got)
 
@@ -117,6 +117,13 @@ class Worker:
                     app.channels.notify_owner(summary_line(res), push="STAN: Recherche fertig", push_kind="reminders")
             elif task.kind == "skill_run":
                 self.run_skill(task, lease)
+            elif task.kind == "check_run":
+                from .checks import execute
+                msg = execute(app, task.payload["check_id"], manual=bool(task.payload.get("manual")),
+                              heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
+                app.ledger.finish(lease, "done", result={"notified": bool(msg)})
+                if msg:
+                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders")
             elif task.kind == "weekly_plan":
                 from .weekly import build_week
                 text = build_week(app) + app.kairos.week_section()
@@ -234,6 +241,11 @@ class Worker:
                     app.channels.notify_owner(msg, push="STAN: Kairos", push_kind="reminders")
             except Exception as exc:
                 log.warning("Kairos-Erinnerungen: %s", exc)
+        if app.cfg.checks.enabled:
+            try:
+                app.checks.enqueue_due()
+            except Exception as exc:
+                log.warning("Prüfaufgaben: %s", exc)
         bk = app.cfg.backup
         if bk.enabled and bk.repo and now.hour >= bk.schedule_hour:
             app.ledger.add("backup", {}, priority=3, dedupe_key=f"backup:{now.date().isoformat()}")
