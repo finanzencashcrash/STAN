@@ -23,12 +23,13 @@ def _values(tok: str) -> list[tuple[float, int]]:
     return [dec]
 
 
-def unsupported(text: str, seen: str) -> list[str]:
-    """Dezimalzahlen aus text, die sich in seen nicht finden (auch nicht gerundet oder als Prozentwert)."""
+def unsupported(text: str, seen: str, long_ints: bool = False) -> list[str]:
+    """Dezimalzahlen aus text, die sich in seen nicht finden (auch nicht gerundet oder als Prozentwert).
+    long_ints: auch ganze Zahlen ab vier Stellen (Referenznummern, Beträge, Jahre)."""
     known = [v for t in TOKEN.findall(seen or "") for v, _ in _values(t)]
     out = []
     for tok in dict.fromkeys(TOKEN.findall(NOT_A_VALUE.sub(" ", text or ""))):
-        if not re.search(r"[.,]", tok):
+        if not re.search(r"[.,]", tok) and not (long_ints and len(tok) >= 4):
             continue
         if not any(abs(k * f - v) <= 0.5 * 10 ** -d + 1e-9 for v, d in _values(tok) for k in known for f in (1, 100)):
             out.append(tok)

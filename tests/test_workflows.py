@@ -227,6 +227,27 @@ def test_old_application_skill_is_upgraded_once(e):
     assert A.upgrade(e.app) is False
 
 
+def test_untouched_old_instructions_are_renewed(e):
+    from stan.services import application as A
+    sk = A.build(e.app, A.find_documents(e.app))
+    old = {new: o for o, new in A.OLD_TEXTS.items()}
+    sk["steps"] = [{**s, "instruction": old.get(s["instruction"], s["instruction"])} for s in sk["steps"][:5]] + [
+        {"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"], "bind": {"subject": "schritt3", "body": "schritt5"},
+         "instruction": "Fülle nur to aus."}]
+    e.app.skills.save(sk)
+    assert A.upgrade(e.app) and [s["instruction"] for s in e.app.skills.get("bewerbung")["steps"][2:5]] == [A.SUBJECT, A.DRAFT, A.FINAL]
+
+
+def test_invented_reference_number_is_removed_from_the_subject(e):
+    from stan.services.application import install
+    install(e.app)
+    e.app.ledger.add("skill_run", {"name": "bewerbung", "input": evaluate.AD, "conv_id": None}, max_attempts=1)
+    e.app.llm.answers = ["Hansewind", "Passt", "Bewerbung, Referenznummer 12345", "Bewerbung als Werkstudent", "Entwurf", LETTER, "Hallo Frau Petersen"]
+    e.app.llm.steps = [{}, {}]
+    e.work()
+    assert e.g.mail(next(iter(e.g.drafts)))["Subject"] == "Bewerbung als Werkstudent" and "nicht belegt" not in e.wa.texts[-1]
+
+
 def test_unreadable_link_stops_instead_of_inventing(e):
     from stan.services.application import install
     install(e.app)

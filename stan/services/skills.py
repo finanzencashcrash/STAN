@@ -21,6 +21,7 @@ from datetime import datetime
 
 import jsonschema
 
+from ..agent.numbers import unsupported
 from ..util import BERLIN, atomic_write_text, iso
 
 log = logging.getLogger("stan.skills")
@@ -307,6 +308,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     now = datetime.now(BERLIN)
     system = SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {now.day}. {MONTHS[now.month - 1]} {now.year}"
     error = None
+    doubt: list[str] = []
     n = len(sk["steps"])
     for i, st in enumerate(sk["steps"], 1):
         uses = st.get("uses") or (["eingabe"] + ([f"schritt{i - 1}"] if i > 1 else []))
@@ -365,6 +367,15 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
             else:
                 comp = app.llm.chat(messages, max_tokens=cfg.step_tokens, priority="background", wait_s=WAIT_S)
                 out = (comp.text or "").strip()
+                seen = "\n".join(m["content"] for m in messages)
+                odd = unsupported(out, seen, long_ints=True)
+                if odd:  # erfundene Referenznummern, geschätzte Werte: einmal neu, was dann noch bleibt, wird gemeldet
+                    redo = messages + [{"role": "assistant", "content": out}, {"role": "user", "content":
+                                       f"Diese Zahlen stehen in keinen Daten: {', '.join(odd[:8])}. Gib das Ergebnis noch einmal "
+                                       "vollständig aus, ohne sie."}]
+                    comp = app.llm.chat(redo, max_tokens=cfg.step_tokens, priority="background", wait_s=WAIT_S)
+                    out = (comp.text or "").strip() or out
+                    doubt += [x for x in unsupported(out, seen, long_ints=True) if x not in doubt]
                 if not out:
                     raise SkillError("leere Antwort des Modells")
         except Exception as exc:
@@ -381,7 +392,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     doc_id = _archive(app, scope, sk, user_input, outputs, error)
     return {"skill": name, "title": sk["title"], "final": final, "outputs": outputs, "error": error,
             "files": ctx.files or [], "actions": ctx.actions or [], "approvals": ctx.pending_approvals or [], "document_id": doc_id,
-            "steps_total": n}
+            "steps_total": n, "doubt": doubt}
 
 
 def _archive(app, scope: str, sk: dict, user_input: str, outputs: list[dict], error: str | None) -> str | None:
@@ -428,6 +439,8 @@ def report(res: dict) -> str:
               and not (a.get("status") == "erledigt" and done and a.get("op") in ("create_file", "mail_draft"))]
     if writes:
         parts.append("Aktionen: " + action_line(writes))
+    if res.get("doubt"):
+        parts.append("Bitte prüfen, nicht belegt: " + ", ".join(res["doubt"][:8]))
     if res["error"]:
         parts.append(f"Fehler in {res['error']}. Erledigt bis dahin: {len(res['outputs'])} von {res['steps_total']} "
                      "Schritten. „verbessere den Skill“ oder Eingabe prüfen.")

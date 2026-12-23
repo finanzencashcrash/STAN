@@ -16,6 +16,20 @@ AD = re.compile(r"^\s*stellen(anzeige|ausschreibung)\b", re.I)
 WANTED = {"lebenslauf": r"lebenslauf|\bcv\b|curriculum", "regeln": r"bewerbungsautomat|bewerbungs-?(regeln|pipeline)",
           "stil": r"humanizer"}
 RULE = " Erfinde nichts: Angaben zur Person stammen nur aus dem Lebenslauf."
+SUBJECT = ("Gib nur eine Betreffzeile für die Bewerbung aus, ohne Anführungszeichen. Eine Referenznummer nur, wenn sie wörtlich "
+           "in der Auswertung steht.")
+DRAFT = ("Schreibe das Anschreiben (höchstens eine Seite, Sie-Form). Aufbau in dieser Reihenfolge: Absender aus dem Lebenslauf, Firma, "
+         "Ort und heutiges Datum, Betreff fett, Anrede, 3–4 Absätze, Gruß, Name. Halte dich an die Bewerbungsregeln, soweit sie "
+         "vorliegen. Fehlt eine Angabe, lass sie weg, keine Platzhalter." + RULE)
+FINAL = ("Prüfe den Entwurf gegen den Lebenslauf und streiche Unbelegtes. Überarbeite den Stil nach den Humanizer-Regeln, soweit sie "
+         "vorliegen. Gib nur das fertige Anschreiben aus, vollständig mit Absender, Firma, Datum und Betreff über der Anrede.")
+# Vorgaben der ersten Fassung: Nur wer sie nicht selbst geändert hat, bekommt beim Aktualisieren die neuen
+OLD_TEXTS = {
+    "Gib nur eine Betreffzeile für die Bewerbung aus, ohne Anführungszeichen.": SUBJECT,
+    "Schreibe das Anschreiben (höchstens eine Seite, Sie-Form, mit Anrede und Gruß). Halte dich an die Bewerbungsregeln, soweit "
+    "sie vorliegen." + RULE: DRAFT,
+    "Prüfe den Entwurf gegen den Lebenslauf und streiche Unbelegtes. Überarbeite den Stil nach den Humanizer-Regeln, soweit sie "
+    "vorliegen. Gib nur das fertige Anschreiben aus.": FINAL}
 
 
 def find_documents(app, scope: str = "owner") -> dict:
@@ -53,7 +67,7 @@ def upgrade(app) -> bool:
     cv = docs.get("lebenslauf")
     if not cv or (sk["steps"][5].get("bind") or {}) != {"subject": "schritt3", "body": "schritt5"}:
         return False
-    steps = [dict(s) for s in sk["steps"][:5]]
+    steps = [{**s, "instruction": OLD_TEXTS.get(s["instruction"], s["instruction"])} for s in sk["steps"][:5]]
     steps[4]["show"] = True
     sk = {**sk, "steps": steps + _delivery(cv), "documents": list(dict.fromkeys([*(sk.get("documents") or []), cv]))}
     return app.executor.run("skill.save", {"skill": {k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}},
@@ -73,14 +87,11 @@ def build(app, docs: dict) -> dict:
         {"title": "Abgleich", "uses": ["schritt1", cv],
          "instruction": "Liste die 4 stärksten belegten Passungen und ehrlich die Lücken." + RULE},
         {"title": "Betreff", "uses": ["schritt1"],
-         "instruction": "Gib nur eine Betreffzeile für die Bewerbung aus, ohne Anführungszeichen."},
+         "instruction": SUBJECT},
         {"title": "Entwurf", "uses": ["schritt1", "schritt2", cv, *rules],
-         "instruction": "Schreibe das Anschreiben (höchstens eine Seite, Sie-Form). Aufbau: Absender aus dem Lebenslauf, Firma, "
-                        "Ort und heutiges Datum, Betreff fett, Anrede, 3–4 Absätze, Gruß, Name. Halte dich an "
-                        "die Bewerbungsregeln, soweit sie vorliegen. Fehlt eine Angabe, lass sie weg, keine Platzhalter." + RULE},
+         "instruction": DRAFT},
         {"title": "Anschreiben", "uses": ["schritt4", cv, *style], "show": True,
-         "instruction": "Prüfe den Entwurf gegen den Lebenslauf und streiche Unbelegtes. Überarbeite den Stil nach den "
-                        "Humanizer-Regeln, soweit sie vorliegen. Gib nur das fertige Anschreiben aus."},
+         "instruction": FINAL},
         *_delivery(cv),
     ]
     return {"name": NAME, "title": TITLE, "goal": "Aus einer Stellenanzeige ein belegtes "
