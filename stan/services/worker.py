@@ -13,7 +13,7 @@ import logging
 import threading
 from datetime import datetime
 
-from ..llm.client import LLMError, LLMUnavailable
+from ..llm.client import LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, iso
 
@@ -51,6 +51,9 @@ class Worker:
     def tick(self) -> None:
         app = self.app
         app.outbox.process()
+        if not getattr(self, "_revived", False):
+            self._revived = True
+            self.app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
         self.schedule()
         if not app.stop.active():
             self.scan_inbox()
@@ -151,6 +154,9 @@ class Worker:
                 app.ledger.finish(lease, "blocked", error=f"unbekannte Task-Art {task.kind}")
         except LeaseLost:
             log.warning("Lease verloren für %s – Ergebnis verworfen", task.task_id)
+        except LLMBusy:
+            # nur belegt: ohne Fehlversuch-Grenze später erneut, nie „blockiert“
+            app.ledger.finish(lease, "retry_wait", error="wartet, bis das Modell frei ist", retry_after_s=180)
         except (LLMUnavailable, LLMError) as exc:
             status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
             app.ledger.finish(lease, status, error=str(exc), retry_after_s=120 * task.attempts)

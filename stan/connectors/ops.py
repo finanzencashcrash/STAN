@@ -10,6 +10,7 @@ Stufen (google.stage): read_only < drafts < confirmed_writes.
 
 from __future__ import annotations
 
+import re
 from contextvars import ContextVar
 
 import httpx
@@ -48,9 +49,23 @@ def _call(fn, *a, **kw):
         raise OperationError(str(exc)) from exc
 
 
+_NOTES = re.compile(r"KEIN_ENTWURF|\[[^\]\n]{0,80}(prüf|einfüg|name|datum|ergänz|todo)[^\]\n]{0,80}\]|\bTODO\b|BITTE PRÜFEN|"
+                    r"\b(vorher|erst|noch)\b.{0,40}\b(mit \w+ )?(prüfen|abklären|klären)\b|^\s*(notiz|hinweis|gedanken?|"
+                    r"anmerkung)\s*:", re.I | re.M)
+
+
+def draft_problem(body: str) -> str | None:
+    """Interne Notizen oder Platzhalter im Mailtext -> so darf kein Entwurf entstehen."""
+    m = _NOTES.search(body or "")
+    return f"enthält eine interne Notiz oder einen Platzhalter: „{m.group(0).strip()[:60]}“" if m else None
+
+
 # ---------------- Mail ----------------
 def _draft(app, a, scope):
     _need(app, "drafts")
+    bad = draft_problem(a.get("body", ""))
+    if bad:
+        raise OperationError(f"Entwurf {bad}. Schreibe nur die fertige Mail; offene Fragen an den Owner im Chat stellen.")
     info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a["body"], a.get("reply_to"), a.get("cc"))
     return OpResult({"entwurf": info["handle"], "an": info["to"], "betreff": info["subject"]},
                     target_ref=f"gmail:draft:{info['handle']}")

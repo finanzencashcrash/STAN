@@ -60,7 +60,9 @@ def open_loops(app, horizon_days: int = 14) -> dict:
         if m.get("status") in ("needs_review", "failed"):
             out["dokumente_prüfen"].append(app.documents.catalog_line(m))
     for t in app.ledger.list("blocked", 20) + app.ledger.list("outcome_unknown", 20):
-        out["blockiert"].append(f"{t.kind} ({t.task_id}): {t.last_error or t.status}")
+        label = {"compile_document": "Dokument aufbereiten", "make_cards": "Lernkarten erstellen", "mail_triage": "Mail einordnen",
+                 "research": "Recherche", "check_run": "Prüfaufgabe"}.get(t.kind, t.kind)
+        out["blockiert"].append(f"{label} hängt: {(t.last_error or t.status)[:80]} (sag „hol das nach“ oder „verwirf das“)")
     return out
 
 

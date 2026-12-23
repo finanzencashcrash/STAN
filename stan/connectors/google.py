@@ -374,6 +374,27 @@ class Google:
         info["attachments"] = atts
         return info
 
+    def attachment_text(self, info: dict, limit: int = 6000) -> str:
+        """Text aus den Anhängen (PDF, Word, Excel, Text) – nur zum Lesen, nichts wird abgelegt."""
+        from ..documents.parsers import parse
+        out = []
+        atts = info.get("attachments") or []
+        share = limit // max(1, min(3, len(atts)))
+        for a in atts[:3]:
+            name = a["filename"]
+            try:
+                if a.get("size", 0) > 10 * 1024 * 1024:
+                    raise ValueError("zu groß")
+                p = parse(self.attachment(info["handle"], a["attachment_id"]), name)
+                text = "\n".join(s.text for s in p.segments)
+                for t in p.tables:
+                    text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:30]])
+                text = text.strip()
+                out.append(f"<anhang name=\"{name}\">\n{text[:share] or '(kein Text lesbar, evtl. Scan)'}\n</anhang>")
+            except Exception as exc:
+                out.append(f"<anhang name=\"{name}\">(nicht lesbar: {exc.__class__.__name__})</anhang>")
+        return "\n".join(out)
+
     def attachment(self, handle: str, attachment_id: str) -> bytes:
         mid, _ = self.resolve(handle, "mail")
         d = self._req("GET", f"{GMAIL}/messages/{mid}/attachments/{attachment_id}")

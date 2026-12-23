@@ -32,6 +32,10 @@ class LLMUnavailable(LLMError):
     pass
 
 
+class LLMBusy(LLMError):
+    """Modell rechnet gerade für jemand anderen – kein Fehler, später erneut."""
+
+
 @dataclass
 class Completion:
     text: str
@@ -97,7 +101,7 @@ class LLMClient:
         timeout = self.cfg.request_timeout_s
         acquired = self._gen_lock.acquire(timeout=timeout if priority == "interactive" else 5)
         if not acquired:
-            raise LLMError("Sprachmodell ist belegt")
+            raise LLMBusy("Sprachmodell ist belegt")
         t0 = time.monotonic()
         try:
             if on_token is None:

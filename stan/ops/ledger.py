@@ -146,6 +146,23 @@ class Ledger:
             c.execute("UPDATE tasks SET status=?, last_error=COALESCE(?, last_error), updated_at=? WHERE task_id=?",
                       (status, error, iso(), task_id))
 
+    def revive_busy(self) -> int:
+        with self.db.tx() as c:
+            return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? "
+                             "WHERE status='blocked' AND last_error LIKE '%belegt%'", (iso(),)).rowcount
+
+    def resolve_blocked(self, action: str) -> list[str]:
+        """Alle blockierten Aufgaben nachholen (retry) oder verwerfen (discard). Liefert ihre Arten."""
+        with self.db.tx() as c:
+            rows = c.execute("SELECT task_id, kind FROM tasks WHERE status='blocked'").fetchall()
+            for r in rows:
+                if action == "retry":
+                    c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? WHERE task_id=?",
+                              (iso(), r["task_id"]))
+                else:
+                    c.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE task_id=?", (iso(), r["task_id"]))
+        return [r["kind"] for r in rows]
+
     def release_approved(self, approval_id: str) -> None:
         """Nach Owner-Freigabe wartende Task wieder bereitstellen."""
         with self.db.tx() as c:

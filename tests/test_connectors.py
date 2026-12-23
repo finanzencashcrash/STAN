@@ -585,3 +585,34 @@ def test_delete_request_is_never_turned_into_a_change(gapp):
     gapp.llm.answers = ["Bitte bestätigen."]
     rep = gapp.agent.handle(conv, "Termin um 23 Uhr Test löschen")
     assert [a.payload["operation"] for a in rep.approvals] == ["calendar.delete"]
+
+
+def test_mail_draft_reads_attachment_and_never_contains_notes(gapp):
+    from stan.connectors.ops import draft_problem
+    from stan.services.mailwatch import triage
+    assert draft_problem("Hallo, erst vorher mit Timon prüfen") and draft_problem("Termin am [Datum einfügen]")
+    assert not draft_problem("Guten Tag,\nich prüfe die Unterlagen und melde mich.\nViele Grüße\nTimon")
+    g = gapp.fake_google
+    g.add_mail("a1", "HR <hr@firma.de>", "Vertrag", "Bitte Anhang prüfen und antworten.")
+    gapp.google.mail_list()
+    r = gapp.executor.run("mail.draft", {"reply_to": "M1", "body": "Erst vorher mit Timon prüfen"}, role="system")
+    assert r.status == "failed" and not g.drafts
+    gapp.llm.steps = [{"kategorie": "arbeit", "wichtig": True, "antwort_noetig": True, "zusammenfassung": "Vertrag prüfen.",
+                       "frist": "", "termin_titel": "", "termin_datum": "", "termin_start": "", "termin_ende": "", "termin_ort": ""}]
+    gapp.llm.answers = ["KEIN_ENTWURF: Ob du den Vertrag annimmst."]
+    gapp.channels.notify_owner = lambda *a, **k: True
+    res = triage(gapp, "M1")
+    assert "entwurf" not in res and not g.drafts
+    assert "<anhang name=\"anhang.pdf\">" in gapp.llm.calls[-1][1][-1]["content"]
+
+
+def test_busy_model_never_blocks_and_old_blocks_are_revived(app):
+    from stan.agent.tools import TurnContext, run_tool
+    tid = app.ledger.add("compile_document", {"document_id": "D1"})
+    with app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='blocked', last_error='Sprachmodell ist belegt' WHERE task_id=?", (tid,))
+    assert app.ledger.revive_busy() == 1 and app.ledger.list("ready")
+    with app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='blocked', last_error='kaputt' WHERE task_id=?", (tid,))
+    ctx = TurnContext(app, None, "owner", "runtime")
+    assert "erledigt" in run_tool(ctx, "background_tasks", {"was": "verwerfen"}) and not app.ledger.list("blocked")
