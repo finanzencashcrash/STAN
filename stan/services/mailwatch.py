@@ -90,7 +90,7 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     today = datetime.now(BERLIN).strftime("%A, %d.%m.%Y")
     t = app.llm.json([{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today)},
                       {"role": "user", "content": _mail_block(info)}], TRIAGE_SCHEMA, max_tokens=400,
-                     priority="background")
+                     priority="background", wait_s=300)
     result.update(kategorie=t["kategorie"], wichtig=t["wichtig"], antwort_noetig=t["antwort_noetig"],
                   zusammenfassung=t["zusammenfassung"])
     g.ref("mail", info["id"], {"from": info["from"], "subject": info["subject"], "kategorie": t["kategorie"],
@@ -105,12 +105,12 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
             ident.get("status") in ("confirmed", "partial") else ""
         msgs = [{"role": "system", "content": DRAFT_SYSTEM.format(owner=owner, first=owner.split()[0], style=style)},
                 {"role": "user", "content": _mail_block(info)}]
-        body = app.llm.chat(msgs, max_tokens=600, priority="background").text.strip()
+        body = app.llm.chat(msgs, max_tokens=600, priority="background", wait_s=300).text.strip()
         problem = draft_problem(body)
         if problem and not body.startswith("KEIN_ENTWURF"):  # ein zweiter Versuch ohne Notizen
             msgs += [{"role": "assistant", "content": body},
                      {"role": "user", "content": f"Nicht versendbar ({problem}). Nur die fertige Mail oder KEIN_ENTWURF: …"}]
-            body = app.llm.chat(msgs, max_tokens=600, priority="background").text.strip()
+            body = app.llm.chat(msgs, max_tokens=600, priority="background", wait_s=300).text.strip()
             problem = draft_problem(body)
         if body.startswith("KEIN_ENTWURF"):
             lines.append("Kein Entwurf, erst brauche ich von dir: " + body.split(":", 1)[-1].strip()[:400])
@@ -138,7 +138,7 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
         if res.status == "approval_required":
             result["termin_code"] = res.approval.short_code
             lines.append(f"Termin erkannt: {res.approval.summary.removeprefix('Termin eintragen: ')}\n"
-                         f"Eintragen: „ok {res.approval.short_code}“ (15 Min gültig)")
+                         f"Eintragen: „ok {res.approval.short_code}“ (gültig bis {res.approval.until()})")
     elif t["frist"]:
         app.executor.run("active.add", {"section": "Deadlines", "text": f"{info['subject'][:100]} (Mail {handle}) "
                                         f"{t['frist']}"}, role="runtime", task_id=task_id)

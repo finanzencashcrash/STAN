@@ -1,4 +1,4 @@
-"""Fertiger Ablauf „bewerbung“: Stellenanzeige -> Anschreiben -> Gmail-Entwurf.
+"""Fertiger Ablauf „bewerbung“: Stellenanzeige -> Anschreiben als PDF -> Gmail-Entwurf mit PDF und Lebenslauf im Anhang.
 
 Wird fest angelegt statt vom Modell zusammengebaut (kleine Modelle scheitern an langen Abläufen). Nutzt die
 vorhandenen Dokumente Lebenslauf, Bewerbungsautomatisierung und Humanizer. Danach normal änderbar (Skill).
@@ -28,6 +28,41 @@ def find_documents(app, scope: str = "owner") -> dict:
     return found
 
 
+def _delivery(cv: str) -> list[dict]:
+    """Anschreiben als PDF, kurze Begleitmail, Gmail-Entwurf mit PDF und Lebenslauf im Anhang."""
+    return [
+        {"title": "PDF", "tool": "create_file", "uses": ["schritt1"],
+         "bind": {"content": "schritt5", "format": "=pdf", "filename": "=Anschreiben"},
+         "instruction": "Anschreiben als PDF ablegen."},
+        {"title": "Begleitmail", "uses": ["schritt1", "schritt5"],
+         "instruction": "Schreibe die kurze Begleitmail zur Bewerbung (3–4 Sätze, Sie-Form, gleiche Anrede und gleicher Name wie im "
+                        "Anschreiben): Bewerbung um welche Stelle, Unterlagen im Anhang, Freude über Rückmeldung. Kein Betreff, keine "
+                        "Platzhalter, nur der Mailtext."},
+        {"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"],
+         "bind": {"subject": "schritt3", "body": "schritt7", "attachments": f"schritt6,{cv}"},
+         "instruction": "Fülle 'to' nur aus, wenn in Schritt 1 eine Bewerbungs-Mailadresse steht. Sonst leeres Objekt."},
+    ]
+
+
+def upgrade(app) -> bool:
+    """Früher angelegten Ablauf (ohne PDF und Anhänge) ergänzen. Eigene Änderungen an den ersten fünf Schritten bleiben."""
+    sk = app.skills.get(NAME) if app.cfg.skills.enabled else None
+    if not sk or sk.get("kind") == "anleitung" or [s["title"] for s in sk["steps"]] != OLD_TITLES:
+        return False
+    docs = find_documents(app)
+    cv = docs.get("lebenslauf")
+    if not cv or (sk["steps"][5].get("bind") or {}) != {"subject": "schritt3", "body": "schritt5"}:
+        return False
+    steps = [dict(s) for s in sk["steps"][:5]]
+    steps[4]["show"] = True
+    sk = {**sk, "steps": steps + _delivery(cv), "documents": list(dict.fromkeys([*(sk.get("documents") or []), cv]))}
+    return app.executor.run("skill.save", {"skill": {k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}},
+                            role="owner").ok
+
+
+OLD_TITLES = ["Anzeige auswerten", "Abgleich", "Betreff", "Entwurf", "Anschreiben", "Gmail-Entwurf"]
+
+
 def build(app, docs: dict) -> dict:
     cv = docs["lebenslauf"]
     rules = [docs["regeln"]] if "regeln" in docs else []
@@ -40,16 +75,16 @@ def build(app, docs: dict) -> dict:
         {"title": "Betreff", "uses": ["schritt1"],
          "instruction": "Gib nur eine Betreffzeile für die Bewerbung aus, ohne Anführungszeichen."},
         {"title": "Entwurf", "uses": ["schritt1", "schritt2", cv, *rules],
-         "instruction": "Schreibe das Anschreiben (höchstens eine Seite, Sie-Form, mit Anrede und Gruß). Halte dich an "
-                        "die Bewerbungsregeln, soweit sie vorliegen." + RULE},
-        {"title": "Anschreiben", "uses": ["schritt4", cv, *style],
+         "instruction": "Schreibe das Anschreiben (höchstens eine Seite, Sie-Form). Aufbau: Absender aus dem Lebenslauf, Firma, "
+                        "Ort und heutiges Datum, Betreff fett, Anrede, 3–4 Absätze, Gruß, Name. Halte dich an "
+                        "die Bewerbungsregeln, soweit sie vorliegen. Fehlt eine Angabe, lass sie weg, keine Platzhalter." + RULE},
+        {"title": "Anschreiben", "uses": ["schritt4", cv, *style], "show": True,
          "instruction": "Prüfe den Entwurf gegen den Lebenslauf und streiche Unbelegtes. Überarbeite den Stil nach den "
                         "Humanizer-Regeln, soweit sie vorliegen. Gib nur das fertige Anschreiben aus."},
-        {"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"], "bind": {"subject": "schritt3", "body": "schritt5"},
-         "instruction": "Fülle nur 'to' aus, und nur wenn in Schritt 1 eine Bewerbungs-Mailadresse steht. Kein reply_to."},
+        *_delivery(cv),
     ]
     return {"name": NAME, "title": TITLE, "goal": "Aus einer Stellenanzeige ein belegtes "
-            "Anschreiben erstellen und als Entwurf in Gmail ablegen.", "input": "Text oder Link der Stellenanzeige",
+            "Anschreiben als PDF erstellen und mit Lebenslauf als Entwurf in Gmail ablegen.", "input": "Text oder Link der Stellenanzeige",
             "trigger": ["stellenanzeige", "stellenausschreibung"], "documents": list(dict.fromkeys([cv, *rules, *style])),
             "steps": steps}
 
@@ -65,7 +100,7 @@ def install(app) -> str:
     missing = [n for n, k in (("Bewerbungsregeln", "regeln"), ("Humanizer", "stil")) if k not in docs]
     return (f"Angelegt: Ablauf „bewerbung“ (nutzt {used})." + (f" Nicht gefunden: {', '.join(missing)}." if missing else "")
             + "\nSchick mir eine Nachricht, die mit „Stellenanzeige:“ beginnt, dahinter der Text oder Link. Du bekommst das "
-            "Anschreiben, und in Gmail liegt ein Entwurf. Gesendet wird nichts. /skill bewerbung zeigt die Schritte.")
+            "Anschreiben als PDF, und in Gmail liegt ein Entwurf mit Anschreiben und Lebenslauf im Anhang. Gesendet wird nichts. /skill bewerbung zeigt die Schritte.")
 
 
 # ---------------- Stellenanzeige im Chat ----------------

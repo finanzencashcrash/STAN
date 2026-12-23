@@ -18,14 +18,14 @@ den Betrieb beschreibt [`docs/BETRIEB.md`](docs/BETRIEB.md).
 | Riesige Prompts (alle Tools, alle Skills, ganze Dateien) | Ein deterministischer **Router** wählt pro Nachricht eine Klasse aus und gibt dem Modell nur 2–5 passende Tools. Smalltalk geht ganz ohne Tools in einem einzigen Aufruf. Verlauf und Tool-Ergebnisse haben feste Token-Budgets, ältere Teile werden zusammengefasst. |
 | Endlosschleifen und Abbrüche an „dummen Limits“ | Jeder Schritt ist **grammatikbeschränktes JSON** (`response_format: json_schema`) und wird zusätzlich validiert. Wiederholte Tool-Aufrufe werden erkannt. Nach `max_steps` oder dem Zeitbudget wird eine Antwort erzwungen, statt abzubrechen. Thinking ist aus. |
 | Excel und Notenübersicht vermischt, Noten nicht gefunden | Jedes Dokument bekommt eine **kurze ID** (D1, D2 …), jede Tabelle eine eigene Datenbanktabelle (T1, T2 …). Ein **Working Set** pro Gespräch legt fest, über welche Dokumente gerade gesprochen wird: zuletzt hochgeladen > ausdrücklich genannt > Name/Alias passt. Tools nehmen nur echte IDs an (Enums im Schema). Zahlen aus Tabellen kommen per SQL, nicht aus dem Gedächtnis des Modells. Neue Versionen ersetzen alte sichtbar (`supersedes`). |
-| Modell darf alles | Jede Änderung läuft über den **Executor**: Schema-Prüfung, Rolle, Freigabe, Audit-Kette, Absicht vor der Änderung, Abgleich nach einem Absturz. Nach außen sichtbare Aktionen (Nachrichten senden, Tabellen ändern) brauchen immer eine Freigabe per Code (`ok K7P2Q`). |
+| Modell darf alles | Jede Änderung läuft über den **Executor**: Schema-Prüfung, Rolle, Freigabe, Audit-Kette, Absicht vor der Änderung, Abgleich nach einem Absturz. Nach außen sichtbare Aktionen (Nachrichten senden, Tabellen ändern) brauchen immer eine Freigabe („ja“ oder `ok K7P2Q`). |
 
 ## Schnellstart (Ubuntu)
 
 Voraussetzungen:
 
 ```bash
-sudo apt install -y git python3-venv python3-pip nodejs npm tesseract-ocr tesseract-ocr-deu borgbackup build-essential cmake
+sudo apt install -y git python3-venv python3-pip nodejs npm borgbackup build-essential cmake
 ```
 
 Herunterladen und installieren:
@@ -68,11 +68,13 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 - **Suche:** SQLite FTS5 + exakte Zahlensuche + optional Embeddings, zusammengeführt mit RRF. Jederzeit neu aufbaubar.
 - **Gedächtnis:** Identität (nur bestätigte Teile kommen in den Prompt), Ontologie, aktiver Kontext, Projekte, Ereignisse (append-only), Entscheidungen, Knowledge mit Revisionen, Kontakte.
 - **Rechnen:** deterministisch mit Decimal: NPV, IRR, Annuität, Zinseszins, Positionsgröße, gewichteter Schnitt, Prozent, sichere Ausdrücke, Was-wäre-wenn mit Szenarien und Sensitivität.
-- **Governance:** Freigaben (Revision, Payload-Hash, 15 min TTL, Kurzcode, nur Owner-Kanäle, einmalig einlösbar), Audit als Hash-Kette (SQLite + JSONL), Leases mit Fencing-Tokens, Outbox, STOP-Schalter, Abgleich nach Neustart.
+- **Governance:** Freigaben (Revision, Payload-Hash, 60 min gültig, aus dem Hintergrund 24 h, Kurzcode, nur Owner-Kanäle, einmalig einlösbar), Audit als Hash-Kette (SQLite + JSONL), Leases mit Fencing-Tokens, Outbox, STOP-Schalter, Abgleich nach Neustart.
 - **Hintergrund:** Inbox-Ordner, Knowledge-Kompilierung mit Zahlenprüfung, Open-Loop-Briefing, Monatsreflexion, Änderungsradar für neue Dokumentversionen, Ressourcen-Admission (RAM/Last), Backup mit Borg und Restore-Test.
 - **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen nur mit Freigabe, Vorschau in Europe/Berlin mit MEZ/MESZ. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
 - **Lernen:** Lernkarten aus deinen Skripten, jede mit Fundstelle. Antworten mit unbelegten Zahlen werden verworfen. Geführte Abfrage per WhatsApp: STAN fragt, bewertet deine Antwort und zeigt die Musterlösung. Wiederholungen nach festem Plan (wie Karteikarten-Apps), Export als TSV.
 - **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
+- **Dateien erstellen:** Briefe, Berichte und Tabellen als PDF, Word, Excel oder CSV, direkt in den Chat oder als Mail-Anhang.
+- **Skills lernen:** Anleitungen (`SKILL.md`) aus GitHub übernehmen oder selbst schreiben, nach deinem „ja“ dauerhaft nutzbar. Fremder Code wird nie ausgeführt.
 - **Assistenz im Chat:** Erinnerungen mit Wiederholung („werktags um 7:30 …“), Wochenplan sonntags und per `/woche`, Suche im gesamten Chatverlauf, Hintergrundrecherche mit Quellenbericht als Dokument, schnelle Folgenachrichten werden zusammengefasst, Zitat-Antworten verstehen den Bezug („ok“ auf eine Freigabe genügt), Zwischenmeldung bei langen Antworten.
 - **Sprache und Bilder (optional, lokal):** Sprachnachrichten werden transkribiert und wie Text behandelt, Antwort auf Wunsch als Sprachnachricht (Piper). Fotos beschreibt ein zweiter llama-server mit Vision-Modell.
 - **Handy-Push:** ntfy mit neutralem Text auf dem Sperrbildschirm („Freigabe erforderlich“, „Termin in Kürze“). Inhalte gibt es nur in WhatsApp oder der Web-UI.

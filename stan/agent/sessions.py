@@ -61,7 +61,7 @@ class Conversation:
     state: dict = field(default_factory=dict)
 
     def slot(self, n_slots: int) -> int:
-        return zlib.crc32(self.conv_id.encode()) % max(1, n_slots)
+        return zlib.crc32(self.conv_id.encode()) % max(1, n_slots - 1)  # letzter Slot: Hintergrundarbeit
 
 
 class SessionStore:

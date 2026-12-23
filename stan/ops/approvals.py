@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import json
 import secrets
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..util import iso, new_id, payload_hash, utcnow
 from .db import Database
 
 OWNER_CHANNELS = {"web_session", "whatsapp_owner", "cli_local"}
-DEFAULT_TTL_MIN = 15
+DEFAULT_TTL_MIN = 60
+# Vorschläge aus dem Hintergrund (Terminvorschlag aus einer Mail) liest der Owner oft erst Stunden später
+UNATTENDED_TTL_MIN = 24 * 60
+UNATTENDED: ContextVar[bool] = ContextVar("stan_unattended", default=False)
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -41,6 +45,12 @@ class Approval:
     decision: str
     expires_at: str
     consumed_by_execution_id: str | None
+
+    def until(self) -> str:
+        """Ablauf als Ortszeit für die Nachricht an den Owner."""
+        from ..util import BERLIN
+        t = datetime.fromisoformat(self.expires_at.replace("Z", "+00:00")).astimezone(BERLIN)
+        return t.strftime("%H:%M Uhr" if t.date() == datetime.now(BERLIN).date() else "%d.%m. %H:%M Uhr")
 
     @classmethod
     def from_row(cls, r) -> "Approval":
@@ -87,7 +97,7 @@ class Approvals:
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (approval_id, action_id, revision, operation, summary, preview,
                  json.dumps(payload, ensure_ascii=False), ph, target_state_sha256, scope, code,
-                 iso(now), iso(now + self.ttl)))
+                 iso(now), iso(now + (timedelta(minutes=UNATTENDED_TTL_MIN) if UNATTENDED.get() else self.ttl))))
             row = c.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
         if self.audit:
             self.audit.write(actor_role="system", operation="approval.request", scope=scope, status="ok",

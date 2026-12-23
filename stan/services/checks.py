@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 
 import jsonschema
 
+from ..llm.client import LLMBusy
 from ..util import BERLIN, iso, sha256_bytes
 
 log = logging.getLogger("stan.checks")
@@ -255,19 +256,21 @@ def available_tools(app) -> list[str]:
     return names
 
 
-def run_check(app, check: dict, heartbeat=None) -> dict:
+def run_check(app, check: dict, heartbeat=None, guide: str = "") -> dict:
     """Ein Lauf. Ergebnis: {relevant, text, suggest, actions, error}. Modellfehler werden durchgereicht."""
+    from ..agent.broker import facts_block, open_items_block, tools_block
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.checks
-    ctx = TurnContext(app, None, "owner", "runtime", app.cfg.agent.tool_result_tokens, touched_docs=[])
+    ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[])
     names = available_tools(app)
     now = datetime.now(BERLIN)
     last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{check['last_result'][:1200]}" \
         if check.get("last_ts") and check.get("last_result") else ""
     messages = [{"role": "system", "content": SYSTEM.format(owner=app.cfg.owner_name)},
                 {"role": "user", "content": f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}\nAuftrag „{check['title']}“:\n"
-                                            f"{check['instruction']}{last}"}]
+                                            f"{check['instruction']}{last}"
+                                            + "".join(f"\n\n{x}" for x in (facts_block(app), open_items_block(app), guide) if x)}]
     tainted = False
     used: dict[str, int] = {}
     seen: set[str] = set()
@@ -281,9 +284,9 @@ def run_check(app, check: dict, heartbeat=None) -> dict:
             {"type": "object", "additionalProperties": False, "required": ["action", "args"],
              "properties": {"action": {"const": n}, "args": TOOLS[n].schema(ctx)}} for n in usable]
         schema = {"oneOf": variants}
-        tools_text = "\n".join(f"- {n}: {TOOLS[n].description}" for n in usable) or "(keine – jetzt berichten)"
+        tools_text = tools_block([TOOLS[n] for n in usable], ctx) or "(keine – jetzt berichten)"
         ask = messages + [{"role": "user", "content": f"Werkzeuge:\n{tools_text}\n\nNächster Schritt als JSON."}]
-        d = app.llm.json(ask, schema, slot=slot, max_tokens=900, priority="background")
+        d = app.llm.json(ask, schema, slot=slot, max_tokens=900, priority="background", wait_s=900)
         try:
             jsonschema.validate(d, schema)
         except jsonschema.ValidationError as exc:
@@ -340,6 +343,7 @@ def _hash(text: str) -> str:
 
 def execute(app, check_id: int, manual: bool = False, heartbeat=None) -> str | None:
     """Lauf ausführen, speichern, melden. Fehler zählen; nach dem dritten in Folge eine Meldung."""
+    guide = ""
     c = app.checks.get(check_id)
     if not c or (c["status"] != "active" and not manual):
         return None
@@ -348,12 +352,17 @@ def execute(app, check_id: int, manual: bool = False, heartbeat=None) -> str | N
         if not sk:
             app.checks.record(c["id"], "Skill fehlt", error=True)
             return f"Prüfung „{c['title']}“: Skill {c['skill']} gibt es nicht mehr."
-        app.ledger.add("skill_run", {"name": c["skill"], "input": c["instruction"], "documents": [], "conv_id": c["conv_id"]},
-                       priority=4, max_attempts=1)
-        app.checks.record(c["id"], f"Skill {c['skill']} gestartet")
-        return None
+        if sk.get("kind") != "anleitung":
+            app.ledger.add("skill_run", {"name": c["skill"], "input": c["instruction"], "documents": [], "conv_id": c["conv_id"]},
+                           priority=4, max_attempts=1)
+            app.checks.record(c["id"], f"Skill {c['skill']} gestartet")
+            return None
+        from .learn import part_text
+        guide = part_text(sk, 1, None, 8000)
     try:
-        res = run_check(app, c, heartbeat=heartbeat)
+        res = run_check(app, c, heartbeat=heartbeat, guide=guide)
+    except LLMBusy:
+        raise  # Modell belegt ist kein Fehler der Prüfung: später erneut
     except Exception as exc:
         app.checks.record(c["id"], f"Fehler: {exc}", error=True)
         if c["fails"] + 1 == 3 or manual:

@@ -28,14 +28,13 @@ def startup(app, wait_s: float = 120) -> dict:
             return {"bereit": False}
         time.sleep(3)
     out = {"geladen": [], "vorgewärmt": []}
-    from ..agent import broker
     owner = SimpleNamespace(role="owner", scope="owner")
-    system = broker.system_prompt(app, owner)
+    system = app.agent.static_prompt(owner)  # samt Werkzeugliste, sonst zahlt die erste Nachricht das Einlesen doch
     for slot in range(max(1, cfg.slots)):
         if cfg.persist_slots and app.llm.slot_action(slot, "restore", slot_file(slot)):
             out["geladen"].append(slot)
             continue
-        if cfg.warmup:
+        if cfg.warmup and slot < max(1, cfg.slots - 1):  # der letzte Slot gehört der Hintergrundarbeit
             try:
                 app.llm.chat([{"role": "system", "content": system}, {"role": "user", "content": "."}],
                              slot=slot, max_tokens=1, priority="background")

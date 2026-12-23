@@ -28,6 +28,26 @@ class LLMError(Exception):
     pass
 
 
+def grammar_schema(node):
+    """Schema so umschreiben, dass llama.cpp daraus eine vollständige Grammatik baut: der Server kennt \\d in Mustern nicht
+    und verlangt Anker – sonst lässt er an der Stelle stillschweigend beliebigen Text zu (falsche Datums- und Zeitformate)."""
+    if isinstance(node, list):
+        return [grammar_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: grammar_schema(v) for k, v in node.items()}
+    pat = node.get("pattern")
+    if isinstance(pat, str):
+        pat = re.sub(r"\[([^\]]*)\\d([^\]]*)\]", r"[\g<1>0-9\g<2>]", pat).replace(r"\d", "[0-9]")
+        out["pattern"] = ("" if pat.startswith("^") else "^.*") + pat + ("" if pat.endswith("$") else ".*$")
+    return out
+
+
+def background_slot(slots: int) -> int:
+    """Letzter Slot gehört der Hintergrundarbeit (Skills, Prüfungen, Mails), die übrigen den Gesprächen."""
+    return max(0, slots - 1)
+
+
 class LLMUnavailable(LLMError):
     pass
 
@@ -58,6 +78,8 @@ class LLMClient:
     def __init__(self, cfg: LLMConfig):
         self.cfg = cfg
         self._gen_lock = threading.Lock()  # ein generativer Job gleichzeitig
+        self._count_lock = threading.Lock()
+        self._waiting = 0  # wartende Chat-Anfragen: Hintergrundjobs lassen ihnen den Vortritt
         self._http = httpx.Client(base_url=cfg.base_url, timeout=httpx.Timeout(cfg.request_timeout_s, connect=5.0))
         self.last: Completion | None = None
         self.history: list[dict] = []  # letzte Messwerte fürs Cockpit
@@ -80,7 +102,9 @@ class LLMClient:
     def chat(self, messages: list[dict], *, slot: int | None = None, max_tokens: int | None = None,
              temperature: float | None = None, json_schema: dict | None = None,
              on_token: Callable[[str], None] | None = None, stop: list[str] | None = None,
-             priority: str = "interactive") -> Completion:
+             priority: str = "interactive", wait_s: float | None = None) -> Completion:
+        if slot is None and priority != "interactive":
+            slot = background_slot(self.cfg.slots)  # sonst verdrängt Hintergrundarbeit den Prompt-Cache des Chats
         body: dict = {
             "model": self.cfg.model_id,
             "messages": messages,
@@ -96,10 +120,18 @@ class LLMClient:
         if self.cfg.disable_thinking:
             body["chat_template_kwargs"] = {"enable_thinking": False}
         if json_schema is not None:
-            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": json_schema}}
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
             body["temperature"] = min(body["temperature"], 0.2)
-        timeout = self.cfg.request_timeout_s
-        acquired = self._gen_lock.acquire(timeout=timeout if priority == "interactive" else 5)
+        if priority == "interactive":
+            with self._count_lock:
+                self._waiting += 1
+            try:
+                acquired = self._gen_lock.acquire(timeout=self.cfg.request_timeout_s)
+            finally:
+                with self._count_lock:
+                    self._waiting -= 1
+        else:
+            acquired = self._acquire_background(5 if wait_s is None else wait_s)
         if not acquired:
             raise LLMBusy("Sprachmodell ist belegt")
         t0 = time.monotonic()
@@ -132,6 +164,15 @@ class LLMClient:
             return False
         finally:
             self._gen_lock.release()
+
+    def _acquire_background(self, wait_s: float) -> bool:
+        end = time.monotonic() + wait_s
+        while True:
+            if not self._waiting and self._gen_lock.acquire(timeout=0.2):
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
 
     def busy(self) -> bool:
         return self._gen_lock.locked()
@@ -191,9 +232,10 @@ class LLMClient:
         return self._completion("".join(parts), last, finish, t0)
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
-             priority: str = "interactive") -> dict:
+             priority: str = "interactive", wait_s: float | None = None) -> dict:
         """Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten)."""
-        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority)
+        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority,
+                         wait_s=wait_s)
         text = comp.text.strip()
         if text.startswith("```"):
             text = re.sub(r"^```\w*\n?|```$", "", text).strip()

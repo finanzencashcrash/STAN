@@ -131,7 +131,8 @@ def _split_markdown(text: str) -> list[Segment]:
             heading = m.group(2).strip()
             continue
         buf.append(line)
-        if sum(len(x) for x in buf) > 2400 and not line.strip():
+        size = sum(len(x) for x in buf)
+        if (size > 2400 and not line.strip()) or size > 4000:  # auch Texte ohne Leerzeilen teilen
             flush()
     flush()
     return segs
@@ -175,13 +176,16 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
     empty_pages = 0
     for i, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
-        if len(text) < 20:
-            empty_pages += 1
-            ocr = _ocr_page(page)
-            if ocr:
-                p.segments.append(Segment(f"page:{i}", ocr, "OCR"))
+        if len(text) < 20 or _is_scan(page, text):
+            seen = _ocr_page(page)
+            if seen and len(seen) > len(text):
+                p.segments.append(Segment(f"page:{i}", seen, "OCR"))
                 p.needs_review = True
-            continue
+                empty_pages += 1
+                continue
+            if len(text) < 20:
+                empty_pages += 1
+                continue
         # Tabellen der Seite zusätzlich strukturiert erfassen
         try:
             for t_i, tab in enumerate(page.find_tables().tables, start=1):
@@ -200,6 +204,17 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
     elif empty_pages:
         p.warnings.append(f"{empty_pages} Seite(n) ohne Textlayer")
     return p
+
+
+def _is_scan(page, text: str) -> bool:
+    """Seitengroßes Bild mit nur einer Kopf-/Fußzeile als Text: der eigentliche Inhalt steckt im Bild."""
+    if len(text) > 200:
+        return False
+    try:
+        area = abs(page.rect.width * page.rect.height) or 1
+        return any((b["bbox"][2] - b["bbox"][0]) * (b["bbox"][3] - b["bbox"][1]) > 0.5 * area for b in page.get_image_info())
+    except Exception:
+        return False
 
 
 def _ocr_page(page) -> str | None:
@@ -236,11 +251,25 @@ def parse_docx(data: bytes, filename: str) -> Parsed:
     p = Parsed("docx", "stan-docx", "1")
     t_count = 0
     body = root.find(f"{W}body")
-    for el in (body if body is not None else []):
+
+    def para(node) -> str:
+        """Text eines Absatzes mit Zeilenumbrüchen und Tabulatoren."""
+        return "".join("\n" if t.tag in (f"{W}br", f"{W}cr") else "\t" if t.tag == f"{W}tab" and not t.attrib else (t.text or "")
+                       for t in node.iter() if t.tag in (f"{W}t", f"{W}br", f"{W}cr", f"{W}tab")).strip()
+
+    def flat(nodes):  # Inhaltssteuerelemente (Vorlagen) auspacken
+        for n in nodes:
+            if n.tag == f"{W}sdt":
+                inner = n.find(f"{W}sdtContent")
+                yield from flat(inner if inner is not None else [])
+            else:
+                yield n
+
+    for el in flat(body if body is not None else []):
         if el.tag == f"{W}p":
             style = el.find(f"{W}pPr/{W}pStyle")
             sval = style.get(f"{W}val", "") if style is not None else ""
-            text = "".join(t.text or "" for t in el.iter(f"{W}t")).strip()
+            text = para(el)
             if not text:
                 md_lines.append("")
                 continue
@@ -256,10 +285,19 @@ def parse_docx(data: bytes, filename: str) -> Parsed:
             t_count += 1
             rows = []
             for tr in el.iter(f"{W}tr"):
-                rows.append(["".join(t.text or "" for t in tc.iter(f"{W}t")).strip() for tc in tr.iter(f"{W}tc")])
+                rows.append(["\n".join(x for x in (para(q) for q in tc.iter(f"{W}p")) if x) for tc in tr.findall(f"{W}tc")])
             if len(rows) > 1:
                 p.tables.append(Table(f"Tabelle {t_count}", rows[0], rows[1:], f"table:{t_count}"))
-                md_lines.append(f"[Tabelle {t_count}: {len(rows)-1} Zeilen, Spalten: {', '.join(rows[0])}]")
+            # Inhalt auch als Text: Lebensläufe und Briefe sind oft mit Tabellen gesetzt
+            for r in rows[:300]:
+                line = " | ".join(c.replace("\n", "; ") for c in r if c)
+                if line:
+                    md_lines.append(line)
+            md_lines.append("")
+    for n in sorted(x for x in z.namelist() if re.match(r"word/header\d*\.xml$", x))[:3]:  # Kontaktdaten im Briefkopf
+        head = [t for t in (para(q) for q in ET.fromstring(z.read(n)).iter(f"{W}p")) if t]
+        if head:
+            md_lines[:0] = [*dict.fromkeys(head), ""]
     p.segments = _split_markdown("\n".join(md_lines))
     return p
 
@@ -403,6 +441,9 @@ def parse_image(data: bytes, filename: str) -> Parsed:
     return p
 
 
+WHISPER_MODEL = "small"  # die App setzt hier voice.whisper_model ein
+
+
 def parse_audio(data: bytes, filename: str, tmp_dir: Path | None = None) -> Parsed:
     p = Parsed("audio", "faster-whisper", "n/a")
     try:
@@ -415,12 +456,12 @@ def parse_audio(data: bytes, filename: str, tmp_dir: Path | None = None) -> Pars
     with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix or ".audio", dir=tmp_dir) as fh:
         fh.write(data)
         fh.flush()
-        model = WhisperModel("small", device="cpu", compute_type="int8")
+        model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
         segments, info = model.transcribe(fh.name, vad_filter=True)
         for s in segments:
             mm, ss = divmod(int(s.start), 60)
             p.segments.append(Segment(f"time:{mm:02d}:{ss:02d}", s.text.strip()))
-        p.parser_version = f"small/{info.language}"
+        p.parser_version = f"{WHISPER_MODEL}/{info.language}"
     return p
 
 

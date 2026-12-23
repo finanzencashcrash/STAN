@@ -101,7 +101,7 @@ Automatisch, alle 5 Minuten:
 - Neue Mails werden eingeordnet. Werbung und Newsletter ignoriert STAN still.
 - Bei wichtigen Mails bekommst du eine WhatsApp mit Zusammenfassung.
 - Erwartet jemand eine Antwort, liegt sofort ein Entwurf bereit (`/senden ENT…`).
-- Steht ein Termin in der Mail, schlägt STAN den Kalendereintrag vor (`ok CODE`, 15 Minuten gültig).
+- Steht ein Termin in der Mail, schlägt STAN den Kalendereintrag vor (`ok CODE`, aus dem Hintergrund 24 Stunden gültig).
   Eine Frist ohne Termin landet unter Deadlines.
 - Vor Terminen kommt eine Erinnerung (`google.reminder_minutes`, Standard 60).
 

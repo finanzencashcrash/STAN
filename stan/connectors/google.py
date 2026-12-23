@@ -80,7 +80,8 @@ def build_times(day: str, start: str | None, end: str | None, duration_min: int 
         if last < d:
             raise ValueError("Enddatum liegt vor dem Startdatum")
         return {"start": {"date": d.isoformat()}, "end": {"date": (last + timedelta(days=1)).isoformat()},
-                "_from": datetime(d.year, d.month, d.day, tzinfo=TZ), "_all_day": True}
+                "_from": datetime(d.year, d.month, d.day, tzinfo=TZ),
+                "_to": datetime(last.year, last.month, last.day, tzinfo=TZ) + timedelta(days=1), "_all_day": True}
     hs, ms = (int(x) for x in start.split(":"))
     s = datetime(d.year, d.month, d.day, hs, ms, tzinfo=TZ)
     if end:
@@ -136,6 +137,8 @@ class Google:
         with db.tx() as c:
             r = c.execute("SELECT handle FROM ext_refs WHERE kind=? AND ext_id=?", (kind, ext_id)).fetchone()
             if r:
+                # created_at = zuletzt gesehen: auch alte, gerade wiedergefundene Mails sind danach ansprechbar
+                c.execute("UPDATE ext_refs SET created_at=? WHERE handle=?", (iso(), r[0]))
                 if data:
                     c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps(data, ensure_ascii=False), r[0]))
                 return r[0]
@@ -154,7 +157,7 @@ class Google:
             raise GoogleError(f"Unbekannte Kennung {handle}")
         return r["ext_id"], json.loads(r["data"])
 
-    def recent_handles(self, kind: str, limit: int = 40) -> list[str]:
+    def recent_handles(self, kind: str, limit: int = 80) -> list[str]:
         rows = self.app.db.query("SELECT handle FROM ext_refs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                                  (kind, limit))
         return [r["handle"] for r in rows]
@@ -354,9 +357,11 @@ class Google:
     def _walk(self, part: dict, texts: dict, atts: list) -> None:
         mime = part.get("mimeType", "")
         body = part.get("body", {})
-        if part.get("filename") and body.get("attachmentId"):
-            atts.append({"filename": part["filename"], "attachment_id": body["attachmentId"], "size": body.get("size", 0),
-                         "mime": mime})
+        if part.get("filename"):
+            if not body.get("attachmentId") and not body.get("data"):
+                return
+            atts.append({"filename": part["filename"], "attachment_id": body.get("attachmentId", ""), "size": body.get("size", 0),
+                         "mime": mime, **({"data": body["data"]} if body.get("data") else {})})
         elif mime in ("text/plain", "text/html") and body.get("data"):
             texts.setdefault(mime, _unb64url(body["data"]).decode("utf-8", "replace"))
         for p in part.get("parts", []) or []:
@@ -385,7 +390,7 @@ class Google:
             try:
                 if a.get("size", 0) > 10 * 1024 * 1024:
                     raise ValueError("zu groß")
-                p = parse(self.attachment(info["handle"], a["attachment_id"]), name)
+                p = parse(self.attachment(info["handle"], a), name)
                 text = "\n".join(s.text for s in p.segments)
                 for t in p.tables:
                     text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:30]])
@@ -395,14 +400,19 @@ class Google:
                 out.append(f"<anhang name=\"{name}\">(nicht lesbar: {exc.__class__.__name__})</anhang>")
         return "\n".join(out)
 
-    def attachment(self, handle: str, attachment_id: str) -> bytes:
+    def attachment(self, handle: str, att: dict) -> bytes:
+        if att.get("data"):  # kleine Anhänge liefert Gmail gleich mit
+            return _unb64url(att["data"])
+        attachment_id = att["attachment_id"]
         mid, _ = self.resolve(handle, "mail")
         d = self._req("GET", f"{GMAIL}/messages/{mid}/attachments/{attachment_id}")
         return _unb64url(d["data"])
 
-    def build_mime(self, to: str, subject: str, body: str, reply: dict | None = None, cc: str | None = None) -> EmailMessage:
+    def build_mime(self, to: str, subject: str, body: str, reply: dict | None = None, cc: str | None = None,
+                   files: list[tuple[str, bytes]] | None = None) -> EmailMessage:
         msg = EmailMessage()
-        msg["To"] = to
+        if to:
+            msg["To"] = to
         if cc:
             msg["Cc"] = cc
         if reply:
@@ -414,9 +424,16 @@ class Google:
         else:
             msg["Subject"] = subject
         msg.set_content(body)
+        for name, data in files or []:
+            from ..documents.make import mime_of
+            main, _, sub = mime_of(name).partition("/")
+            msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
         return msg
 
-    def draft_create(self, to: str, subject: str, body: str, reply_handle: str | None = None, cc: str | None = None) -> dict:
+    def draft_create(self, to: str, subject: str, body: str, reply_handle: str | None = None, cc: str | None = None,
+                     files: list[tuple[str, bytes]] | None = None, replace: str | None = None,
+                     file_ids: list[str] | None = None) -> dict:
+        """Entwurf anlegen oder (replace=ENT…) ersetzen. Ohne Empfänger erlaubt: den trägt der Owner nach."""
         reply = None
         thread_id = None
         if reply_handle:
@@ -424,17 +441,22 @@ class Google:
             thread_id = reply["thread_id"]
             if not to:
                 to = reply.get("from_addr") or reply["from"]
-        if not to:
-            raise GoogleError("Empfänger fehlt")
-        for _, addr in getaddresses([to] + ([cc] if cc else [])):
+        for _, addr in getaddresses([x for x in (to, cc) if x]):
             if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", addr):
                 raise GoogleError(f"Ungültige Adresse: {addr}")
-        mime = self.build_mime(to, subject, body, reply, cc)
+        if sum(len(d) for _, d in files or []) > 20 * 1024 * 1024:
+            raise GoogleError("Anhänge zusammen größer als 20 MB")
+        mime = self.build_mime(to, subject, body, reply, cc, files)
         payload = {"message": {"raw": _b64url(mime.as_bytes())}}
         if thread_id:
             payload["message"]["threadId"] = thread_id
-        d = self._req("POST", f"{GMAIL}/drafts", json=payload)
-        info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle}
+        if replace:
+            did, _ = self.resolve(replace, "draft")
+            d = self._req("PUT", f"{GMAIL}/drafts/{did}", json={"id": did, **payload})
+        else:
+            d = self._req("POST", f"{GMAIL}/drafts", json=payload)
+        info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle,
+                "files": file_ids or [], "anhänge": [n for n, _ in files or []]}
         info["handle"] = self.ref("draft", d["id"], info)
         return info
 
@@ -444,11 +466,14 @@ class Google:
         m = d.get("message", {})
         hd = self._headers(m.get("payload", {}))
         texts: dict = {}
-        self._walk(m.get("payload", {}), texts, [])
-        return {"handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
+        atts: list = []
+        self._walk(m.get("payload", {}), texts, atts)
+        return {"attachments": [a["filename"] for a in atts], "handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
                 "subject": hd.get("subject", ""), "body": texts.get("text/plain") or _html_to_text(texts.get("text/html", ""))}
 
     def draft_send(self, handle: str) -> dict:
+        if not self.draft_get(handle)["to"]:
+            raise GoogleError(f"In {handle} fehlt der Empfänger – erst mit mail_draft (draft={handle}, to=…) ergänzen")
         did, _ = self.resolve(handle, "draft")
         d = self._req("POST", f"{GMAIL}/drafts/send", json={"id": did})
         return {"message_id": d.get("id"), "thread_id": d.get("threadId")}
@@ -470,7 +495,7 @@ class Google:
         info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"]})
         return info
 
-    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 25) -> list[dict]:
+    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 100) -> list[dict]:
         params = {"timeMin": start.astimezone(TZ).isoformat(), "timeMax": end.astimezone(TZ).isoformat(),
                   "singleEvents": "true", "orderBy": "startTime", "maxResults": max_results, "timeZone": "Europe/Berlin"}
         if query:

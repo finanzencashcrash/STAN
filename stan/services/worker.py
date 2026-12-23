@@ -14,11 +14,18 @@ import threading
 from datetime import datetime
 
 from ..llm.client import LLMBusy, LLMError, LLMUnavailable
+from ..ops.approvals import UNATTENDED
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, iso
 
 log = logging.getLogger("stan.worker")
 IGNORE_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".swp", "~")
+
+
+def _known_conv(app, check_id: int) -> bool:
+    """Prüfergebnis steht schon in dem Gespräch, in dem die Prüfung angelegt wurde."""
+    c = app.checks.get(check_id)
+    return bool(c and c.get("conv_id") and app.sessions.get(c["conv_id"]))
 
 
 class Worker:
@@ -27,41 +34,58 @@ class Worker:
         self.interval = interval_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._timer: threading.Thread | None = None
         self._inbox_state: dict[str, tuple[int, float, int]] = {}
         self.owner = f"worker-{id(self):x}"
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="stan-worker", daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(self.jobs,), name="stan-worker", daemon=True)
         self._thread.start()
+        # eigener Faden: Erinnerungen und Mailabruf warten nicht, bis ein minutenlanger Ablauf fertig ist
+        self._timer = threading.Thread(target=self._run, args=(self.timers,), name="stan-timer", daemon=True)
+        self._timer.start()
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=30)
+        for t in (self._timer, self._thread):
+            if t:
+                t.join(timeout=30)
 
-    def _run(self) -> None:
+    def _run(self, work) -> None:
         while not self._stop.is_set():
             try:
-                self.tick()
+                work()
             except Exception:
                 log.exception("Worker-Tick fehlgeschlagen")
             self._stop.wait(self.interval)
 
     # ---------------- ein Durchlauf ----------------
     def tick(self) -> None:
+        """Beides nacheinander (Tests, `stan worker`)."""
+        self.timers()
+        self.jobs()
+
+    def timers(self) -> None:
+        """Alles mit Uhrzeit: Zeitplan, Erinnerungen, Eingangsordner, Mail- und Kalenderabruf."""
+        app = self.app
+        self.schedule()
+        if app.stop.active():
+            return
+        try:
+            app.reminders.deliver()
+        except Exception as exc:
+            log.warning("Erinnerungen: %s", exc)
+        self.scan_inbox()
+        self.connectors()
+
+    def jobs(self) -> None:
+        """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
         app = self.app
         app.outbox.process()
         if not getattr(self, "_revived", False):
             self._revived = True
-            self.app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
-        self.schedule()
-        if not app.stop.active():
-            self.scan_inbox()
-            try:
-                app.reminders.deliver()
-            except Exception as exc:
-                log.warning("Erinnerungen: %s", exc)
-            self.connectors()
+            app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
+            self.migrate()
         self.save_slots()
         if app.resources.background_paused():
             return
@@ -70,7 +94,22 @@ class Worker:
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
                                                     "skill_run", "check_run", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
         if got:
-            self.run_task(*got)
+            token = UNATTENDED.set(True)  # Freigaben aus dem Hintergrund gelten länger
+            try:
+                self.run_task(*got)
+            finally:
+                UNATTENDED.reset(token)
+
+    def migrate(self) -> None:
+        """Einmal je Start: ältere Bestände auf den heutigen Stand bringen."""
+        from .application import upgrade
+        for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("ungelesene Scans", self.app.documents.reparse_unread)):
+            try:
+                done = fn()
+                if done:
+                    log.info("%s aktualisiert: %s", name, done)
+            except Exception as exc:
+                log.warning("%s: %s", name, exc)
 
     def run_task(self, task, lease) -> None:
         app = self.app
@@ -126,7 +165,8 @@ class Worker:
                               heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
                 app.ledger.finish(lease, "done", result={"notified": bool(msg)})
                 if msg:
-                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders")
+                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders",
+                                              remember=not _known_conv(app, task.payload["check_id"]))
             elif task.kind == "weekly_plan":
                 from .weekly import build_week
                 text = build_week(app) + app.kairos.week_section()
@@ -188,7 +228,8 @@ class Worker:
             app.sessions.add(conv.conv_id, "assistant", text, {"actions": res["actions"], "announce": False,
                                                                 "skill": res["skill"]})
         if task.scope == "owner":
-            app.channels.notify_owner(text, push=f"STAN: {res['title']} fertig", push_kind="reminders")
+            app.channels.notify_owner(text, push=f"STAN: {res['title']} fertig", push_kind="reminders", files=res["files"],
+                                      remember=conv is None)
 
     def save_slots(self) -> None:
         """Prompt-Cache regelmäßig sichern, aber nur, wenn das Modell gerade nichts zu tun hat."""

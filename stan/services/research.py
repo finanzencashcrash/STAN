@@ -39,7 +39,7 @@ def run_research(app, scope: str, topic: str) -> dict:
     try:
         qs = app.llm.json([{"role": "system", "content": QUERY_SYSTEM},
                            {"role": "user", "content": f"Thema: {topic}\nMax {cfg.max_queries} Anfragen."}],
-                          QUERY_SCHEMA, max_tokens=200, priority="background")["queries"][:cfg.max_queries]
+                          QUERY_SCHEMA, max_tokens=200, priority="background", wait_s=900)["queries"][:cfg.max_queries]
     except Exception:
         qs = [topic]
     qs = [q for q in qs if not app.web.personal_terms(q)] or [topic]
@@ -72,7 +72,7 @@ def run_research(app, scope: str, topic: str) -> dict:
     blocks = "\n\n".join(f"<quelle nr=\"{s['n']}\" titel=\"{s['title'][:120]}\">\n{s['text']}\n</quelle>" for s in sources)
     comp = app.llm.chat([{"role": "system", "content": REPORT_SYSTEM},
                          {"role": "user", "content": f"Thema: {topic}\n\n{blocks}"}],
-                        max_tokens=1200, priority="background")
+                        max_tokens=1200, priority="background", wait_s=900)
     report = (comp.text or "").strip()
     if not report:
         raise ResearchError("Modell lieferte keinen Bericht")

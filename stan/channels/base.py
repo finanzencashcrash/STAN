@@ -8,6 +8,7 @@ import random
 import re
 import threading
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 log = logging.getLogger("stan.channels")
 
@@ -189,8 +190,14 @@ class ChannelHub:
             return "", "Nichts Verständliches gehört. Rauschen ist kein Auftrag."
         return heard, None
 
-    def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders") -> bool:
+    def _owner_conv(self):
+        """Das Gespräch, in dem der Owner zuletzt per WhatsApp geschrieben hat (dort antwortet er auch auf Meldungen)."""
+        return next((c for c in self.app.sessions.list() if c.role == "owner" and c.channel == "whatsapp"), None)
+
+    def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders", files=None,
+                     remember: bool = True) -> bool:
         """Owner benachrichtigen: vollständiger Text per WhatsApp, optional neutraler Push (ohne Inhalt).
+        Die Meldung kommt in den Gesprächsverlauf, damit „erledigt“, „ja“ oder „schreib ihm“ danach Bezug hat.
 
         Ist WhatsApp nicht erreichbar, wird immer ein neutraler Push versucht, damit nichts verloren geht."""
         delivered = False
@@ -202,8 +209,17 @@ class ChannelHub:
                 try:
                     wa.send_text(num, text)
                     delivered = True
+                    if files:
+                        self._send_files(wa, Inbound("whatsapp", num, "", reply_to=num), SimpleNamespace(files=files))
                 except Exception as exc:
                     log.warning("Owner-Benachrichtigung fehlgeschlagen: %s", exc)
+        if delivered and remember:
+            try:
+                c = self._owner_conv()
+                if c:
+                    self.app.sessions.add(c.conv_id, "assistant", text[:1800], {"announce": False, "notice": True})
+            except Exception as exc:
+                log.warning("Meldung nicht im Verlauf: %s", exc)
         pusher = self.app.push
         if pusher.enabled and (push or not delivered) and getattr(pusher.cfg, push_kind, True):
             pusher.send(push or "STAN: Neue Nachricht", "Details in WhatsApp oder in der STAN-Web-UI.",

@@ -146,14 +146,10 @@ def cmd_kairos(args) -> int:
 
 
 def cmd_eval(args) -> int:
+    """Durchläufe mit dem echten Modell in einer Wegwerf-Umgebung; eigene Daten bleiben unberührt."""
+    from .config import load_config
     from .evaluate import run
-    app = _app(args)
-    if args.keywords:
-        app.cfg.agent.free_mode = False
-    if not app.llm.health().get("ok"):
-        print("llama-server nicht bereit")
-        return 1
-    return run(app)
+    return run(load_config(args.config, args.root), args.nr or None, args.verbose)
 
 
 def cmd_chat(args) -> int:
@@ -565,8 +561,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("worker", help="Hintergrund-Tasks im Vordergrund abarbeiten")
     s.add_argument("--ticks", type=int, default=10)
     s.set_defaults(fn=cmd_worker)
-    s = sub.add_parser("eval", help="Werkzeugwahl des Modells testen (führt nichts aus)")
-    s.add_argument("--keywords", action="store_true", help="zum Vergleich mit dem alten Stichwort-Routing")
+    s = sub.add_parser("eval", help="Echte Aufträge mit deinem Modell durchspielen (simuliertes Postfach, eigene Daten unberührt)")
+    s.add_argument("nr", nargs="*", type=int, help="nur diese Fälle, z. B. 8 9")
+    s.add_argument("-v", "--verbose", action="store_true", help="Verlauf immer zeigen")
     s.set_defaults(fn=cmd_eval)
     s = sub.add_parser("kairos", help="Kairos-Verbindung: token | status")
     s.add_argument("action", choices=["token", "status"], nargs="?", default="status")

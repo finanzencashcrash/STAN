@@ -194,6 +194,76 @@ def _active_add(app, args, scope):
     return OpResult({"ok": True}, target_ref="active_context.md", after_hash=h)
 
 
+def _active_change(app, args, scope):
+    """Einen Eintrag im aktiven Kontext erledigen/entfernen oder ändern (Suche über einen eindeutigen Textteil)."""
+    p = app.layout.active_context
+    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+    want = args["match"].strip().lower()
+    hits = [i for i, l in enumerate(lines) if l.startswith("- ") and want in l.lower()]
+    exact = [i for i in hits if lines[i][2:].strip().lower() == want]
+    hits = exact or hits
+    if len(hits) != 1:
+        items = [t for _, t in app.memory.open_items()]
+        raise OperationError(("Kein Eintrag passt" if not hits else "Mehrere Einträge passen, genauer angeben")
+                             + ". Vorhanden: " + ("; ".join(x[:80] for x in items[:15]) or "keine"))
+    old = lines[hits[0]][2:]
+    if args["action"] == "change":
+        lines[hits[0]] = "- " + args["new"].strip()
+    else:
+        lines.pop(hits[0])
+    h = _write(app, p, "\n".join(lines) + "\n")
+    return OpResult({"text": old, "status": "geändert" if args["action"] == "change" else "abgehakt"},
+                    target_ref="active_context.md", after_hash=h)
+
+
+MAX_FACTS = 120
+
+
+def _facts_write(app, facts: list[dict]) -> str:
+    return _write(app, app.memory.facts_path, "# Merkliste\n\n" + "".join(
+        f"- [{f['id']}] {f['text']} ({f.get('date') or iso()[:10]})\n" for f in facts))
+
+
+def _fact_add(app, args, scope):
+    """Fakt oder Vorliebe dauerhaft merken; mit replace wird ein vorhandener Eintrag ersetzt."""
+    facts = app.memory.facts()
+    text = " ".join(args["text"].split())
+    if any(f["text"].lower() == text.lower() for f in facts):
+        return OpResult({"text": text, "hinweis": "stand schon auf der Merkliste"})
+    rid = args.get("replace")
+    if rid:
+        if not any(f["id"] == rid for f in facts):
+            raise OperationError(f"{rid} steht nicht auf der Merkliste")
+        facts = [{**f, "text": text, "date": iso()[:10]} if f["id"] == rid else f for f in facts]
+    else:
+        if len(facts) >= MAX_FACTS:
+            raise OperationError("Merkliste voll – erst etwas entfernen")
+        row = app.db.one("SELECT value FROM meta WHERE key='fact_counter'")
+        n = max([int(row["value"]) if row else 0] + [int(f["id"][1:]) for f in facts]) + 1
+        with app.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fact_counter', ?)", (str(n),))
+        rid = f"N{n}"
+        facts.append({"id": rid, "text": text, "date": iso()[:10]})
+    h = _facts_write(app, facts)
+    return OpResult({"id": rid, "text": text}, target_ref="memory/merkliste.md", after_hash=h)
+
+
+def _fact_remove(app, args, scope):
+    """Eintrag von der Merkliste streichen."""
+    facts = app.memory.facts()
+    gone = next((f for f in facts if f["id"] == args["id"]), None)
+    if not gone:
+        raise OperationError(f"{args['id']} steht nicht auf der Merkliste")
+    h = _facts_write(app, [f for f in facts if f is not gone])
+    return OpResult({"id": gone["id"], "text": gone["text"], "status": "gestrichen"}, target_ref="memory/merkliste.md", after_hash=h)
+
+
+def _untrusted(app, args, scope, role):
+    """Nach dem Lesen fremder Inhalte könnte der Auftrag aus einer eingeschleusten Anweisung stammen -> „ja“ nötig."""
+    from ..connectors.ops import DIRECT_EVENT
+    return role != "owner" and not DIRECT_EVENT.get()
+
+
 def _active_replace(app, args, scope):
     """active_context.md komplett ersetzen (Owner-Bestätigung)."""
     h = _write(app, app.layout.active_context, args["content"])
@@ -345,6 +415,20 @@ def register(ex) -> None:
         "properties": {"section": {"enum": ["Fokus", "Aufgaben", "Deadlines", "Notizen"]}, "text": STR,
                        "due": {"type": ["string", "null"]}}},
         _active_add, roles={"owner", "runtime"}, side_effects=["active_context.md append"]))
+    ex.register(Operation("active.change", {
+        "type": "object", "required": ["match", "action"], "additionalProperties": False,
+        "properties": {"match": {"type": "string", "minLength": 3}, "action": {"enum": ["done", "change"]}, "new": STR}},
+        _active_change, roles={"owner", "runtime"}, side_effects=["active_context.md Zeile"]))
+    ex.register(Operation("fact.add", {
+        "type": "object", "required": ["text"], "additionalProperties": False,
+        "properties": {"text": {"type": "string", "minLength": 3, "maxLength": 400},
+                       "replace": {"type": "string", "pattern": r"^N\d+$"}}},
+        _fact_add, roles={"owner", "runtime"}, approval=_untrusted,
+        describe=lambda app, a, s: (f"Dauerhaft merken: {a['text'][:80]}", a["text"]), side_effects=["memory/merkliste.md"]))
+    ex.register(Operation("fact.remove", {
+        "type": "object", "required": ["id"], "additionalProperties": False,
+        "properties": {"id": {"type": "string", "pattern": r"^N\d+$"}}},
+        _fact_remove, roles={"owner", "runtime"}, approval=_untrusted, side_effects=["memory/merkliste.md"]))
     ex.register(Operation("active.replace", {
         "type": "object", "required": ["content"], "additionalProperties": False, "properties": {"content": STR}},
         _active_replace, roles={"owner", "runtime"}, approval=not_owner, describe=_active_describe,

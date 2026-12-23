@@ -359,7 +359,7 @@ bis zum Mailentwurf“. Ein Skill ist kein Programmcode. Er ist eine geprüfte K
   Lange Vorgaben (Workflow-Datei, Humanizer, Lebenslauf) stehen als Dokument im Skill und werden nicht abgeschrieben.
   Liegt eine neue Version des Lebenslaufs vor, nimmt STAN automatisch die aktuelle.
 - **bind:** ein Werkzeug-Argument kommt unverändert aus einem Schritt, z. B. `body = schritt3`. Der Mailtext ist dann
-  genau der überarbeitete Text, und das Modell füllt nur Empfänger und Betreff.
+  genau der überarbeitete Text, und das Modell füllt nur Empfänger und Betreff. Anhänge: `attachments = schritt6,D3`.
 
 So geht es im Chat:
 
@@ -376,6 +376,18 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
   Ein Lauf wird nie automatisch wiederholt, damit keine doppelten Entwürfe entstehen.
+
+**Neue Fähigkeiten von GitHub lernen:** „Lern dir aus anthropics/skills an, wie man interne Mitteilungen schreibt“.
+STAN sucht im Repository nach Anleitungen (`SKILL.md`), nennt Zweck, Quelle und was davon hier *nicht* geht (z. B.
+Python-Skripte), und übernimmt sie nach deinem „ja“. Danach kennt er sie in jedem Gespräch und lädt sie selbst, wenn
+eine Aufgabe dazu passt. Er führt nichts aus dem Repository aus: Eine Anleitung, die im Kern ein Programm braucht,
+hilft ihm nur teilweise. Eigene Vorgehensweisen: „Merk dir als Skill, wie ich meine Wochenberichte haben will: …“.
+Löschen: „Lösch den Skill NAME“ (Kopie bleibt in `.history`).
+
+**Bewerbung:** Der fertige Ablauf wertet die Anzeige aus, gleicht mit dem Lebenslauf ab, schreibt das Anschreiben als
+PDF und legt einen Gmail-Entwurf mit Anschreiben und Lebenslauf im Anhang an. Ältere Fassungen ergänzt STAN beim
+Start selbst; eigene Änderungen an den ersten fünf Schritten bleiben. Ist nur ein Link da und die Seite gesperrt, bricht er
+ab und bittet um Text oder PDF, statt etwas zu erfinden.
 
 **GitHub als Vorbild:** „Such auf GitHub nach Umsetzungen für Anschreiben-Generatoren und bau das als Skill nach“.
 STAN liest öffentliche Repositories nur lesend (README, Dateien) und übernimmt die *Idee* als Skill. Er führt
@@ -432,7 +444,7 @@ Kürze“, ohne Inhalt. Ist WhatsApp gerade getrennt, kommt der Hinweis trotzdem
 
 - Was das Modell selbst darf: Notizen, Aufgaben, Ereignisse anhängen, Dokumente benennen, suchen, lesen, rechnen.
 - Was eine Freigabe braucht: Nachrichten senden, Tabellen ändern, Ereignisse korrigieren, Identität/Projekte/Entscheidungen überschreiben (wenn das Modell es vorschlägt).
-- Eine Freigabe gilt 15 Minuten, ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
+- Eine Freigabe gilt 60 Minuten (aus Hintergrundläufen 24 Stunden), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
 - `stop.set` darf auch das Modell, `stop.clear` nur du.
 - Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.
 
@@ -590,4 +602,9 @@ Einstellungen: `stan.yaml` → `checks:` (enabled, max_active, max_steps).
 Das Modell sieht bei jeder Nachricht dieselbe vollständige Werkzeugliste und entscheidet selbst. Es gibt keine
 Stichwort-Klassen mehr und nichts wird vorher abgefangen. Fest bleiben: Befehle mit `/`, Bestätigungen, ein gerade
 laufender Fragebogen und die Sicherungen (Freigaben, Vorsicht nach fremden Inhalten). Zurück zum alten Verhalten:
-`agent: {free_mode: false}`. Messen: `stan eval` (frei) und `stan eval --keywords` (alt), führt nichts aus.
+`agent: {free_mode: false}`. 
+
+**Prüfen, ob alles wirklich funktioniert:** `stan eval` spielt 13 echte Aufträge mit deinem Modell durch (Mail mit
+Anhang verstehen und beantworten, Termin verschieben, PDF erstellen, Skill von GitHub lernen, Bewerbung bis zum
+Entwurf …). Postfach, Kalender, Web und GitHub sind dabei simuliert, deine Daten bleiben unberührt. Bewertet wird das
+Ergebnis. Einzelne Fälle: `stan eval 8 9`, Verlauf ansehen: `-v`.

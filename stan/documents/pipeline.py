@@ -18,9 +18,12 @@ from pathlib import Path
 from .. import PIPELINE_VERSION, schemas
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
 from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from . import parsers
 from .parsers import ParseError, parse, sniff_kind
 
 MAX_BYTES = 200 * 1024 * 1024
+# von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
+OWN_CHANNELS = {"skill", "erstellt"}
 ALLOWED_KINDS = {"text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
 
 
@@ -79,6 +82,7 @@ class DocumentService:
     def __init__(self, app):
         self.app = app
         self.L = app.layout
+        parsers.WHISPER_MODEL = app.cfg.voice.whisper_model
 
     # ---------- Empfang ----------
     def receive(self, scope: str, filename: str, data: bytes, source: dict) -> str:
@@ -110,7 +114,7 @@ class DocumentService:
         if d.exists():
             for p in d.glob("D*.yaml"):
                 m = read_yaml(p, {})
-                if m and (include_superseded or not m.get("superseded_by")):
+                if m and (include_superseded or not (m.get("superseded_by") or m.get("hidden"))):
                     out.append(m)
         out.sort(key=lambda m: int(m["document_id"][1:]))
         return out
@@ -170,7 +174,10 @@ class DocumentService:
         sha = sha256_bytes(data)
 
         dup = self._find_by_hash(scope, sha)
+        if dup and self.unread(dup):  # damals nicht lesbar (z. B. ohne OCR): jetzt noch einmal versuchen
+            dup = self.reparse(scope, dup["document_id"])
         if dup:
+            dup.pop("hidden", None)
             prov = dup.setdefault("provenance", [])
             prov.append({"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]})
             if aliases:
@@ -263,12 +270,58 @@ class DocumentService:
             self.app.outbox.process()
         self._write_manifest(scope, m)
         # Knowledge-Kompilierung im Hintergrund (LLM, sequenziell)
-        if parsed.segments and kind not in ("csv",):
+        own = (meta.get("source") or {}).get("channel") in OWN_CHANNELS
+        if parsed.segments and kind not in ("csv",) and not own:
             self.app.ledger.add("compile_document", {"document_id": doc_id}, scope=scope, priority=7,
                                 dedupe_key=f"compile:{scope}:{doc_id}:{PIPELINE_VERSION}")
         self._cleanup_quarantine(qdir, qref)
         return IngestResult(doc_id, m["status"], False, m["title"], kind, m["dataset_ids"], m["warnings"],
                             m.get("supersedes"))
+
+    @staticmethod
+    def unread(m: dict) -> bool:
+        return not m.get("segment_count") and not m.get("dataset_ids") and m.get("source_kind") in ("pdf", "image", "audio", "docx")
+
+    def original(self, scope: str, document_id: str) -> tuple[str, bytes]:
+        """Dateiname und Originalbytes (zum Verschicken oder Anhängen)."""
+        m = self.manifest(scope, document_id)
+        if not m:
+            raise ValueError(f"Dokument {document_id} gibt es nicht")
+        return m["filename"], safe_read_bytes(self.L.scope_root(scope), Path(m["original_path"]), max_bytes=MAX_BYTES)
+
+    def reparse(self, scope: str, document_id: str) -> dict:
+        """Text neu gewinnen, wenn beim ersten Mal nichts lesbar war. Original und Kennung bleiben."""
+        m = self.manifest(scope, document_id)
+        name, data = self.original(scope, document_id)
+        try:
+            parsed = parse(data, name, m["source_kind"])
+        except ParseError:
+            return m
+        if not parsed.segments:
+            return m
+        base, rel = self.L.scope_root(scope), Path("documents") / "derived" / document_id
+        safe_write_bytes(base, rel / "segments.json", json.dumps(
+            [{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments], ensure_ascii=False).encode())
+        safe_write_bytes(base, rel / "text.md", "\n\n".join(f"<!-- {s.locator} -->\n{s.text}" for s in parsed.segments).encode())
+        m.update(status="parsed", segment_count=len(parsed.segments), warnings=parsed.warnings,
+                 parser_name=parsed.parser_name, parser_version=str(parsed.parser_version))
+        self._write_manifest(scope, m)
+        self.app.outbox.enqueue("index_document", scope, document_id, 2)
+        self.app.outbox.process()
+        self.app.ledger.add("compile_document", {"document_id": document_id}, scope=scope, priority=7,
+                            dedupe_key=f"compile:{scope}:{document_id}:{PIPELINE_VERSION}:neu")
+        return m
+
+    def reparse_unread(self, scope: str = "owner") -> list[str]:
+        out = []
+        for m in self.list(scope):
+            if self.unread(m):
+                try:
+                    if self.reparse(scope, m["document_id"]).get("segment_count"):
+                        out.append(m["document_id"])
+                except Exception:
+                    continue
+        return out
 
     def _table_knowledge(self, scope: str, m: dict, ds_id: str) -> str | None:
         ds = self.app.tables.get(scope, ds_id)
@@ -334,7 +387,8 @@ class DocumentService:
         except FileNotFoundError:
             return []
 
-    def read_locator(self, scope: str, document_id: str, locator: str | None = None, max_chars: int = 6000) -> dict:
+    def read_locator(self, scope: str, document_id: str, locator: str | None = None, max_chars: int = 6000,
+                     offset: int = 0) -> dict:
         """Quelleninspektor: Originalstelle (Seite/Abschnitt/Zeit) aus dem abgeleiteten Text."""
         segs = self.segments(scope, document_id)
         if locator:
@@ -342,17 +396,26 @@ class DocumentService:
                    [s for s in segs if s["locator"].startswith(locator) or locator in s["locator"]]
         else:
             hits = segs
-        text, used = "", []
+        text, used, cut = "", [], False
+        if offset:  # Fortsetzung eines langen Dokuments
+            whole = "".join(f"[{s['locator']}]\n{s['text']}\n\n" for s in hits)
+            text, hits = whole[offset:offset + max_chars], []
+            cut = offset + max_chars < len(whole)
         for s in hits:
             chunk = f"[{s['locator']}]\n{s['text']}\n\n"
             if len(text) + len(chunk) > max_chars:
+                rest = max_chars - len(text)
+                if rest > 400 or not text:  # langer Abschnitt: Anfang zeigen statt gar nichts
+                    text += chunk[:max(rest, 200)] + "…"
+                    used.append(s["locator"])
+                    cut = True
                 break
             text += chunk
             used.append(s["locator"])
         m = self.manifest(scope, document_id) or {}
         return {"document_id": document_id.upper(), "title": m.get("title"), "locators": used, "text": text,
                 "available_locators": [s["locator"] for s in segs][:60],
-                "original_path": m.get("original_path"), "truncated": len(used) < len(hits)}
+                "original_path": m.get("original_path"), "truncated": cut or len(used) < len(hits)}
 
     def catalog_line(self, m: dict) -> str:
         bits = [f"[{m['document_id']}] {m.get('title')}", f"({m.get('source_kind')}"]

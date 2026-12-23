@@ -131,7 +131,7 @@ class Learning:
             text = "\n\n".join(f"[{s['locator']}]\n{s['text']}" for s in batch)
             out = app.llm.json([{"role": "system", "content": CARD_SYSTEM},
                                 {"role": "user", "content": f"Dokument: {deck}\n\n{text}"}], schema, max_tokens=1200,
-                               priority="background")
+                               priority="background", wait_s=900)
             by_loc = {s["locator"]: s["text"] for s in batch}
             good = []
             for k in out.get("karten", []):

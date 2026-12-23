@@ -31,9 +31,12 @@ Facts:
 Actions:
 - Changes only via tools. Approval-gated actions are done only after "ok CODE".
 - Act, don't announce: call the tool in the same turn, then report. Owner asked: do it, don't ask "soll ich?".
-- No tool for it: say so. New abilities: skill_save, not code.
+- Several steps needed: keep calling tools until the whole job is done. Look things up yourself instead of asking.
+- A listed skill fits: load it (skill_show) or run it (skill_run) first. Cannot do something yet: learn it with skill_learn or say exactly what is missing. Never pretend.
+- "Merk dir"/lasting preference: remember. Owner corrects how you work: remember or skill_write.
 - Recurring checks = check_create (set_reminder only sends text). Offer one when useful.
-- Mail: drafts ok; send only via mail_send. New event asked for: calendar_add now.
+- Mail: drafts ok; send only via mail_send. New event asked for: calendar_add now. Letters, reports, tables as file: create_file.
+- IDs (M…, K…, ENT…, D…, R…): not in view? List or search first, then act in the same turn.
 - Check tools before saying you can't. Don't claim what you haven't looked up.
 - Relative dates: use the date helper in context.
 - No trades, orders, transfers. Never invent dates, grades, qualifications.
@@ -226,7 +229,8 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
         block = "\n".join(lines)
         parts.append(block)
         used += approx_tokens(block)
-    others = [m for m in app.documents.list(conv.scope) if m["document_id"] not in working_set]
+    others = [m for m in app.documents.list(conv.scope) if m["document_id"] not in working_set
+              and (m.get("source") or {}).get("channel") != "skill"]  # Protokolle alter Läufe nur auf Nachfrage
     if others:
         block = "Weitere Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')}" for m in others[-15:])
         parts.append(block)
@@ -251,10 +255,73 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
     return "\n\n".join(parts)
 
 
-def tools_block(tools) -> str:
+_ID = re.compile(r"^([A-Z]{1,3}\d+|keiner|allgemein)$")
+
+
+def signature(schema: dict) -> str:
+    """Argumente eines Werkzeugs in Kurzform: Pflicht, optional (?), feste Werte und Formate. Kennungen (M…, D…) wechseln
+    ständig und stehen deshalb nicht hier, sonst wäre der Prompt-Cache bei jeder neuen Mail hinfällig."""
+    out = []
+    req = set(schema.get("required") or [])
+    for k, p in (schema.get("properties") or {}).items():
+        enum, pat = p.get("enum"), p.get("pattern") or ""
+        hint = ""
+        if k != "tool" and enum and len(enum) <= 8 and all(isinstance(e, str) for e in enum) and k not in ("name", "project_id") \
+                and not any(_ID.match(e) for e in enum):
+            hint = "=" + "|".join(e for e in enum if e)
+        elif "\\d{4}-\\d{2}" in pat and "[01]" in pat:
+            hint = "=HH:MM|YYYY-MM-DD"
+        elif "\\d{4}-\\d{2}" in pat:
+            hint = "=YYYY-MM-DD"
+        elif "[01]" in pat:
+            hint = "=HH:MM"
+        elif p.get("type") == "array":
+            inner = p.get("items") or {}
+            hint = "[]" + (f"{{{signature(inner)}}}" if inner.get("properties") else "")
+        out.append(f"{k}{'' if k in req else '?'}{hint}")
+    return ", ".join(out)
+
+
+def tools_block(tools, ctx=None) -> str:
     if not tools:
         return ""
-    return "Tools:\n" + "\n".join(f"- {t.name}: {t.description}" for t in tools)
+    if ctx is None:
+        return "Tools:\n" + "\n".join(f"- {t.name}: {t.description}" for t in tools)
+    return "Tools (arguments, ? = optional):\n" + "\n".join(f"- {t.name}({signature(t.schema(ctx))}): {t.description}" for t in tools)
+
+
+def skills_line(app) -> str:
+    """Name und Zweck jedes Skills – immer sichtbar, der Inhalt wird erst bei Bedarf geladen."""
+    guides, chains = [], []
+    for s in app.skills.list()[:30]:
+        if s.get("kind") == "anleitung":
+            guides.append(f"- {s['name']}: {s['goal'][:140]}")
+        else:
+            chains.append(f"- {s['name']} ({s['title']}): Eingabe {s['input'][:80]}")
+    out = []
+    if guides:
+        out.append("Gelernte Anleitungen (skill_show lädt sie):\n" + "\n".join(guides))
+    if chains:
+        out.append("Gespeicherte Abläufe (skill_run; steht der lange Text schon im Chat, input leer lassen):\n" + "\n".join(chains))
+    return "\n".join(out)
+
+
+def facts_block(app) -> str:
+    fs = app.memory.facts()
+    return "Merkliste (vom Owner, gilt immer):\n" + "\n".join(f"- {f['id']}: {f['text']}" for f in fs) if fs else ""
+
+
+def open_items_block(app, limit: int = 14) -> str:
+    """Offene Aufgaben, Deadlines und Notizen mit Kennzeichnung, was überfällig ist."""
+    from ..util import BERLIN, utcnow
+    today = utcnow().astimezone(BERLIN).date().isoformat()
+    lines = []
+    for sec, text in app.memory.open_items():
+        m = re.search(r"\d{4}-\d{2}-\d{2}", text)
+        late = " (überfällig)" if m and m.group(0) < today and sec in ("Deadlines", "Aufgaben") else ""
+        lines.append(f"- {sec}: {text[:160]}{late}")
+    more = f"\n- … und {len(lines) - limit} weitere (memory active)" if len(lines) > limit else ""
+    return "Vermerkt (Aufgaben, Deadlines, Notizen):\n" + "\n".join(lines[-limit:]) + more if lines else ""
 
 
 def action_line(actions: list[dict]) -> str:
@@ -293,8 +360,8 @@ def history_messages(app, conv) -> list[dict]:
     """Aktiver Verlauf komplett (kein gleitendes Fenster – das würde den Cache-Präfix jedes Mal zerstören).
     Begrenzt wird blockweise über compact_history()."""
     out = [{"role": h["role"], "content": render_entry(h)} for h in app.sessions.history(conv.conv_id, limit=200)]
-    while out and out[0]["role"] != "user":
-        out.pop(0)
+    if out and out[0]["role"] != "user":  # Verlauf beginnt mit einer Meldung von STAN (Erinnerung, neue Mail)
+        out.insert(0, {"role": "user", "content": "(keine Nachricht – STAN meldet sich von selbst)"})
     return out
 
 

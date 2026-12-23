@@ -233,8 +233,17 @@ class Web:
             cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps(d)))
         return d["lat"], d["lon"], d["name"]
 
-    def weather(self, days: int = 3) -> dict:
-        co = self._coords()
+    def _place(self, place: str) -> tuple[float, float, str]:
+        with self.app.http(timeout=15) as h:
+            r = h.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": place, "count": 1, "language": "de"})
+        r.raise_for_status()
+        hits = r.json().get("results") or []
+        if not hits:
+            raise WebError(f"Ort „{place}“ nicht gefunden")
+        return hits[0]["latitude"], hits[0]["longitude"], f"{hits[0]['name']} ({hits[0].get('country', '')})"
+
+    def weather(self, days: int = 3, place: str | None = None) -> dict:
+        co = self._place(place) if place and place.lower() != (self.app.cfg.online.weather_place or "").lower() else self._coords()
         if not co:
             raise WebError("Kein Ort für das Wetter gesetzt (online.weather_place in stan.yaml)")
         lat, lon, name = co

@@ -44,7 +44,7 @@ HELP = """STAN-Befehle:
 • /neu – Unterhaltung zurücksetzen (Wissen bleibt)
 • /docs – Dokumentliste · /alias D3 Notenübersicht – Dokument benennen
 • /freigaben – offene Freigaben · ok CODE / nein CODE – entscheiden
-• /aufgaben – aktiver Kontext · /briefing – Open-Loop-Briefing
+• /aufgaben – Aufgaben und Merkliste · /briefing – Open-Loop-Briefing
 • /mails – neue Mails · /senden ENT3 – Entwurf zum Senden freigeben
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
@@ -53,6 +53,7 @@ HELP = """STAN-Befehle:
 • /plan – Lebensfinanzplan (Fragen, Ergebnis) · /plan pdf · /plan neu · /plan löschen
 • /checks – Prüfaufgaben (wiederkehrend, von STAN ausgeführt) · /checks jetzt|pause|weiter|löschen N
 • /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
+• „Lern dir aus dem GitHub-Repo besitzer/name … an“ – neue Fähigkeit holen (fragt vorher)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
 Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
@@ -488,7 +489,8 @@ class Agent:
             app.executor.run("stop.clear", {}, role="owner")
             return "STOP aufgehoben. Betrieb läuft wieder."
         if c == "aufgaben":
-            return app.memory.active_context()[:3500]
+            facts = "\n".join(f"• {f['id']} {f['text']}" for f in app.memory.facts())
+            return app.memory.active_context()[:3500] + (f"\n\nMerkliste\n{facts[:2000]}" if facts else "")
         if c == "briefing":
             from ..services.briefing import build_briefing
             return build_briefing(app)
@@ -644,6 +646,15 @@ class Agent:
                 {"op": op, "status": "unklar", "code": code, "text": appr.summary[:120]}
         return f"Nicht ausgeführt: {res.message}", {"op": op, "status": "fehler", "code": code, "text": (res.message or "")[:120]}
 
+    def static_prompt(self, conv) -> str:
+        """Fester Anfang des Prompts im freien Modus (zum Vorwärmen nach dem Start)."""
+        app = self.app
+        system = broker.system_prompt(app, conv)
+        if not (self.cfg.free_mode and self.cfg.tools_in_system):
+            return system
+        ctx = TurnContext(app, None, conv.scope, "runtime", touched_docs=[])
+        return f"{system}\n\n{broker.tools_block(tools_free(app, conv.role), ctx)}"
+
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None, refs: str = "",
               seen: list[str] | None = None) -> Reply:
@@ -659,6 +670,11 @@ class Agent:
                           self.cfg.tool_result_tokens, touched_docs=[], message=r.text)
         answer_tokens = r.max_tokens or app.cfg.llm.max_answer_tokens
         n_ctx = app.cfg.llm.context_tokens
+        max_steps = max(self.cfg.max_steps, CLASS_MAX_STEPS.get(r.task_class, 0))
+        if free:  # mehrstufige Aufträge: genug Schritte, Zeit und Platz je Ergebnis, auch bei älteren Konfigurationen
+            max_steps = max(max_steps, FREE_MAX_STEPS)
+            deadline = t_start + max(self.cfg.turn_timeout_s, FREE_TIMEOUT_S)
+            ctx.tool_result_tokens = max(ctx.tool_result_tokens, min(FREE_RESULT_TOKENS, n_ctx // 5))
 
         system = broker.system_prompt(app, conv)
         # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
@@ -668,11 +684,10 @@ class Agent:
         static = ""
         if tools:
             step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", "") if inline else broker.STEP_INSTRUCTION
-            static = f"{broker.tools_block(tools)}\n\n{step_text.strip()}"
-            if free and app.cfg.skills.enabled and conv.role == "owner":
-                sks = "; ".join(f"{s['name']} ({s['title']})" for s in app.skills.list()[:12])
-                if sks:
-                    static += f"\nGespeicherte Abläufe (skill_run): {sks}. Bei skill_run mit langem Text input leer lassen."
+            static = f"{broker.tools_block(tools, ctx if free else None)}\n\n{step_text.strip()}"
+            if free and conv.role == "owner":
+                extra = [broker.skills_line(app) if app.cfg.skills.enabled else "", broker.facts_block(app)]
+                static += "".join(f"\n\n{x}" for x in extra if x)
         if static and self.cfg.tools_in_system:
             system += "\n\n" + static
         if conv.summary:
@@ -681,6 +696,9 @@ class Agent:
         cblock = broker.context_block(app, conv, topic_text, "general" if free else r.task_class, ws, self.cfg.context_tokens)
         if free:
             cblock += "\n\n" + broker.date_help()
+            items = broker.open_items_block(app) if conv.role == "owner" else ""
+            if items:
+                cblock += "\n\n" + items
         pre = self._preload(conv, r.task_class)
         if pre:
             cblock += "\n\n" + pre
@@ -691,6 +709,8 @@ class Agent:
         step_tokens = max(700, answer_tokens + 250) if inline else 700
         # Werkzeuge mit großen Argumenten (ganzer Skill): sonst wird das JSON abgeschnitten -> Fehlerpfad
         step_tokens = max([step_tokens] + [t.arg_tokens for t in tools])
+        # im freien Modus sind große Argumente immer möglich, aber selten: nur so viel fest reservieren, wie nötig ist
+        min_out = 1200 if free else step_tokens
         tail = ""
         if static:
             if not self.cfg.tools_in_system:
@@ -705,7 +725,7 @@ class Agent:
         # Sicherheitsnetz: nie mehr Kontext senden, als im Slot Platz ist (der Server lehnt sonst mit Fehler 400 ab).
         # Reserviert werden Antwort bzw. Schrittentscheidung und mindestens ein Werkzeugergebnis.
         fixed = sum(len(m["content"]) for m in messages) + len(tail) + 40
-        reserve = max(answer_tokens, step_tokens if tools else 0) + (self.cfg.tool_result_tokens if tools else 0)
+        reserve = max(answer_tokens, min_out if tools else 0) + (ctx.tool_result_tokens if tools else 0)
         free_tokens = n_ctx - reserve - int(fixed / CHARS_PER_TOKEN) - 300
         cblock, cut = truncate_tokens(cblock, max(300, int(free_tokens * 0.9)))
         if cut:
@@ -723,16 +743,19 @@ class Agent:
         invalid = 0
         try:
             if tools:
-                schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
-                for _step in range(max(self.cfg.max_steps, CLASS_MAX_STEPS.get(r.task_class, 8 if free else 0))):
+                repeated = False
+                for _step in range(max_steps):
+                    # je Schritt neu: eben gefundene oder angelegte Kennungen (M…, K…, ENT…, D…) sind sofort benutzbar
+                    schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
                     if time.monotonic() > deadline:
                         forced_reason = "Zeitbudget erreicht"
                         break
-                    if not fit_messages(messages, n_ctx - step_tokens - 200):
+                    if not fit_messages(messages, n_ctx - min_out - 200):
                         forced_reason = "Kontext voll"
                         break
+                    room = n_ctx - 200 - int(sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN)
                     try:
-                        decision = app.llm.json(messages, schema, slot=slot, max_tokens=step_tokens)
+                        decision = app.llm.json(messages, schema, slot=slot, max_tokens=min(step_tokens, max(min_out, room)))
                     except LLMUnavailable:
                         raise
                     except LLMError as exc:
@@ -759,9 +782,13 @@ class Agent:
                             widened = True
                             have = {t.name for t in tools}
                             tools = tools + [t for t in tools_for_all(conv.role) if t.name not in have]
-                            schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
                             steps.append({"widened": text_[:200]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            if free:
+                                messages.append({"role": "user", "content": "Prüfe das gegen deine Werkzeugliste: "
+                                                 + ", ".join(t.name for t in tools) + ". Passt eines (oder mehrere nacheinander), "
+                                                 "rufe es jetzt auf. Geht es wirklich nicht, antworte und nenne genau, was fehlt."})
+                                continue
                             messages.append({"role": "user", "content": "Du hast doch Werkzeuge dafür. Zusätzlich verfügbar:\n"
                                              + broker.tools_block([t for t in tools if t.name not in have])
                                              + "\nTermine löschen: calendar_delete, ändern: calendar_change (Kennung K… aus dem Kalender). "
@@ -780,6 +807,12 @@ class Agent:
                     args = decision.get("args") or {}
                     key = canonical_json([action, args])
                     if key in calls:
+                        if free and not repeated:
+                            repeated = True
+                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            messages.append({"role": "user", "content": "Genau das hast du schon aufgerufen, das Ergebnis steht oben. "
+                                             "Nimm einen anderen Schritt oder antworte."})
+                            continue
                         forced_reason = "Wiederholter Werkzeugaufruf"
                         break
                     calls.add(key)
@@ -842,7 +875,7 @@ class Agent:
                 text = ""
             for a in ctx.pending_approvals:
                 detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{a.preview[:1200]}"
-                text += f"\n\nFreigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', 15 Min. gültig)"
+                text += f"\n\nFreigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
             text = text.strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
@@ -858,7 +891,7 @@ class Agent:
             ameta["actions"] = actions
         app.sessions.add(conv.conv_id, "assistant", text, ameta)
         log.info("turn class=%s steps=%d %.1fs %s", r.task_class, len(steps), time.monotonic() - t_start, stats)
-        return Reply(text, ctx.pending_approvals or [], steps, stats, files=ctx.final[1] if ctx.final else [])
+        return Reply(text, ctx.pending_approvals or [], steps, stats, files=[*(ctx.final[1] if ctx.final else []), *(ctx.files or [])])
 
     @staticmethod
     def _step_schema(ctx, tools, inline: bool = False, max_chars: int = 3000) -> dict:
@@ -875,6 +908,7 @@ class Agent:
 
 # Bauaufgaben (Skill lesen, Dokumente prüfen, speichern, Schritte nachbessern) brauchen mehr Schritte
 CLASS_MAX_STEPS = {"skill": 8, "checks": 7}
+FREE_MAX_STEPS, FREE_TIMEOUT_S, FREE_RESULT_TOKENS = 14, 900, 3000
 CHECK_OFFER = re.compile(r"prüfaufgabe|(regelmäßig|wiederkehrend|täglich|wöchentlich|jede woche|jeden \w+)\b[^.?!]{0,80}\bprüf"
                          r"|\bprüf\w*\b[^.?!]{0,80}\b(regelmäßig|täglich|wöchentlich|jede woche)[^.!]*\?", re.I)
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
@@ -939,11 +973,16 @@ def fit_messages(messages: list[dict], budget_tokens: int) -> bool:
     if size() <= budget_tokens:
         return True
     results = [m for m in messages if m["role"] == "user" and m["content"].startswith(RESULT_PREFIX)]
-    for m in results[:-1] + results[-1:]:
+    for m in results[:-1]:
         if size() <= budget_tokens:
             break
         if len(m["content"]) > 900:
             m["content"] = m["content"][:800] + "\n…[älteres Ergebnis gekürzt]"
+    if size() > budget_tokens and results:  # das jüngste nur so weit kürzen, wie nötig
+        last = results[-1]
+        keep = int(len(last["content"]) - (size() - budget_tokens) * CHARS_PER_TOKEN) - 60
+        if keep >= 800:
+            last["content"] = last["content"][:keep] + "\n…[gekürzt, Platz im Kontext ist knapp]"
     return size() <= budget_tokens
 
 

@@ -47,6 +47,29 @@ class MemoryStore:
         p = self.L.active_context
         return p.read_text(encoding="utf-8") if p.exists() else ""
 
+    # ---------- Merkliste („merk dir …“): kurze Fakten und Vorlieben, stehen immer im Prompt ----------
+    @property
+    def facts_path(self) -> Path:
+        return self.L.root / "memory" / "merkliste.md"
+
+    def facts(self) -> list[dict]:
+        p = self.facts_path
+        if not p.exists():
+            return []
+        rx = re.compile(r"^- \[(N\d+)\] (.*?)(?: \((\d{4}-\d{2}-\d{2})\))?$")
+        return [{"id": m.group(1), "text": m.group(2), "date": m.group(3)}
+                for m in (rx.match(l) for l in p.read_text(encoding="utf-8").splitlines()) if m]
+
+    def open_items(self) -> list[tuple[str, str]]:
+        """Einträge des aktiven Kontexts als (Abschnitt, Text)."""
+        out, sec = [], ""
+        for line in self.active_context().splitlines():
+            if line.startswith("## "):
+                sec = line[3:].strip()
+            elif re.match(r"^- (?!\s*(\(|_|–$))\S", line):
+                out.append((sec, line[2:].strip()))
+        return out
+
     def projects(self) -> dict[str, str]:
         out = {}
         if self.L.projects.exists():

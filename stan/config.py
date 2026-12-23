@@ -233,6 +233,7 @@ class GitHubConfig:
     Optionales Token in secrets.env: STAN_GITHUB_TOKEN (erhöht das Abfragelimit, nur Leserechte nötig)."""
     enabled: bool = True
     api_url: str = "https://api.github.com"
+    raw_url: str = "https://raw.githubusercontent.com"
     max_file_kb: int = 256
 
 
@@ -346,11 +347,11 @@ embed:
   doc_prefix: "passage: "
 
 agent:
-  max_steps: 5
-  turn_timeout_s: 420      # Obergrenze pro Turn (Sekunden), danach antwortet STAN mit dem Stand
+  max_steps: 14           # freier Modus: mindestens 14 Schritte / 900 s / 3000 Token je Ergebnis
+  turn_timeout_s: 900      # Obergrenze pro Turn (Sekunden), danach antwortet STAN mit dem Stand
   history_tokens: 3000
   context_tokens: 5000
-  tool_result_tokens: 1500
+  tool_result_tokens: 3000
   inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
   free_mode: true          # Modell entscheidet selbst; false = Stichwort-Routing wie früher
   tools_in_system: true    # Werkzeugliste vorne im Prompt (schnellere Folgenachrichten)

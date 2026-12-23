@@ -52,10 +52,3 @@ def test_long_message_is_handed_to_a_skill_without_copying(free):
 
 def test_commands_and_confirmations_still_work(free):
     assert "Noch keine Prüfaufgaben" in free.agent.handle(conv(free), "/checks").text
-
-
-def test_eval_runs_without_executing_tools(free, capsys):
-    from stan import evaluate
-    free.llm.steps = [{"action": "set_reminder", "args": {"text": "Miete", "in_minutes": 5}}, {"action": "answer", "text": "ok"}]
-    assert evaluate.run(free, only=5) == 0
-    assert "1 von 1 richtig" in capsys.readouterr().out and not free.reminders.list("owner")

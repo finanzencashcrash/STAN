@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from contextvars import ContextVar
+from datetime import date, timedelta
 
 import httpx
 
@@ -66,8 +67,24 @@ def _draft(app, a, scope):
     bad = draft_problem(a.get("body", ""))
     if bad:
         raise OperationError(f"Entwurf {bad}. Schreibe nur die fertige Mail; offene Fragen an den Owner im Chat stellen.")
-    info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a["body"], a.get("reply_to"), a.get("cc"))
-    return OpResult({"entwurf": info["handle"], "an": info["to"], "betreff": info["subject"]},
+    old = {}
+    if a.get("draft"):  # vorhandenen Entwurf ändern: was nicht genannt ist, bleibt
+        _, old = _call(app.google.resolve, a["draft"], "draft")
+        cur = _call(app.google.draft_get, a["draft"])  # der Owner kann ihn in Gmail geändert haben
+        old = {**old, "to": cur["to"], "cc": cur["cc"], "subject": cur["subject"]}
+        if cur["attachments"] and not old.get("files") and "attachments" not in a:
+            raise OperationError("Dieser Entwurf hat Anhänge, die nicht von mir stammen. Bitte in Gmail ändern oder neu anlegen.")
+    ids = a.get("attachments", old.get("files") or [])
+    files = []
+    for d in dict.fromkeys(ids):
+        try:
+            files.append(app.documents.original(scope, d))
+        except (ValueError, OSError) as exc:
+            raise OperationError(f"Anhang {d}: {exc}") from exc
+    info = _call(app.google.draft_create, a.get("to") or old.get("to", ""), a.get("subject") or old.get("subject", ""), a["body"],
+                 a.get("reply_to") or old.get("reply_to"), a.get("cc") or old.get("cc"), files, a.get("draft"), list(ids))
+    return OpResult({"entwurf": info["handle"], "an": info["to"] or "(noch leer – Adresse in Gmail eintragen oder mir nennen)",
+                     "betreff": info["subject"], **({"anhänge": [n for n, _ in files]} if files else {})},
                     target_ref=f"gmail:draft:{info['handle']}")
 
 
@@ -81,14 +98,18 @@ def _send_describe(app, a, scope):
         d = app.google.draft_get(a["draft"])
     except Exception as exc:  # Vorschau muss den echten Inhalt zeigen – sonst keine Freigabe
         raise OperationError(f"Entwurf {a['draft']} nicht lesbar: {exc}") from exc
+    if not d["to"]:
+        raise OperationError(f"In {a['draft']} fehlt der Empfänger")
     cc = f"\nCc: {d['cc']}" if d["cc"] else ""
+    if d["attachments"]:
+        cc += "\nAnhänge: " + ", ".join(d["attachments"])
     return (f"Mail senden an {d['to']}: {d['subject']}",
             f"An: {d['to']}{cc}\nBetreff: {d['subject']}\n\n{d['body'][:3000]}")
 
 
 def _send_state(app, a, scope):
     d = app.google.draft_get(a["draft"])
-    return f"gmail:draft:{a['draft']}", payload_hash({k: d[k] for k in ("to", "cc", "subject", "body")})
+    return f"gmail:draft:{a['draft']}", payload_hash({k: d[k] for k in ("to", "cc", "subject", "body", "attachments")})
 
 
 def _send(app, a, scope):
@@ -161,7 +182,7 @@ def _import_att(app, a, scope):
         raise OperationError(f"Anhang {a['filename']} nicht in {a['mail']}")
     if att["size"] > app.cfg.whatsapp.max_media_mb * 1024 * 1024:
         raise OperationError("Anhang zu groß")
-    data = _call(app.google.attachment, a["mail"], att["attachment_id"])
+    data = _call(app.google.attachment, a["mail"], att)
     qref = app.documents.receive(scope, att["filename"], data, {"channel": "gmail", "mail": a["mail"],
                                                                 "from": info["from"]})
     res = app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=scope, role="system")
@@ -180,11 +201,24 @@ def _event_body(a: dict) -> tuple[dict, dict]:
         body["description"] = a["description"]
     if a.get("reminder_min") is not None:
         body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": a["reminder_min"]}]}
+    if a.get("repeat"):
+        rule = {"daily": "FREQ=DAILY", "weekdays": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "weekly": "FREQ=WEEKLY",
+                "biweekly": "FREQ=WEEKLY;INTERVAL=2", "monthly": "FREQ=MONTHLY", "yearly": "FREQ=YEARLY"}[a["repeat"]]
+        if a.get("repeat_until"):
+            rule += ";UNTIL=" + a["repeat_until"].replace("-", "") + ("" if t["_all_day"] else "T215959Z")
+        body["recurrence"] = [f"RRULE:{rule}"]
     return body, t
+
+
+REPEAT_DE = {"daily": "täglich", "weekdays": "werktags", "weekly": "wöchentlich", "biweekly": "alle 2 Wochen",
+             "monthly": "monatlich", "yearly": "jährlich"}
 
 
 def _when_text(t: dict) -> str:
     if t["_all_day"]:
+        last = date.fromisoformat(t["end"]["date"]) - timedelta(days=1)
+        if last > t["_from"].date():
+            return f"{t['_from']:%d.%m.%Y} bis {last:%d.%m.%Y} (ganztägig)"
         return fmt_when(t["_from"], True)
     return f"{fmt_when(t['_from'])} bis {t['_to'].strftime('%H:%M')}" + (
         f" (am {t['_to'].strftime('%d.%m.')})" if t["_to"].date() != t["_from"].date() else "")
@@ -196,6 +230,8 @@ def _create_describe(app, a, scope):
     except ValueError as exc:
         raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
     extra = "".join(f"\n{k}: {a[f]}" for k, f in (("Ort", "location"), ("Notiz", "description")) if a.get(f))
+    if a.get("repeat"):
+        extra += f"\nWiederholung: {REPEAT_DE[a['repeat']]}" + (f" bis {a['repeat_until']}" if a.get("repeat_until") else "")
     return f"Termin eintragen: {a['title']} – {_when_text(t)}", f"Titel: {a['title']}\nWann: {_when_text(t)}{extra}"
 
 
@@ -212,7 +248,8 @@ def _create(app, a, scope):
             return OpResult({"termin": ev["handle"], "wann": ev["when"], "titel": ev["title"], "hinweis": "stand schon im Kalender"},
                             target_ref=f"gcal:{ev['handle']}")
     info = _call(app.google.event_create, body)
-    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]},
+    return OpResult({"termin": info["handle"], "wann": info["when"] if not (t["_all_day"] and a.get("end")) else _when_text(t),
+                     "titel": info["title"], **({"wiederholung": REPEAT_DE[a["repeat"]]} if a.get("repeat") else {})},
                     target_ref=f"gcal:{info['handle']}")
 
 
@@ -316,7 +353,8 @@ def register(ex) -> None:
         "type": "object", "additionalProperties": False, "required": ["body"],
         "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
-                       "reply_to": HANDLE}},
+                       "reply_to": HANDLE, "draft": HANDLE,
+                       "attachments": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
         _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe,
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
@@ -341,7 +379,8 @@ def register(ex) -> None:
         "type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
         "duration_min": {"type": "integer", "minimum": 5, "maximum": 1440},
         "location": {"type": "string", "maxLength": 300}, "description": {"type": "string", "maxLength": 4000},
-        "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080}}
+        "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080},
+        "repeat": {"enum": list(REPEAT_DE)}, "repeat_until": DATE}
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
                           _create, roles={"owner", "runtime", "system"}, approval=_create_needs_approval, external=True,
