@@ -391,12 +391,37 @@ UNTRUSTED = {"mail_read", "mail_search", "mail_attachment", "web_search", "web_o
              "github_search", "github_read", "skill_learn"}
 
 
+WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+WEEKDAY = {"enum": WEEKDAYS}
+
+
+def _on_weekday(a: dict) -> dict:
+    """Modelle verrechnen sich bei Wochentagen: genannter Tag gewinnt, das Datum rückt auf den nächstgelegenen (nie vergangenen)."""
+    from datetime import date, datetime, timedelta
+    from ..util import BERLIN
+    a = {k: v for k, v in a.items() if v not in (None, "")}
+    wd = a.pop("weekday", None)
+    if not wd or not a.get("date"):
+        return a
+    try:
+        d = date.fromisoformat(a["date"])
+    except ValueError:
+        return a  # die Operation meldet das ungültige Datum
+    off = (WEEKDAYS.index(wd) - d.weekday() + 3) % 7 - 3
+    new = d + timedelta(days=off)
+    if off and new < datetime.now(BERLIN).date():
+        new += timedelta(days=7)
+    if off and len(str(a.get("end", ""))) == 10:  # mehrtägig: Ende wandert mit
+        a["end"] = (date.fromisoformat(a["end"]) + (new - d)).isoformat()
+    return {**a, "date": new.isoformat()}
+
+
 def t_cal_add(ctx, a):
-    return _exec_direct(ctx, "calendar.create", {k: v for k, v in a.items() if v not in (None, "")})
+    return _exec_direct(ctx, "calendar.create", _on_weekday(a))
 
 
 def t_cal_change(ctx, a):
-    return _exec(ctx, "calendar.update", {k: v for k, v in a.items() if v not in (None, "")})
+    return _exec(ctx, "calendar.update", _on_weekday(a))
 
 
 def t_cal_delete(ctx, a):
@@ -437,7 +462,7 @@ def t_learning_stats(ctx, a):
 
 # ---------------- Erinnerungen / Chatverlauf ----------------
 def t_set_reminder(ctx, a):
-    return _exec(ctx, "reminder.create", {k: v for k, v in a.items() if v not in (None, "")})
+    return _exec(ctx, "reminder.create", _on_weekday(a))
 
 
 def t_list_reminders(ctx, a):
@@ -726,9 +751,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
     Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen (sofort, wenn der Owner es verlangt). Ohne start = ganztägig, "
-         "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until, date = erster Termin; nie einzeln eintragen.",
+         "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until, date = erster Termin; nie einzeln eintragen. Nennt der Owner einen Wochentag, weekday mitgeben.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
-             "title": S, "date": DATE, "start": HHMM,
+             "title": S, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
              "duration_min": {"type": "integer", "minimum": 5},
              "location": {"type": "string"}, "description": {"type": "string"},
@@ -737,7 +762,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          t_cal_add, owner_only=True),
     Tool("calendar_change", "Termin ändern (K…), braucht Owner-Freigabe. Nur angeben, was sich ändert; Tag, Uhrzeit und Dauer bleiben sonst.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
-             "event": {"enum": _handles(c, "event")}, "title": {"type": "string"}, "date": DATE, "start": HHMM,
+             "event": {"enum": _handles(c, "event")}, "title": {"type": "string"}, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
              "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
              "description": {"type": "string"}}}, t_cal_change, owner_only=True),
@@ -762,9 +787,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "document_id": {"enum": _doc_ids(c)}, "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
          t_make_cards),
     Tool("set_reminder", "Erinnerung per WhatsApp planen. Zeit: in_minutes ODER date+time (Europe/Berlin, "
-                         "Datumshilfe nutzen). recur optional: daily|weekdays|weekly|monthly.",
+                         "Datumshilfe nutzen; genannter Wochentag: weekday mitgeben). recur optional: daily|weekdays|weekly|monthly.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
-             "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE, "time": HHMM,
+             "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE, "weekday": WEEKDAY, "time": HHMM,
              "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
              "recur": {"enum": ["daily", "weekdays", "weekly", "monthly"]}}}, t_set_reminder, owner_only=True),
     Tool("list_reminders", "Aktive Erinnerungen (R…) auflisten.",

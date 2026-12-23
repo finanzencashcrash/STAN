@@ -44,7 +44,7 @@ def test_model_sees_arguments_and_prompt_start_stays_stable(e):
     e.app.llm.steps = [{"action": "answer", "text": "a"}]
     e.say("Hallo")
     a = e.app.llm.calls[-1][1][0]["content"]
-    assert "calendar_add(title, date=YYYY-MM-DD, start?=HH:MM" in a and "bind?" in a
+    assert "calendar_add(title, date=YYYY-MM-DD, weekday?=Mo|Di" in a and "bind?" in a
     e.app.google.mail_list("in:inbox")  # neue Kennungen dürfen den Cache-Anfang nicht ändern
     e.app.llm.steps = [{"action": "answer", "text": "b"}]
     e.say("Und jetzt?")
@@ -425,3 +425,11 @@ def test_moving_an_event_keeps_what_was_not_mentioned(e):
     assert "05.03.2027" in e.app.google.event_get("K1")["when"]
     yes(date="2027-04-01")
     assert e.g.events["e1"]["end"] == {"date": "2027-04-06"}
+
+
+def test_named_weekday_corrects_a_miscalculated_date(e):
+    out = run_tool(ctx(e), "calendar_add", {"title": "Training", "date": "2027-01-06", "weekday": "Di", "start": "18:00", "repeat": "weekly"})
+    assert "Di 05.01.2027" in out
+    from stan.agent.tools import _on_weekday
+    assert _on_weekday({"date": "2027-01-05", "weekday": "Di"}) == {"date": "2027-01-05"}
+    assert _on_weekday({"date": "2027-02-01", "end": "2027-02-05", "weekday": "Di"}) == {"date": "2027-02-02", "end": "2027-02-06"}

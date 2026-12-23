@@ -139,7 +139,8 @@ def c_event_move(e):
 def c_event_series(e):
     e.say("Trag jeden Dienstag um 18 Uhr Training in meinen Kalender ein, bis Ende Januar")
     ev = [x for x in e.g.events.values() if "training" in x["summary"].lower()]
-    return len(ev) == 1 and "WEEKLY" in str(ev[0].get("recurrence")) and "T18:00" in ev[0]["start"]["dateTime"]
+    return len(ev) == 1 and "WEEKLY" in str(ev[0].get("recurrence")) and "T18:00" in ev[0]["start"]["dateTime"] and \
+        datetime.fromisoformat(ev[0]["start"]["dateTime"]).weekday() == 1
 
 
 def c_long_document(e):
