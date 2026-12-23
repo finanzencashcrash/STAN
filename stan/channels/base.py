@@ -195,9 +195,10 @@ class ChannelHub:
         return next((c for c in self.app.sessions.list() if c.role == "owner" and c.channel == "whatsapp"), None)
 
     def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders", files=None,
-                     remember: bool = True) -> bool:
+                     remember: bool | str = True) -> bool:
         """Owner benachrichtigen: vollständiger Text per WhatsApp, optional neutraler Push (ohne Inhalt).
         Die Meldung kommt in den Gesprächsverlauf, damit „erledigt“, „ja“ oder „schreib ihm“ danach Bezug hat.
+        remember als Text: nur dieser Teil kommt in den Verlauf (Kairos-Daten bleiben draußen).
 
         Ist WhatsApp nicht erreichbar, wird immer ein neutraler Push versucht, damit nichts verloren geht."""
         delivered = False
@@ -217,7 +218,7 @@ class ChannelHub:
             try:
                 c = self._owner_conv()
                 if c:
-                    self.app.sessions.add(c.conv_id, "assistant", text[:1800], {"announce": False, "notice": True})
+                    self.app.sessions.add(c.conv_id, "assistant", (remember if isinstance(remember, str) else text)[:1800], {"announce": False, "notice": True})
             except Exception as exc:
                 log.warning("Meldung nicht im Verlauf: %s", exc)
         pusher = self.app.push

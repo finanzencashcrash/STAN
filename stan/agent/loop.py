@@ -739,7 +739,7 @@ class Agent:
         forced_reason = None
         inline_text = None
         nudged = False
-        widened = False
+        widened = looked = False
         invalid = 0
         try:
             if tools:
@@ -778,6 +778,16 @@ class Agent:
                     action = decision.get("action")
                     if action == "answer":
                         text_ = unwrap_answer(decision.get("text") or "") or None
+                        if free and text_ and not looked and conv.role == "owner" and NOT_FOUND.search(text_):
+                            looked = True  # einmal: „nichts gefunden“ gilt erst, wenn die übrigen Quellen auch gefragt sind
+                            used = {s.get("tool") for s in steps}
+                            rest = [t.name for t in tools if t.name in LOOKUPS and t.name not in used]
+                            if rest:
+                                steps.append({"looked": text_[:200]})
+                                messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                                messages.append({"role": "user", "content": "Noch nicht nachgesehen: " + ", ".join(rest) + ". Könnte es "
+                                                 "dort stehen, rufe es jetzt auf. Sonst gib dieselbe Antwort noch einmal."})
+                                continue
                         if inline and text_ and not widened and conv.role == "owner" and CANT.search(text_):
                             widened = True
                             have = {t.name for t in tools}
@@ -918,6 +928,9 @@ RESULT_PREFIX = "Ergebnis von "
 REFERABLE = {"general", "chat", "memory", "message", "planning", "knowledge", "documents"}
 REFER = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|sag\w*\b.{0,15}\bab|streich\w*|storn\w*|verschieb\w*|verleg\w*|"
                    r"änder\w*|rückgängig|weg damit|wieder weg|(den|die|das|ihn)\b.{0,20}\bweg)\b", re.I)
+LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")
+NOT_FOUND = re.compile(r"\bkein\w*\b.{0,30}\b(beleg|information|info|hinweis|treffer|angabe|daten|unterlagen|mail|nachricht)\w*|"
+                       r"\b(nichts|nicht)\b.{0,40}\b(gefunden|finden|dokumentiert|bekannt|hinterlegt)\b|\bweiß ich nicht\b", re.I)
 CANT = re.compile(r"\bkein\w*\b.{0,30}(tool|werkzeug|zugriff|funktion|möglichkeit)|\b(kann|darf) ich\b.{0,20}\bnicht\b|"
                   r"\bich kann\b.{0,40}\bnicht\b.{0,30}(löschen|ändern|eintragen|anlegen|senden)|\bmanuell (entfernen|eintragen|löschen)", re.I)
 

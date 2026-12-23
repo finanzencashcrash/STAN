@@ -481,16 +481,18 @@ class Google:
     # ---------------- Kalender ----------------
     def _event_info(self, e: dict) -> dict:
         st, en = e.get("start", {}), e.get("end", {})
-        all_day = "date" in st
+        all_day = bool(st.get("date"))
         if all_day:
             s = datetime.fromisoformat(st["date"]).replace(tzinfo=TZ)
-            when = fmt_when(s, True)
+            e_dt = (datetime.fromisoformat(en["date"]) if en.get("date") else s + timedelta(days=1)).replace(tzinfo=TZ)
+            last = e_dt.date() - timedelta(days=1)  # Google zählt den Endtag exklusiv
+            when = fmt_when(s, True) + (f" bis {last.strftime('%d.%m.%Y')}" if last > s.date() else "")
         else:
             s = datetime.fromisoformat(st["dateTime"].replace("Z", "+00:00"))
             e_dt = datetime.fromisoformat(en["dateTime"].replace("Z", "+00:00")) if en.get("dateTime") else None
             when = fmt_when(s) + (f" – {e_dt.astimezone(TZ).strftime('%H:%M')}" if e_dt else "")
         info = {"id": e["id"], "title": e.get("summary", "(ohne Titel)"), "when": when, "start": s.isoformat(),
-                "all_day": all_day, "location": e.get("location", ""), "description": (e.get("description") or "")[:500],
+                "end": (e_dt or s + timedelta(hours=1)).isoformat(), "all_day": all_day, "location": e.get("location", ""), "description": (e.get("description") or "")[:500],
                 "etag": e.get("etag", "")}
         info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"]})
         return info

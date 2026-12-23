@@ -99,7 +99,8 @@ class FakeGoogle:
                 self.events[eid] = {**body, "id": eid, "etag": "1"}
                 return ok(self.events[eid])
             if m and req.method == "PATCH":
-                self.events[m.group(1)].update(body, etag="2")
+                self.events[m.group(1)].update({k: {a: b for a, b in v.items() if b is not None} if isinstance(v, dict) else v
+                                                for k, v in body.items()}, etag="2")
             if m and req.method == "DELETE":
                 self.events.pop(m.group(1))
                 return httpx.Response(204)

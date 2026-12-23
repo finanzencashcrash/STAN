@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import re
 from contextvars import ContextVar
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import httpx
 
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
-from ..util import payload_hash
+from ..util import BERLIN, payload_hash
 from .google import GoogleError, build_times, fmt_when
 
 # True nur während eines Chat-Auftrags des Owners ohne fremde Inhalte: dann braucht ein NEUER Termin keine Freigabe.
@@ -244,22 +244,45 @@ def _create(app, a, scope):
     # nicht doppelt anlegen: gleicher Titel zur gleichen Zeit ist schon da
     t = build_times(a["date"], a.get("start"), a.get("end"), a.get("duration_min"))
     for ev in _call(app.google.events, t["_from"], t["_to"]):
-        if ev["title"].strip().lower() == a["title"].strip().lower() and ev["when"] == fmt_when(t["_from"], t["_all_day"]):
+        if ev["title"].strip().lower() == a["title"].strip().lower() and datetime.fromisoformat(ev["start"]) == t["_from"]:
             return OpResult({"termin": ev["handle"], "wann": ev["when"], "titel": ev["title"], "hinweis": "stand schon im Kalender"},
                             target_ref=f"gcal:{ev['handle']}")
     info = _call(app.google.event_create, body)
-    return OpResult({"termin": info["handle"], "wann": info["when"] if not (t["_all_day"] and a.get("end")) else _when_text(t),
+    return OpResult({"termin": info["handle"], "wann": info["when"],
                      "titel": info["title"], **({"wiederholung": REPEAT_DE[a["repeat"]]} if a.get("repeat") else {})},
                     target_ref=f"gcal:{info['handle']}")
+
+
+TIMES = ("date", "start", "end", "duration_min")
+
+
+def _moved(cur: dict, a: dict) -> dict | None:
+    """Zeitangaben einer Änderung mit dem bisherigen Termin ergänzen: Was nicht genannt ist (Tag, Uhrzeit, Dauer), bleibt."""
+    if not any(a.get(k) for k in TIMES):
+        return None
+    t = {k: a[k] for k in TIMES if a.get(k)}
+    s, e = datetime.fromisoformat(cur["start"]), datetime.fromisoformat(cur["end"])
+    if cur["all_day"]:
+        t.setdefault("date", s.date().isoformat())
+        if "start" not in t and "end" not in t:  # mehrtägig bleibt mehrtägig (Google zählt den Endtag exklusiv)
+            t["end"] = (date.fromisoformat(t["date"]) + (e.date() - s.date()) - timedelta(days=1)).isoformat()
+        return t
+    s, e = s.astimezone(BERLIN), e.astimezone(BERLIN)
+    t.setdefault("date", s.date().isoformat())
+    t.setdefault("start", s.strftime("%H:%M"))
+    if "end" not in t:
+        t.setdefault("duration_min", int((e - s).total_seconds() // 60))
+    return t
 
 
 def _update_describe(app, a, scope):
     cur = _call(app.google.event_get, a["event"])
     changes = {k: v for k, v in a.items() if k != "event"}
     new_when = ""
-    if "date" in changes:
+    times = _moved(cur, a)
+    if times:
         try:
-            _, t = _event_body({"title": changes.get("title", cur["title"]), **changes})
+            _, t = _event_body({"title": cur["title"], **times})
             new_when = _when_text(t)
         except ValueError as exc:
             raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
@@ -287,12 +310,14 @@ def _update(app, a, scope):
         body["location"] = a["location"]
     if "description" in a:
         body["description"] = a["description"]
-    if a.get("date"):
+    times = _moved(cur, a)
+    if times:
         try:
-            b, _ = _event_body({"title": a.get("title") or cur["title"], **a})
+            b, _ = _event_body({"title": cur["title"], **times})
         except ValueError as exc:
             raise OperationError(str(exc)) from exc
-        body["start"], body["end"] = b["start"], b["end"]
+        # das jeweils andere Feld ausdrücklich leeren, sonst lehnt Google den Wechsel ganztägig <-> mit Uhrzeit ab
+        body["start"], body["end"] = ({"date": None, "dateTime": None, **b[k]} for k in ("start", "end"))
     if not body:
         raise OperationError("Keine Änderung angegeben")
     info = _call(app.google.event_patch, a["event"], body)
@@ -386,7 +411,8 @@ def register(ex) -> None:
                           _create, roles={"owner", "runtime", "system"}, approval=_create_needs_approval, external=True,
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
-                                              "properties": {"event": HANDLE, **ev}},
+                                              "properties": {"event": HANDLE, **{k: v for k, v in ev.items()
+                                                                                         if k not in ("repeat", "repeat_until", "reminder_min")}}},
                           _update, roles={"owner", "runtime"}, approval="always", external=True,
                           describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
     ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],

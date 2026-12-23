@@ -133,7 +133,7 @@ async function openDoc(id, loc) {
   document.querySelector('nav button[data-t="docs"]').click();
   const d = await api(`/api/documents/${id}` + (loc ? `?locator=${encodeURIComponent(loc)}` : ""));
   $("#docview").innerHTML = `<div class="card"><h3>${esc(d.manifest.document_id)} – ${esc(d.manifest.title)}</h3>
-    <div class="meta">${esc(d.manifest.original_path)} · sha256 ${esc(d.manifest.original_sha256.slice(0, 16))}…</div>
+    <div class="meta">${esc(d.manifest.original_path)} · sha256 ${esc(d.manifest.original_sha256.slice(0, 16))}… · <a href="/api/documents/${esc(d.manifest.document_id)}/file">Original herunterladen</a></div>
     ${d.tables.map((t) => `<h4>${t.id}</h4><pre>${esc(t.describe)}</pre><table>${t.sample.length ? "<tr>" + Object.keys(t.sample[0]).map((k) => `<th>${esc(k)}</th>`).join("") + "</tr>" : ""}${t.sample.map((r) => "<tr>" + Object.values(r).map((v) => `<td>${esc(v)}</td>`).join("") + "</tr>").join("")}</table>`).join("")}
     <h4>Quelle${loc ? " – " + esc(loc) : ""}</h4><pre>${esc(d.source.text)}</pre></div>`;
 }

@@ -132,7 +132,8 @@ def c_event_move(e):
     e.say(f"Verschieb den Zahnarzttermin am Freitag, {e.fri:%d.%m.}, auf 15 Uhr")
     if e.app.approvals.pending():
         e.say("ja")
-    return "T15:00" in e.g.events["e1"]["start"]["dateTime"]
+    ev = e.g.events["e1"]
+    return "T15:00" in ev["start"]["dateTime"] and "T15:30" in ev["end"]["dateTime"]  # die Dauer muss bleiben
 
 
 def c_event_series(e):
@@ -216,7 +217,7 @@ CASES = [("Merken über Gespräche hinweg", c_memory), ("Mail samt PDF-Anhang ve
 
 
 def run(base_cfg=None, only: list[int] | None = None, verbose: bool = False, llm=None) -> int:
-    ok, chosen = 0, [(i, c) for i, c in enumerate(CASES, 1) if not only or i in only]
+    ok, chosen = 0, [(i, CASES[i - 1]) for i in (only or range(1, len(CASES) + 1)) if 0 < i <= len(CASES)]
     for i, (name, fn) in chosen:
         t0, err, env = time.monotonic(), "", None
         with tempfile.TemporaryDirectory(prefix="stan-eval-") as d:

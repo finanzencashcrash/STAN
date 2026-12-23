@@ -238,11 +238,11 @@ def test_style_prompt_small_and_emoji_free(app):
     from stan.util import approx_tokens
     conv = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
     sp = broker.system_prompt(app, conv)
-    assert approx_tokens(sp) < 560 and "JARVIS" in sp and "No emojis" in sp
+    assert approx_tokens(sp) < 640 and "JARVIS" in sp and "No emojis" in sp
     app.llm.answers = ["Guten Abend."]
     app.agent.handle(conv, "Hallo")
     call = app.llm.calls[-1]
-    assert call[0] == "chat" and sum(approx_tokens(m["content"]) for m in call[1]) < 760
+    assert call[0] == "chat" and sum(approx_tokens(m["content"]) for m in call[1]) < 840
     emoji = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
     for text in ("/hilfe", "/briefing", "/freigaben", "/karten", "/lernen"):
         assert not emoji.search(app.agent.handle(conv, text).text), text

@@ -157,6 +157,17 @@ def create_app(app, worker=None) -> FastAPI:
                 tables.append({"id": ds_id, "describe": ds.describe(), "sample": app.tables.sample("owner", ds, 20)})
         return {"manifest": m, "source": app.documents.read_locator("owner", doc_id, locator, 20000), "tables": tables}
 
+    @api.get("/api/documents/{doc_id}/file")
+    def document_file(request: Request, doc_id: str):
+        require(request)
+        try:
+            name, data = app.documents.original("owner", doc_id.upper())
+        except Exception:
+            raise HTTPException(404)
+        from urllib.parse import quote
+        return Response(data, media_type="application/octet-stream",  # nie im Browser ausführen
+                        headers={"content-disposition": f"attachment; filename*=UTF-8''{quote(name)}", "x-content-type-options": "nosniff"})
+
     @api.post("/api/documents/{doc_id}/alias")
     async def alias(request: Request, doc_id: str):
         require(request, mutate=True)

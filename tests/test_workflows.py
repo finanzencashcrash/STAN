@@ -366,3 +366,62 @@ def test_shown_facts_command_and_configured_whisper_model(e):
     run_tool(ctx(e), "remember", {"text": "Mag kurze Antworten"})
     assert "Mag kurze Antworten" in e.say("/aufgaben")
     assert parsers.WHISPER_MODEL == e.app.cfg.voice.whisper_model
+
+
+def test_original_file_can_be_downloaded_in_web_ui_only_after_login(e):
+    from fastapi.testclient import TestClient
+    from stan.web.auth import hash_password
+    from stan.web.server import create_app
+    e.app.cfg.secrets["STAN_WEB_SECRET"] = "x" * 40
+    e.app.cfg.web.password_hash = hash_password("richtig-langes-pw")
+    c = TestClient(create_app(e.app))
+    assert c.get("/api/documents/D1/file").status_code == 401
+    c.post("/login", data={"password": "richtig-langes-pw"})
+    r = c.get("/api/documents/D1/file")
+    assert r.content[:2] == b"PK" and "Lebenslauf.docx" in r.headers["content-disposition"]
+    assert c.get("/api/documents/D99/file").status_code == 404
+
+
+def test_backup_covers_skills():
+    from stan.bootstrap import BACKUP
+    assert "skills" in BACKUP["include"]
+
+
+def test_nothing_found_is_only_accepted_after_the_other_sources_were_tried(e):
+    e.app.llm.steps = [{"action": "search", "args": {"query": "Keller"}}, {"action": "answer", "text": "Keine Belege für Dr. Keller gefunden."},
+                       {"action": "mail_search", "args": {"query": "keller"}}, {"action": "answer", "text": "Abgabe bis 22. Januar."}]
+    assert "22. Januar" in e.say("Was will Dr. Keller?")
+    assert any("Noch nicht nachgesehen" in m["content"] and "mail_search" in m["content"] for m in e.app.llm.calls[2][1])
+    # bleibt das Modell dabei, wird es nicht endlos gefragt
+    e.app.llm.steps = [{"action": "answer", "text": "Dazu habe ich nichts gefunden."}, {"action": "answer", "text": "Dazu habe ich nichts gefunden."}]
+    assert "nichts gefunden" in e.say("Was macht Frau Unbekannt?") and not e.app.llm.steps
+
+
+def test_kairos_part_of_a_message_stays_out_of_the_history(e):
+    e.conv()
+    e.app.channels.notify_owner("Briefing\n\nKairos: privat", remember="Briefing")
+    e.app.channels.notify_owner("Kairos: Geburtstag", remember=False)
+    assert "Kairos: privat" in e.wa.texts[0] and len(e.wa.texts) == 2
+    assert [m["content"] for m in e.app.sessions.history(e.conv().conv_id)] == ["Briefing"]
+
+
+def test_moving_an_event_keeps_what_was_not_mentioned(e):
+    from datetime import timedelta
+    day = e.fri.date()
+
+    e.app.google.events(e.fri - timedelta(days=8), e.fri + timedelta(days=8), query="zahnarzt")
+
+    def yes(**a):
+        c = ctx(e)
+        assert "freigabe_nötig" in run_tool(c, "calendar_change", {"event": "K1", **a})
+        prev = c.pending_approvals[0].preview
+        assert "Erledigt" in e.app.agent.handle(e.conv(), f"ok {c.pending_approvals[0].short_code}").text
+        return prev
+    assert "15:00" in yes(start="15:00") and "15:30" in e.g.events["e1"]["end"]["dateTime"]  # nur die Uhrzeit
+    new = day + timedelta(days=3)
+    yes(date=new.isoformat())  # nur der Tag: bleibt 15:00–15:30, wird nicht ganztägig
+    assert e.g.events["e1"]["start"]["dateTime"].startswith(f"{new}T15:00") and "T15:30" in e.g.events["e1"]["end"]["dateTime"]
+    e.g.events["e1"].update(start={"date": "2027-03-01"}, end={"date": "2027-03-06"})
+    assert "05.03.2027" in e.app.google.event_get("K1")["when"]
+    yes(date="2027-04-01")
+    assert e.g.events["e1"]["end"] == {"date": "2027-04-06"}

@@ -31,6 +31,15 @@ def status(app) -> dict:
     return s
 
 
+def abilities(app) -> dict[str, bool]:
+    """Was gerade wirklich eingerichtet ist – damit fehlende Bausteine auffallen, bevor man sie braucht."""
+    from ..documents import ocr
+    return {"Scans lesen": bool(ocr.engine()), "Sprachnachrichten": app.voice.can_transcribe(),
+            "Mail/Kalender": bool(app.cfg.google.enabled and app.google.connected()), "Websuche": bool(app.cfg.online.searxng_url),
+            "Bilder": bool(app.vision.enabled),
+            "GitHub/Skills": bool(app.cfg.github.enabled and app.cfg.skills.enabled)}
+
+
 def status_text(app) -> str:
     s = status(app)
     lines = ["STAN Status"]
@@ -47,6 +56,7 @@ def status_text(app) -> str:
     lines.append(f"• RAM frei {r['mem_available_pct']} % · Platte frei {r['disk_free_pct']} % · Load {r['load1']}")
     lines.append(f"• Audit-Kette: {'ok' if s['audit_chain_ok'] else 'GEBROCHEN'} · letztes Backup: {s['last_backup'] or 'nie'}")
     lines.append(f"• Kanäle: {s['channels']}")
+    lines.append("• Kann: " + " · ".join(f"{k} {'ja' if v else 'NEIN'}" for k, v in abilities(app).items()))
     for w in s["warnings"]:
         lines.append(f"Warnung: {w}")
     return "\n".join(lines)

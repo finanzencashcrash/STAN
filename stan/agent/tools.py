@@ -91,7 +91,7 @@ def _exec(ctx, op: str, args: dict) -> str:
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
         return _fmt({"status": "freigabe_nötig", "code": r.approval.short_code, "zusammenfassung": r.approval.summary,
-                     "hinweis": "Noch NICHT ausgeführt. Owner muss mit 'ok CODE' bestätigen."})
+                     "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden."})
     if r.ok:
         ctx.record(op, "erledigt", text=brief(r.data))
         return _fmt({"status": "erledigt", "ergebnis": r.data})
@@ -100,17 +100,27 @@ def _exec(ctx, op: str, args: dict) -> str:
 
 
 # ---------------- Lesen ----------------
+ELSEWHERE = {"mail_search": "Mails", "calendar_list": "Kalender", "chat_search": "Chatverlauf", "web_search": "Web"}
+
+
+def _elsewhere(ctx) -> str:
+    have = {t.name for t in tools_free(ctx.app, ctx.role)}
+    return ", ".join(f"{v} ({k})" for k, v in ELSEWHERE.items() if k in have)
+
+
 def t_search(ctx, a):
+    other = _elsewhere(ctx)
+    only = f"Hier stehen nur Dokumente und Wissen. Passt nichts, dort nachsehen: {other}." if other else ""
     hits = ctx.app.search(ctx.scope).search(a["query"], k=a.get("k", 6), document_ids=a.get("document_ids") or None)
     if not hits:
         return _fmt({"treffer": [], "hinweis": "Keine Belege gefunden. Andere Begriffe versuchen oder das Dokument direkt mit "
-                                               "read_document lesen; sonst die Lücke benennen, nicht raten."})
+                                               "read_document lesen; sonst die Lücke benennen, nicht raten. " + only})
     out = []
     for h in hits:
         ctx.touch(h.document_id)
         out.append({"beleg": h.cite(), "typ": h.source_type, "titel": h.title,
                     "status": h.status, "text": h.text[:900]})
-    return _fmt({"treffer": out})
+    return _fmt({"treffer": out, **({"hinweis": only} if only else {})})
 
 
 def t_read(ctx, a):
@@ -586,7 +596,7 @@ def _skill_def_schema(c) -> dict:
 
 
 TOOLS: dict[str, Tool] = {t.name: t for t in [
-    Tool("search", "Volltext-/Semantiksuche in Wissen und Dokumenten. Liefert Belege mit Fundstelle.",
+    Tool("search", "Suche in gespeicherten Dokumenten und Wissen (nicht in Mails, Kalender oder Chat). Liefert Belege mit Fundstelle.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": S, "document_ids": {"type": "array", "items": {"enum": _doc_ids(c)}, "maxItems": 5}}}, t_search),
     Tool("read_document", "Dokument lesen (auch Scans, OCR ist schon gelaufen). Ohne locator ab Anfang; lange Texte mit offset weiterlesen.",
@@ -716,7 +726,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
     Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen (sofort, wenn der Owner es verlangt). Ohne start = ganztägig, "
-         "mehrtägig: end als Datum. Serie: repeat.",
+         "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until, date = erster Termin; nie einzeln eintragen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
              "title": S, "date": DATE, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
@@ -725,10 +735,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "reminder_min": {"type": "integer", "minimum": 0},
              "repeat": {"enum": ["daily", "weekdays", "weekly", "biweekly", "monthly", "yearly"]}, "repeat_until": DATE}},
          t_cal_add, owner_only=True),
-    Tool("calendar_change", "Termin ändern (K…), braucht Owner-Freigabe. Bei Zeitänderung date+start angeben.",
+    Tool("calendar_change", "Termin ändern (K…), braucht Owner-Freigabe. Nur angeben, was sich ändert; Tag, Uhrzeit und Dauer bleiben sonst.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
              "event": {"enum": _handles(c, "event")}, "title": {"type": "string"}, "date": DATE, "start": HHMM,
-             "end": HHMM, "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
+             "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
+             "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
              "description": {"type": "string"}}}, t_cal_change, owner_only=True),
     Tool("calendar_delete", "Termin löschen (K…), braucht Owner-Freigabe.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
@@ -775,7 +786,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"enum": _skill_names(c)}, "part": {"type": "integer", "minimum": 1, "maximum": 20},
              "file": {"type": "string", "maxLength": 200}}}, t_skill_show, owner_only=True),
-    Tool("skill_learn", "Neue Fähigkeit von GitHub lernen: sucht im Repository (besitzer/name) Anleitungen (SKILL.md) und "
+    Tool("skill_learn", "Neue Fähigkeit von GitHub lernen, wenn der Owner das will: sucht im Repository (besitzer/name) Anleitungen (SKILL.md) und "
          "übernimmt die mit path gewählte. topic filtert viele Treffer. Gute Sammlungen: " + ", ".join(SKILL_SOURCES) + ".",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["repo"], "properties": {
              "repo": {"type": "string", "pattern": r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
