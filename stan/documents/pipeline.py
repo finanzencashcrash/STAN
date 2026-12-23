@@ -202,7 +202,8 @@ class DocumentService:
         self._write_manifest(scope, m)
 
         try:
-            parsed = parse(data, filename, kind)
+            vision = self.app.vision
+            parsed = parse(data, filename, kind, read_image=vision.transcribe if vision.enabled else None)
         except ParseError as exc:
             m["status"] = "needs_review"
             m["warnings"].append(str(exc))

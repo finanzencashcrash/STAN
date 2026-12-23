@@ -158,7 +158,11 @@ def parse_html(data: bytes, filename: str) -> Parsed:
 
 
 # ---------------- PDF ----------------
-def parse_pdf(data: bytes, filename: str) -> Parsed:
+MAX_VISION_PAGES = 6  # jede Seite ist ein eigener Modellaufruf auf der CPU
+
+
+def parse_pdf(data: bytes, filename: str, read_image=None) -> Parsed:
+    """read_image(png) liest Seiten ohne Textlayer mit dem Bildmodell, wenn tesseract fehlt."""
     import pymupdf
 
     try:
@@ -171,11 +175,18 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
         raise ParseError(f"PDF hat {doc.page_count} Seiten (Limit {MAX_PDF_PAGES})")
     p = Parsed("pdf", "pymupdf", pymupdf.VersionBind)
     empty_pages = 0
+    seen_pages = 0
     for i, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
         if len(text) < 20:
             empty_pages += 1
             ocr = _ocr_page(page)
+            if not ocr and read_image and seen_pages < MAX_VISION_PAGES:
+                seen_pages += 1
+                try:
+                    ocr = read_image(page.get_pixmap(dpi=150).tobytes("png")) or None
+                except Exception as exc:
+                    p.warnings.append(f"Seite {i} nicht lesbar ({exc.__class__.__name__})")
             if ocr:
                 p.segments.append(Segment(f"page:{i}", ocr, "OCR"))
                 p.needs_review = True
@@ -432,11 +443,13 @@ PARSERS = {
 }
 
 
-def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
+def parse(data: bytes, filename: str, kind: str | None = None, read_image=None) -> Parsed:
     kind = kind or sniff_kind(data, filename)
     if kind == "ole":
         raise ParseError("Altes Office-Format (.xls/.doc) wird aus Sicherheitsgründen nicht geöffnet – bitte als .xlsx/.docx speichern")
     fn = PARSERS.get(kind)
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")
+    if kind == "pdf":
+        return parse_pdf(data, filename, read_image)
     return fn(data, filename)

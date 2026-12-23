@@ -219,3 +219,17 @@ def test_search_rebuild_is_reproducible(app):
     before = app.search().search("Apfelkuchen")[0].chunk_id
     app.executor.run("search.rebuild", {}, role="owner")
     assert app.search().search("Apfelkuchen")[0].chunk_id == before
+
+
+def test_scanned_pdf_is_read_by_the_vision_model(app):
+    import pymupdf
+    from stan.documents.parsers import parse
+    d = pymupdf.open()
+    d.new_page()  # Seite ohne Textlayer
+    data = d.tobytes()
+    p = parse(data, "scan.pdf", read_image=lambda png: "Arbeitsvertrag, Beginn 01.02.2027" if png[:4] == b"\x89PNG" else "")
+    assert p.segments and "Arbeitsvertrag" in p.segments[0].text
+    app.cfg.vision.enabled = True
+    app.vision.transcribe = lambda png, mime="image/png": "Gescannter Vertrag"
+    r = ingest(app, "scan.pdf", data)
+    assert app.documents.manifest("owner", r["document_id"])["segment_count"] == 1

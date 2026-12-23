@@ -377,6 +377,7 @@ class Google:
     def attachment_text(self, info: dict, limit: int = 6000) -> str:
         """Text aus den Anhängen (PDF, Word, Excel, Text) – nur zum Lesen, nichts wird abgelegt."""
         from ..documents.parsers import parse
+        from .vision import image_mime
         out = []
         atts = info.get("attachments") or []
         share = limit // max(1, min(3, len(atts)))
@@ -385,9 +386,14 @@ class Google:
             try:
                 if a.get("size", 0) > 10 * 1024 * 1024:
                     raise ValueError("zu groß")
-                p = parse(self.attachment(info["handle"], a["attachment_id"]), name)
-                text = "\n".join(s.text for s in p.segments)
-                for t in p.tables:
+                data = self.attachment(info["handle"], a["attachment_id"])
+                reader = self.app.vision.transcribe if self.app.vision.enabled else None
+                if reader and image_mime(name):  # fotografiertes Schreiben
+                    text, p = reader(data, image_mime(name)), None
+                else:
+                    p = parse(data, name, read_image=reader)
+                    text = "\n".join(s.text for s in p.segments)
+                for t in (p.tables if p else []):
                     text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:30]])
                 text = text.strip()
                 out.append(f"<anhang name=\"{name}\">\n{text[:share] or '(kein Text lesbar, evtl. Scan)'}\n</anhang>")
