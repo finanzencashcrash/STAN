@@ -436,3 +436,11 @@ def test_named_weekday_corrects_a_miscalculated_date(e):
     from stan.agent.tools import _on_weekday
     assert _on_weekday({"date": "2027-01-05", "weekday": "Di"}) == {"date": "2027-01-05"}
     assert _on_weekday({"date": "2027-02-01", "end": "2027-02-05", "weekday": "Di"}) == {"date": "2027-02-02", "end": "2027-02-06"}
+
+
+def test_copied_or_shortened_input_counts_as_the_same_run(e):
+    from stan.agent.tools import _same_text
+    ad = evaluate.AD
+    assert _same_text("Passt das?\n\n" + ad, ad[:400]) and _same_text(ad, ad + "\n\nHinweis des Owners: mach fertig")
+    other = "Werkstudent Buchhaltung bei der Muster AG in Hamburg: Rechnungen prüfen, Belege sortieren, Mahnwesen betreuen, DATEV Kenntnisse erwünscht"
+    assert not _same_text(ad, other) and _same_text("x", "x") and not _same_text("a", "b")

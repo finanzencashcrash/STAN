@@ -91,7 +91,7 @@ def _exec(ctx, op: str, args: dict) -> str:
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
         return _fmt({"status": "freigabe_nötig", "code": r.approval.short_code, "zusammenfassung": r.approval.summary,
-                     "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden."})
+                     "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
         ctx.record(op, "erledigt", text=brief(r.data))
         return _fmt({"status": "erledigt", "ergebnis": r.data})
@@ -576,10 +576,9 @@ def t_skill_run(ctx, a):
     if app.stop.active():
         return _fmt({"fehler": "STOP aktiv – kein neuer Ablauf"})
     docs = [d for d in a.get("documents") or [] if d != "D0"]
-    same = " ".join((a.get("input") or "").split())[:300]
     for t in app.ledger.list(None, 30):  # zweimal angestoßen = zwei Entwürfe
         if t.kind == "skill_run" and t.status in ("ready", "running", "retry_wait") and t.payload.get("name") == a["name"] \
-                and " ".join((t.payload.get("input") or "").split())[:300] == same and t.payload.get("documents") == docs:
+                and t.payload.get("documents") == docs and _same_text(t.payload.get("input"), a.get("input")):
             return _fmt({"status": "läuft schon", "skill": a["name"], "hinweis": "Genau dieser Ablauf ist bereits in Arbeit und meldet "
                          "sich von selbst. Nicht noch einmal starten, dem Owner nur das kurz sagen."})
     tid = app.ledger.add("skill_run", {"name": a["name"], "input": a.get("input", ""), "documents": docs,
@@ -588,6 +587,13 @@ def t_skill_run(ctx, a):
     ctx.record("skill_run", "gestartet", text=f"{a['name']} ({tid})")
     return _fmt({"status": "gestartet", "skill": a["name"],
                  "hinweis": "Läuft im Hintergrund, Ergebnis kommt als eigene Nachricht. Dem Owner nur das kurz sagen."})
+
+
+def _same_text(a: str | None, b: str | None) -> bool:
+    """Gleiche Vorlage, auch wenn das Modell sie einmal abgeschrieben oder gekürzt hat (Wortüberdeckung)."""
+    x, y = (set(re.findall(r"\w{4,}", (t or "").lower())) for t in (a, b))
+    small = min(len(x), len(y))
+    return a == b if small < 5 else len(x & y) / small >= 0.75
 
 
 def _last_long(ctx) -> str | None:
@@ -681,7 +687,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": _fact_ids(c)}}}, t_forget, owner_only=True),
     Tool("create_file", "Datei erstellen und dem Owner schicken: Brief, Bericht, Liste, Tabelle. content = Markdown "
-         "(# Überschrift, **fett**, Listen, | Tabelle |); xlsx/csv brauchen eine Tabelle.",
+         "(# Überschrift, **fett**, Listen, | Tabelle |); xlsx/csv brauchen eine Tabelle. Summen und Schnitte vorher mit calc oder table_query rechnen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format", "content"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"enum": ["pdf", "docx", "xlsx", "csv", "md", "txt"]},
