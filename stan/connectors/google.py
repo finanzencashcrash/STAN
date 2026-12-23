@@ -391,7 +391,7 @@ class Google:
                 if reader and image_mime(name):  # fotografiertes Schreiben
                     text, p = reader(data, image_mime(name)), None
                 else:
-                    p = parse(data, name, read_image=reader)
+                    p = parse(data, name, read_image=reader, max_pages=self.app.cfg.vision.max_scan_pages)
                     text = "\n".join(s.text for s in p.segments)
                 for t in (p.tables if p else []):
                     text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:30]])

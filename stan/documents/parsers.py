@@ -158,10 +158,10 @@ def parse_html(data: bytes, filename: str) -> Parsed:
 
 
 # ---------------- PDF ----------------
-MAX_VISION_PAGES = 6  # jede Seite ist ein eigener Modellaufruf auf der CPU
+MAX_VISION_PAGES = 30  # jede Seite ist ein eigener Modellaufruf auf der CPU (vision.max_scan_pages)
 
 
-def parse_pdf(data: bytes, filename: str, read_image=None) -> Parsed:
+def parse_pdf(data: bytes, filename: str, read_image=None, max_pages: int | None = None) -> Parsed:
     """read_image(png) liest Seiten ohne Textlayer mit dem Bildmodell, wenn tesseract fehlt."""
     import pymupdf
 
@@ -181,7 +181,7 @@ def parse_pdf(data: bytes, filename: str, read_image=None) -> Parsed:
         if len(text) < 20:
             empty_pages += 1
             ocr = _ocr_page(page)
-            if not ocr and read_image and seen_pages < MAX_VISION_PAGES:
+            if not ocr and read_image and seen_pages < (max_pages or MAX_VISION_PAGES):
                 seen_pages += 1
                 try:
                     ocr = read_image(page.get_pixmap(dpi=150).tobytes("png")) or None
@@ -201,6 +201,8 @@ def parse_pdf(data: bytes, filename: str, read_image=None) -> Parsed:
         except Exception:
             pass
         p.segments.append(Segment(f"page:{i}", text))
+    if read_image and empty_pages > seen_pages:
+        p.warnings.append(f"nur die ersten {seen_pages} Scan-Seiten gelesen")
     meta_title = (doc.metadata or {}).get("title")
     p.title_hint = meta_title.strip() if meta_title else None
     if empty_pages and empty_pages == doc.page_count and not p.segments:
@@ -443,7 +445,8 @@ PARSERS = {
 }
 
 
-def parse(data: bytes, filename: str, kind: str | None = None, read_image=None) -> Parsed:
+def parse(data: bytes, filename: str, kind: str | None = None, read_image=None,
+          max_pages: int | None = None) -> Parsed:
     kind = kind or sniff_kind(data, filename)
     if kind == "ole":
         raise ParseError("Altes Office-Format (.xls/.doc) wird aus Sicherheitsgründen nicht geöffnet – bitte als .xlsx/.docx speichern")
@@ -451,5 +454,5 @@ def parse(data: bytes, filename: str, kind: str | None = None, read_image=None) 
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")
     if kind == "pdf":
-        return parse_pdf(data, filename, read_image)
+        return parse_pdf(data, filename, read_image, max_pages)
     return fn(data, filename)

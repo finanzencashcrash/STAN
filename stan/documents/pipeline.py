@@ -203,7 +203,8 @@ class DocumentService:
 
         try:
             vision = self.app.vision
-            parsed = parse(data, filename, kind, read_image=vision.transcribe if vision.enabled else None)
+            parsed = parse(data, filename, kind, read_image=vision.transcribe if vision.enabled else None,
+                           max_pages=self.app.cfg.vision.max_scan_pages)
         except ParseError as exc:
             m["status"] = "needs_review"
             m["warnings"].append(str(exc))
