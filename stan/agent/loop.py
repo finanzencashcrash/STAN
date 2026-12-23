@@ -26,6 +26,7 @@ from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
 from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
+from .numbers import unsupported
 from .router import FOLLOWUP, Route, is_followup, route
 from .tools import TurnContext, run_tool, tools_for, tools_for_all, tools_free
 
@@ -739,7 +740,7 @@ class Agent:
         forced_reason = None
         inline_text = None
         nudged = False
-        widened = looked = False
+        widened = looked = counted = False
         invalid = 0
         try:
             if tools:
@@ -804,6 +805,13 @@ class Agent:
                                              + "\nTermine löschen: calendar_delete, ändern: calendar_change (Kennung K… aus dem Kalender). "
                                              "Führe den Auftrag jetzt aus."})
                             continue
+                        odd = [] if counted or not free or not text_ else unsupported(text_, seen_text(messages))
+                        if odd:
+                            counted = True
+                            steps.append({"numbers": odd[:8]})
+                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            messages.append({"role": "user", "content": NUMBERS_HINT.format(", ".join(odd[:8]))})
+                            continue
                         # Ankündigung statt Handlung („Ich lege das jetzt an …“): einmal korrigieren, Schritt wiederholen
                         if inline and text_ and not nudged and not ctx.pending_approvals and broker.is_announcement(text_):
                             nudged = True
@@ -826,7 +834,13 @@ class Agent:
                         forced_reason = "Wiederholter Werkzeugaufruf"
                         break
                     calls.add(key)
-                    if action == "calendar_change" and DELETE_ONLY(r.text):
+                    odd = [] if counted or not free or action not in ("create_file", "mail_draft") else \
+                        unsupported(str(args.get("content") or args.get("body") or ""), seen_text(messages))
+                    if odd:
+                        counted = True  # einmal zurückweisen; danach darf derselbe Aufruf durch
+                        calls.discard(key)
+                        result = json.dumps({"status": "nicht ausgeführt", "grund": NUMBERS_HINT.format(", ".join(odd[:8]))}, ensure_ascii=False)
+                    elif action == "calendar_change" and DELETE_ONLY(r.text):
                         result = json.dumps({"fehler": "Der Auftrag ist Löschen, nicht Ändern. Nutze calendar_delete mit "
                                                        "derselben Kennung."}, ensure_ascii=False)
                     else:
@@ -928,6 +942,8 @@ RESULT_PREFIX = "Ergebnis von "
 REFERABLE = {"general", "chat", "memory", "message", "planning", "knowledge", "documents"}
 REFER = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|sag\w*\b.{0,15}\bab|streich\w*|storn\w*|verschieb\w*|verleg\w*|"
                    r"änder\w*|rückgängig|weg damit|wieder weg|(den|die|das|ihn)\b.{0,20}\bweg)\b", re.I)
+NUMBERS_HINT = ("Diese Zahlen stehen in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
+                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, unverändert wiederholen; sonst weglassen.")
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")
 NOT_FOUND = re.compile(r"\bkein\w*\b.{0,30}\b(beleg|information|info|hinweis|treffer|angabe|daten|unterlagen|mail|nachricht)\w*|"
                        r"\b(nichts|nicht)\b.{0,40}\b(gefunden|finden|dokumentiert|bekannt|hinterlegt)\b|\bweiß ich nicht\b", re.I)
@@ -937,6 +953,11 @@ CANT = re.compile(r"\bkein\w*\b.{0,30}(tool|werkzeug|zugriff|funktion|möglichke
 
 _DEL = re.compile(r"\b(lösch\w*|entfern\w*|absag\w*|streich\w*|storn\w*)\b", re.I)
 _MOVE = re.compile(r"\b(änder\w*|verschieb\w*|verleg\w*|umbenenn\w*|statt|stattdessen|auf \d{1,2}([:.]\d\d)? ?uhr)\b", re.I)
+
+
+def seen_text(messages: list[dict]) -> str:
+    """Alles, was dem Modell vorlag – ohne seine eigenen Werkzeugaufrufe."""
+    return "\n".join(m["content"] for m in messages if m["role"] != "assistant" or not m["content"].startswith("{"))
 
 
 def DELETE_ONLY(text: str) -> bool:

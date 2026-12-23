@@ -1,0 +1,35 @@
+"""Zahlenprüfung: Sprachmodelle „rechnen“ gern im Kopf und liegen daneben. Eine Dezimalzahl in Antwort, Datei oder Mail muss
+deshalb in dem vorkommen, was das Modell gesehen hat (Nachricht, Dokument, Rechenergebnis), gerundet zählt auch."""
+
+from __future__ import annotations
+
+import re
+
+TOKEN = re.compile(r"(?<![\w.,:/@-])\d+(?:[.,]\d+)*(?![\w:/@-]|[.,]\d)")
+NOT_A_VALUE = re.compile(r"\[[^\]]{1,80}\]|https?://\S+|\b\d{1,2}\.\d{1,2}\.(\d{2,4})?|\b\d{1,2}[.:]\d{2} ?Uhr")
+
+
+def _values(tok: str) -> list[tuple[float, int]]:
+    """Lesarten einer Zahl als (Wert, Nachkommastellen): 1.200 kann 1200 oder 1,2 sein."""
+    seps = [c for c in tok if c in ".,"]
+    if not seps:
+        return [(float(tok), 0)]
+    head, tail = re.split(r"[.,](?=[^.,]*$)", tok)
+    whole = re.sub(r"[.,]", "", head)
+    dec = (float(f"{whole}.{tail}"), len(tail))
+    if len(tail) == 3 and len(set(seps)) == 1:
+        thousand = (float(whole + tail), 0)
+        return [thousand] if len(seps) > 1 else [dec, thousand]
+    return [dec]
+
+
+def unsupported(text: str, seen: str) -> list[str]:
+    """Dezimalzahlen aus text, die sich in seen nicht finden (auch nicht gerundet oder als Prozentwert)."""
+    known = [v for t in TOKEN.findall(seen or "") for v, _ in _values(t)]
+    out = []
+    for tok in dict.fromkeys(TOKEN.findall(NOT_A_VALUE.sub(" ", text or ""))):
+        if not re.search(r"[.,]", tok):
+            continue
+        if not any(abs(k * f - v) <= 0.5 * 10 ** -d + 1e-9 for v, d in _values(tok) for k in known for f in (1, 100)):
+            out.append(tok)
+    return out

@@ -153,7 +153,7 @@ def test_created_files_are_valid_and_sent_with_the_reply(e):
         assert "Jan" in " ".join(s.text for s in p.segments) + str([t.rows for t in p.tables]), fmt
     e.app.llm.steps = [{"action": "create_file", "args": {"filename": "Bericht", "format": "pdf", "content": md}},
                        {"action": "answer", "text": "Hier ist der Bericht."}]
-    e.say("Mach mir einen Bericht als PDF")
+    e.say("Mach mir einen Bericht als PDF, Januar waren 1200,50")
     assert [f[0] for f in e.last.files] == ["Bericht.pdf"] and e.last.files[0][1].startswith(b"%PDF")
     assert "Tabelle" in run_tool(ctx(e), "create_file", {"filename": "x", "format": "xlsx", "content": "nur Text"})
 
@@ -444,3 +444,18 @@ def test_copied_or_shortened_input_counts_as_the_same_run(e):
     assert _same_text("Passt das?\n\n" + ad, ad[:400]) and _same_text(ad, ad + "\n\nHinweis des Owners: mach fertig")
     other = "Werkstudent Buchhaltung bei der Muster AG in Hamburg: Rechnungen prüfen, Belege sortieren, Mahnwesen betreuen, DATEV Kenntnisse erwünscht"
     assert not _same_text(ad, other) and _same_text("x", "x") and not _same_text("a", "b")
+
+
+def test_numbers_must_come_from_a_source_or_a_calculation(e):
+    from stan.agent.numbers import unsupported
+    seen = "Noten 1.7 (6 ECTS), 2.3; Betrag 1200.5; Ergebnis 1.7947368; Anteil 0.1234; 612,50 Euro; 35.000 km"
+    assert unsupported("Schnitt 1,79 am 23.12.2026 um 14.30 Uhr, 1.200,50 €, 12,3 %, 612,50 Euro, 35.000 km [D3@page:2.1]", seen) == []
+    assert unsupported("Schnitt 1,19 und 3.400,00 €", seen) == ["1,19", "3.400,00"]
+    # Datei mit geschätztem Schnitt wird erst nach dem Rechnen geschrieben
+    doc = {"filename": "Noten", "format": "pdf", "content": "# Noten\n\nSchnitt: 1,19"}
+    e.app.llm.steps = [{"action": "create_file", "args": doc},
+                       {"action": "calc", "args": {"function": "expression", "args": {"expression": "(1.7*6+2.3*6+1.3*5)/17"}}},
+                       {"action": "create_file", "args": {**doc, "content": "# Noten\n\nSchnitt: 1,79"}},
+                       {"action": "answer", "text": "Der Schnitt ist 1,79."}]
+    assert e.say("Mach mir eine PDF mit meinem Schnitt") == "Der Schnitt ist 1,79."
+    assert len(e.last.files) == 1 and "nicht ausgeführt" in e.last.steps[0]["result"]
