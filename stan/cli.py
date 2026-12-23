@@ -426,7 +426,9 @@ def cmd_doctor(args) -> int:
         print(f"Embedding-Server: {'✓' if app.embedder.health() else '✗'}")
     print(f"Web-Passwort: {'✓' if app.cfg.web.password_hash else '✗ (stan passwd)'}")
     print(f"Secrets: {'✓' if app.cfg.secrets.get('STAN_WEB_SECRET') else '✗ (stan init)'}")
-    for tool, why in (("tesseract", "OCR für Scans/Bilder"), ("borg", "Backup"), ("node", "WhatsApp-Sidecar"),
+    from .documents import ocr
+    print(f"OCR (Scans/Fotos): {'✓ ' + ocr.engine() if ocr.engine() else '– fehlt (deploy/ocr.sh)'}")
+    for tool, why in (("borg", "Backup"), ("node", "WhatsApp-Sidecar"),
                       ("ffmpeg", "Sprachantworten"), (app.cfg.voice.piper_bin, "Sprachantworten (Piper)")):
         print(f"{tool}: {'✓' if shutil.which(tool) else '– nicht installiert'} ({why})")
     g = app.cfg.google

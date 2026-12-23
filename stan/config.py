@@ -195,7 +195,6 @@ class VoiceConfig:
 @dataclass
 class VisionConfig:
     """Bildverständnis über einen zweiten llama-server mit Vision-Modell (--mmproj), siehe deploy/stan-vision.service."""
-    max_scan_pages: int = 30     # gescannte Seiten je Dokument, die das Bildmodell abschreibt
     enabled: bool = False
     base_url: str = "http://127.0.0.1:8082"
     max_tokens: int = 500

@@ -221,15 +221,14 @@ def test_search_rebuild_is_reproducible(app):
     assert app.search().search("Apfelkuchen")[0].chunk_id == before
 
 
-def test_scanned_pdf_is_read_by_the_vision_model(app):
+def test_scanned_page_goes_through_ocr_not_the_model(app, monkeypatch):
     import pymupdf
-    from stan.documents.parsers import parse
+    from stan.documents import ocr
     d = pymupdf.open()
-    d.new_page()  # Seite ohne Textlayer
-    data = d.tobytes()
-    p = parse(data, "scan.pdf", read_image=lambda png: "Arbeitsvertrag, Beginn 01.02.2027" if png[:4] == b"\x89PNG" else "")
-    assert p.segments and "Arbeitsvertrag" in p.segments[0].text
+    d.new_page()
+    monkeypatch.setattr(ocr, "engine", lambda: "tesserocr")
+    monkeypatch.setattr(ocr, "read", lambda img: "Arbeitsvertrag ab 01.02.2027")
     app.cfg.vision.enabled = True
-    app.vision.transcribe = lambda png, mime="image/png": "Gescannter Vertrag"
-    r = ingest(app, "scan.pdf", data)
+    r = ingest(app, "scan.pdf", d.tobytes())
     assert app.documents.manifest("owner", r["document_id"])["segment_count"] == 1
+    assert app.llm.calls == []

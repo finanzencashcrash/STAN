@@ -12,6 +12,9 @@ git -C "$REPO" pull --ff-only
 echo "== Programm aktualisieren"
 "$PREFIX/venv/bin/pip" install -q --force-reinstall --no-deps "$REPO"
 
+echo "== Texterkennung"
+bash "$REPO/deploy/ocr.sh" || echo "   OCR nicht eingerichtet (siehe Meldung oben) – STAN läuft trotzdem"
+
 if command -v node >/dev/null && [ -d "$PREFIX/sidecar/whatsapp" ]; then
   echo "== WhatsApp-Sidecar"
   echo "STAN_NODE=$(command -v node)" > "$CFG/node.env"

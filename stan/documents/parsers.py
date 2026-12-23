@@ -19,6 +19,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from . import ocr
+
 MAX_PDF_PAGES = 2000
 MAX_SHEET_ROWS = 200_000
 MAX_ZIP_EXPANSION = 300 * 1024 * 1024
@@ -158,11 +160,7 @@ def parse_html(data: bytes, filename: str) -> Parsed:
 
 
 # ---------------- PDF ----------------
-MAX_VISION_PAGES = 30  # jede Seite ist ein eigener Modellaufruf auf der CPU (vision.max_scan_pages)
-
-
-def parse_pdf(data: bytes, filename: str, read_image=None, max_pages: int | None = None) -> Parsed:
-    """read_image(png) liest Seiten ohne Textlayer mit dem Bildmodell, wenn tesseract fehlt."""
+def parse_pdf(data: bytes, filename: str) -> Parsed:
     import pymupdf
 
     try:
@@ -175,18 +173,11 @@ def parse_pdf(data: bytes, filename: str, read_image=None, max_pages: int | None
         raise ParseError(f"PDF hat {doc.page_count} Seiten (Limit {MAX_PDF_PAGES})")
     p = Parsed("pdf", "pymupdf", pymupdf.VersionBind)
     empty_pages = 0
-    seen_pages = 0
     for i, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
         if len(text) < 20:
             empty_pages += 1
             ocr = _ocr_page(page)
-            if not ocr and read_image and seen_pages < (max_pages or MAX_VISION_PAGES):
-                seen_pages += 1
-                try:
-                    ocr = read_image(page.get_pixmap(dpi=150).tobytes("png")) or None
-                except Exception as exc:
-                    p.warnings.append(f"Seite {i} nicht lesbar ({exc.__class__.__name__})")
             if ocr:
                 p.segments.append(Segment(f"page:{i}", ocr, "OCR"))
                 p.needs_review = True
@@ -201,8 +192,6 @@ def parse_pdf(data: bytes, filename: str, read_image=None, max_pages: int | None
         except Exception:
             pass
         p.segments.append(Segment(f"page:{i}", text))
-    if read_image and empty_pages > seen_pages:
-        p.warnings.append(f"nur die ersten {seen_pages} Scan-Seiten gelesen")
     meta_title = (doc.metadata or {}).get("title")
     p.title_hint = meta_title.strip() if meta_title else None
     if empty_pages and empty_pages == doc.page_count and not p.segments:
@@ -214,14 +203,12 @@ def parse_pdf(data: bytes, filename: str, read_image=None, max_pages: int | None
 
 
 def _ocr_page(page) -> str | None:
-    if not shutil.which("tesseract"):
+    if not ocr.engine():
         return None
     try:
-        import pytesseract
         from PIL import Image
         pix = page.get_pixmap(dpi=250)
-        img = Image.open(io.BytesIO(pix.tobytes("png")))
-        return pytesseract.image_to_string(img, lang="deu+eng").strip() or None
+        return ocr.read(Image.open(io.BytesIO(pix.tobytes("png")))) or None
     except Exception:
         return None
 
@@ -396,18 +383,16 @@ def parse_csv(data: bytes, filename: str) -> Parsed:
 # ---------------- Bild / Audio ----------------
 def parse_image(data: bytes, filename: str) -> Parsed:
     p = Parsed("image", "tesseract", "n/a", needs_review=True)
-    if not shutil.which("tesseract"):
-        p.warnings.append("Keine OCR installiert (apt install tesseract-ocr tesseract-ocr-deu; pip install stan[ocr])")
+    if not ocr.engine():
+        p.warnings.append("Keine OCR installiert (deploy/ocr.sh ausführen)")
         return p
     try:
-        import pytesseract
         from PIL import Image
         img = Image.open(io.BytesIO(data))
         img.load()
         if img.width * img.height > 80_000_000:
             raise ParseError("Bild zu groß")
-        text = pytesseract.image_to_string(img, lang="deu+eng").strip()
-        p.parser_version = str(pytesseract.get_tesseract_version())
+        text = ocr.read(img)
         if text:
             p.segments.append(Segment("image:ocr", text, "OCR"))
         p.warnings.append("OCR-Text: Zahlen vor Verwendung prüfen")
@@ -445,14 +430,11 @@ PARSERS = {
 }
 
 
-def parse(data: bytes, filename: str, kind: str | None = None, read_image=None,
-          max_pages: int | None = None) -> Parsed:
+def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
     kind = kind or sniff_kind(data, filename)
     if kind == "ole":
         raise ParseError("Altes Office-Format (.xls/.doc) wird aus Sicherheitsgründen nicht geöffnet – bitte als .xlsx/.docx speichern")
     fn = PARSERS.get(kind)
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")
-    if kind == "pdf":
-        return parse_pdf(data, filename, read_image, max_pages)
     return fn(data, filename)

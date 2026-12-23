@@ -23,6 +23,7 @@ fi
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
 "$PREFIX/venv/bin/pip" install -q "$REPO[ocr]"
 mkdir -p "$HOME/.local/bin"
+bash "$REPO/deploy/ocr.sh" || echo "OCR nicht eingerichtet"
 ln -sf "$PREFIX/venv/bin/stan" "$HOME/.local/bin/stan"
 
 echo "== WhatsApp-Sidecar"
