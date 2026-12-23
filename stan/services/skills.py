@@ -409,7 +409,23 @@ def report(res: dict) -> str:
     parts = [head]
     if res["final"]:
         parts.append(res["final"][:3500])
-    writes = [a for a in res["actions"] if a.get("status") != "gelesen"]
+    done = []
+    for o in res["outputs"]:
+        try:
+            d = json.loads(o["text"]) if o["tool"] in ("create_file", "mail_draft") else {}
+        except ValueError:
+            d = {}
+        r = d.get("ergebnis") if isinstance(d.get("ergebnis"), dict) else d
+        if o["tool"] == "create_file" and r.get("document_id"):
+            done.append(f"• Datei erstellt: {r.get('datei') or r.get('title') or ''} [{r['document_id']}]".replace("  ", " "))
+        elif o["tool"] == "mail_draft" and r.get("entwurf"):
+            files = ", ".join(r.get("anhänge") or [])
+            to = f"an {r['an']}" if "@" in str(r.get("an")) else "Empfänger fehlt noch (in der Vorlage stand keine Mailadresse)"
+            done.append(f"• Gmail-Entwurf {r['entwurf']}: „{r.get('betreff', '')}“, {to}" + (f", Anhang: {files}" if files else ""))
+    if done:
+        parts.append("Erledigt\n" + "\n".join(done))
+    writes = [a for a in res["actions"] if a.get("status") != "gelesen"
+              and not (a.get("status") == "erledigt" and done and a.get("op") in ("create_file", "mail_draft"))]
     if writes:
         parts.append("Aktionen: " + action_line(writes))
     if res["error"]:

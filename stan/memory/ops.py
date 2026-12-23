@@ -212,7 +212,9 @@ def _active_change(app, args, scope):
     else:
         lines.pop(hits[0])
     h = _write(app, p, "\n".join(lines) + "\n")
-    return OpResult({"text": old, "status": "geändert" if args["action"] == "change" else "abgehakt"},
+    rest = [t[:80] for _, t in app.memory.open_items()]
+    return OpResult({"text": old, "status": "geändert" if args["action"] == "change" else "abgehakt",
+                     "bleibt offen (nicht erwähnt = nicht abhaken)": rest[:12]},
                     target_ref="active_context.md", after_hash=h)
 
 

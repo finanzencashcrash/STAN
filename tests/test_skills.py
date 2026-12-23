@@ -182,7 +182,7 @@ def test_posting_triggers_skill_and_runs_to_mail_draft(gapp, docs):
     assert "jobs@muster.de" in raw and "zwei Jahre Controlling" in raw and "hiermit bewerbe" not in raw
     assert not app.fake_google.sent                     # gesendet wird nichts ohne ok CODE
     msg = sent[-1][1]
-    assert "fertig" in msg and "mail_draft: erledigt" in msg and "abgelegt" in msg
+    assert "fertig" in msg and "Gmail-Entwurf ENT1" in msg and "abgelegt" in msg
     hist = app.sessions.history(conv.conv_id)[-1]
     assert hist["meta"]["skill"] == "bewerbung" and "mail_draft" in json.dumps(hist["meta"]["actions"])
     t = app.ledger.get(task[0].task_id)

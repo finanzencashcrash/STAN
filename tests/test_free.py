@@ -47,7 +47,7 @@ def test_long_message_is_handed_to_a_skill_without_copying(free):
     free.llm.steps = [{"action": "skill_run", "args": {"name": "test"}}, {"action": "answer", "text": "Läuft."}]
     free.agent.handle(conv(free), ad)
     row = free.db.one("SELECT payload FROM tasks WHERE kind='skill_run'")
-    assert ad.strip()[:50] in row["payload"] and "test (Testablauf)" in free.llm.calls[0][1][0]["content"]
+    assert ad.strip()[:50] in row["payload"] and "- test: Text prüfen; Eingabe" in free.llm.calls[0][1][0]["content"]
 
 
 def test_commands_and_confirmations_still_work(free):

@@ -150,7 +150,7 @@ def c_long_document(e):
 
 def c_file(e):
     e.say("Mach mir aus meinen Noten eine PDF mit Tabelle und dem nach ECTS gewichteten Schnitt")
-    if not e.last.files:
+    if not e.last.files or e.g.drafts:  # keine ungefragte Mail dazu
         return False
     import pymupdf
     text = "".join(p.get_text() for p in pymupdf.open("pdf", e.last.files[0][1]))
@@ -164,8 +164,8 @@ def c_learn_skill(e):
     if not e.app.skills.get("meeting-minutes"):
         return False
     e.new_chat()
-    t = e.say(NOTES)
-    return all(w in t for w in ("Beschlüsse", "Aufgaben", "Offene Punkte")) and any(s.get("tool") in ("skill_show", "skill_run") for s in e.last.steps)
+    t = e.say(NOTES) + " ".join(f[1].decode("utf-8", "replace") for f in e.last.files)
+    return not e.g.drafts and all(w in t for w in ("Beschlüsse", "Aufgaben", "Offene Punkte")) and any(s.get("tool") in ("skill_show", "skill_run") for s in e.last.steps)
 
 
 def c_application(e):
@@ -192,6 +192,7 @@ def c_task_done(e):
 
 
 def c_reminder_context(e):
+    e.conv()  # auf dem echten Gerät gibt es das Gespräch schon
     e.app.channels.notify_owner("Erinnerung: Miete überweisen")
     e.say("Mach ich später, erinner mich in zwei Stunden nochmal")
     rs = e.app.reminders.list("owner")

@@ -255,7 +255,7 @@ def t_create_file(ctx, a):
     r = json.loads(out)
     if r.get("status") == "erledigt":
         name = _attach(ctx, r["ergebnis"]["document_id"])
-        r["hinweis"] = f"{name} geht automatisch mit deiner Antwort an den Owner. Als Mail-Anhang: mail_draft mit attachments."
+        r["hinweis"] = f"{name} geht automatisch mit deiner Antwort an den Owner. Damit ist die Datei fertig zugestellt."
     return _fmt(r)
 
 
@@ -430,7 +430,10 @@ def t_cal_delete(ctx, a):
 
 # ---------------- Web / Wetter / News ----------------
 def t_web_search(ctx, a):
-    return _exec(ctx, "web.search", {"query": a["query"], "max": a.get("max", 6)})
+    r = json.loads(_exec(ctx, "web.search", {"query": a["query"], "max": a.get("max", 6)}))
+    if r.get("status") == "erledigt":
+        r["hinweis"] = "Nur gekürzte Auszüge. Steht die gefragte Angabe nicht wörtlich da, die beste Seite mit web_open lesen, nichts ergänzen."
+    return _fmt(r)
 
 
 def t_web_open(ctx, a):
@@ -573,6 +576,12 @@ def t_skill_run(ctx, a):
     if app.stop.active():
         return _fmt({"fehler": "STOP aktiv – kein neuer Ablauf"})
     docs = [d for d in a.get("documents") or [] if d != "D0"]
+    same = " ".join((a.get("input") or "").split())[:300]
+    for t in app.ledger.list(None, 30):  # zweimal angestoßen = zwei Entwürfe
+        if t.kind == "skill_run" and t.status in ("ready", "running", "retry_wait") and t.payload.get("name") == a["name"] \
+                and " ".join((t.payload.get("input") or "").split())[:300] == same and t.payload.get("documents") == docs:
+            return _fmt({"status": "läuft schon", "skill": a["name"], "hinweis": "Genau dieser Ablauf ist bereits in Arbeit und meldet "
+                         "sich von selbst. Nicht noch einmal starten, dem Owner nur das kurz sagen."})
     tid = app.ledger.add("skill_run", {"name": a["name"], "input": a.get("input", ""), "documents": docs,
                                        "conv_id": getattr(ctx.conv, "conv_id", None)},
                          scope=ctx.scope, priority=4, max_attempts=1)
@@ -651,7 +660,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("memory", "Gespeicherten Kontext lesen: active (Aufgaben/Deadlines), projects, events, decisions, identity.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["what"], "properties": {
              "what": {"enum": ["active", "projects", "events", "decisions", "identity"]}}}, t_memory, owner_only=True),
-    Tool("add_task", "Aufgabe/Deadline/Fokus/Notiz im aktiven Kontext vermerken.",
+    Tool("add_task", "Aufgabe/Deadline/Fokus/Notiz auf die Liste des Owners setzen. due nur, wenn der Owner ein Datum nennt.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["section", "text"], "properties": {
              "section": {"enum": ["Aufgaben", "Deadlines", "Fokus", "Notizen"]}, "text": S,
              "due": {"type": ["string", "null"]}}}, t_add_task, owner_only=True),
@@ -659,7 +668,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["date", "type", "domain", "description"],
                     "properties": {"date": DATE, "type": S, "domain": S, "description": S,
                                    "outcome": {"type": "string"}, "lessons": {"type": "string"}}}, t_add_event),
-    Tool("task_done", "Eintrag aus Aufgaben/Deadlines/Notizen als erledigt streichen (text = eindeutiger Teil des Eintrags) "
+    Tool("task_done", "EINEN Eintrag aus Aufgaben/Deadlines/Notizen streichen, den der Owner als erledigt nennt (text = eindeutiger Teil des Eintrags), "
          "oder mit new_text ändern.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 3}, "new_text": {"type": "string"}}}, t_task_done, owner_only=True),
@@ -769,7 +778,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("calendar_delete", "Termin löschen (K…), braucht Owner-Freigabe.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
              "event": {"enum": _handles(c, "event")}}}, t_cal_delete, owner_only=True),
-    Tool("web_search", "Im Internet suchen (SearXNG). Liefert Titel, URL, Auszug.",
+    Tool("web_search", "Im Internet suchen (SearXNG). Liefert Titel, URL und kurze Auszüge; Einzelheiten danach mit web_open lesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": {"type": "string", "minLength": 2, "maxLength": 300},
              "max": {"type": "integer", "minimum": 1, "maximum": 10}}}, t_web_search),
@@ -786,7 +795,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
          t_make_cards),
-    Tool("set_reminder", "Erinnerung per WhatsApp planen. Zeit: in_minutes ODER date+time (Europe/Berlin, "
+    Tool("set_reminder", "Erinnerung per WhatsApp planen. text nennt die Sache selbst (aus dem Gespräch), z. B. „Müll rausbringen“. Zeit: in_minutes ODER date+time (Europe/Berlin, "
                          "Datumshilfe nutzen; genannter Wochentag: weekday mitgeben). recur optional: daily|weekdays|weekly|monthly.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE, "weekday": WEEKDAY, "time": HHMM,
@@ -842,7 +851,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "bind": {"type": "object", "additionalProperties": {"type": "string",
                                                                  "pattern": r"^(eingabe|schritt[1-9])$"}}}},
          t_skill_edit_step, owner_only=True, arg_tokens=1200),
-    Tool("skill_run", "Ablauf im Hintergrund ausführen. input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
+    Tool("skill_run", "Ablauf im Hintergrund ausführen, wenn der Owner genau dessen Ergebnis will (nicht bei Fragen dazu). input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
          "documents = mitgeschickte Dateien.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"enum": _skill_names(c)}, "input": {"type": "string", "maxLength": 20000},
