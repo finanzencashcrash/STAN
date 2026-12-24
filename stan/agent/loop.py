@@ -899,7 +899,7 @@ class Agent:
                 text = ""
             for a in ctx.pending_approvals:
                 detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{a.preview[:1200]}"
-                text += f"\n\nFreigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
+                text += f"\n\nNoch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
             text = text.strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
