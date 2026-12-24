@@ -694,3 +694,9 @@ def test_waiting_for_approval_is_never_reported_as_done(e):
     e.app.llm.steps = [look, drop(None), claim, claim]
     t = e.say("Zahnarzt kannste knicken")
     assert "wurde gelöscht" not in t and t.startswith("Noch nicht ausgeführt")
+
+
+def test_a_too_narrow_mail_search_is_no_dead_end(e):
+    from stan.agent.tools import TurnContext, run_tool
+    r = json.loads(run_tool(TurnContext(e.app, e.conv(), "owner", "owner"), "mail_search", {"query": "from:keller subject:frist ultimatum"}))
+    assert r["mails"] == [] and any("Keller" in m["von"] for m in r["neueste_im_posteingang"]) and "ultimatum" in r["hinweis"]
