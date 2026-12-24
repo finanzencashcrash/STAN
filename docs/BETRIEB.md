@@ -489,6 +489,7 @@ und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran
 - **Antworten auch nicht.** Ist WhatsApp getrennt, wartet alles im Ausgang und kommt in der richtigen Reihenfolge nach (bis vier Tage).
 - **Dazwischenreden geht.** Eine Nachricht, während er arbeitet, erreicht die laufende Arbeit beim nächsten Schritt. `/stop` und `/status` wirken sofort.
 - **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter. Mehrere wechseln sich ab.
+  Dauert ein Auftrag länger, kommt nach 10 Minuten ein Zwischenstand, danach in wachsendem Abstand. `/status` zeigt jederzeit, woran er sitzt und wann zuletzt etwas passiert ist.
 - **Ausfälle meldet er einmal:** Modell oder WhatsApp länger als zehn Minuten weg, Google-Anmeldung abgelaufen, ein Auftrag hängt endgültig, eine Datei im
   Eingangsordner ist nicht lesbar. Volle Platte, knapper Speicher und ein altes Backup stehen im Briefing.
 - Alle Dienste starten nach einem Absturz von selbst neu.

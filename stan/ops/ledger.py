@@ -142,8 +142,9 @@ class Ledger:
                 raise LeaseLost(lease.task_id)
 
     def finish(self, lease: Lease, status: str, *, result: dict | None = None, error: str | None = None,
-               retry_after_s: int | None = None, approval_id: str | None = None, uncounted: bool = False) -> None:
-        """uncounted: Der Versuch zählt nicht (z. B. Modell war nur belegt), sonst reicht danach ein einziger echter Fehler."""
+               retry_after_s: int | None = None, approval_id: str | None = None, uncounted: bool = False, progress: bool = False) -> None:
+        """progress: Eine Runde ist geschafft, frühere Fehler zählen nicht mehr. Sonst legten drei über Stunden verteilte einen langen Auftrag still.
+        uncounted: Der Versuch zählt nicht (z. B. Modell war nur belegt), sonst reicht danach ein einziger echter Fehler."""
         assert status in STATES
         now = utcnow()
         with self.db.tx() as c:
@@ -155,7 +156,9 @@ class Ledger:
                       "approval_id=COALESCE(?, approval_id), updated_at=? WHERE task_id=?",
                       (status, json.dumps(result, ensure_ascii=False) if result is not None else None, error, nb,
                        approval_id, iso(now), lease.task_id))
-            if uncounted:
+            if progress:
+                c.execute("UPDATE tasks SET attempts=0 WHERE task_id=?", (lease.task_id,))
+            elif uncounted:
                 c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1) WHERE task_id=?", (lease.task_id,))
             c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
 

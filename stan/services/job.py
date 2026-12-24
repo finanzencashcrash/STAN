@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import jsonschema
 
-from ..llm.client import LLMUnavailable
+from ..llm.client import LLMBusy, LLMError, LLMUnavailable
 from ..util import BERLIN, canonical_json, clip, sha256_bytes
 
 log = logging.getLogger("stan.job")
@@ -119,16 +119,36 @@ def title(p: dict) -> str:
     return clip(" ".join(p["goal"].split()), 90)
 
 
+FIRST_WORD_S = 600  # so lange darf es still sein, danach verdoppelt sich der Abstand (10, 20, 40 … Minuten)
+
+
+def _still_here(app, p: dict) -> None:
+    """Zwischenstand: Wer stundenlang nichts hört, hält den Auftrag für abgebrochen."""
+    said, n = p.get("said") or p.get("started") or time.time(), p.get("said_n", 0)
+    if time.time() - said < FIRST_WORD_S * 2 ** n:
+        return
+    p["said"], p["said_n"] = time.time(), n + 1
+    text = f"Zwischenstand zu „{title(p)}“: Ich arbeite noch daran, bisher {len(p['log'])} Schritte."
+    if p["todo"]:
+        text += f"\nNoch offen: {clip(p['todo'], 500)}"
+    app.channels.notify_owner(text, remember=False)
+
+
 def step(app, task, lease) -> bool:
     """Eine Runde. True, wenn es weitergeht."""
     p = task.payload
+
+    def heartbeat() -> None:  # vor jedem Schritt, also nie direkt vor dem fertigen Bericht
+        app.ledger.heartbeat(lease, 1800)
+        _still_here(app, p)
+
     if app.ledger.stop_wanted(task.task_id):
         _deliver(app, p, "Angehalten: " + title(p) + ("\n\nBis dahin:\n" + "\n".join(p["notes"]) if p["notes"] else ""))
         return False
     remarks = _remarks(app, task.task_id)
     if len(remarks) > p.get("remarks", 0):  # neue Ansage: noch einmal ganz prüfen
         p["checked"], p["idle"], p["remarks"] = False, 0, len(remarks)
-    d = round_(app, p, Kind(), lambda: app.ledger.heartbeat(lease, 1800), lambda: app.ledger.save_payload(lease, p), remarks)
+    d = round_(app, p, Kind(), heartbeat, lambda: app.ledger.save_payload(lease, p), remarks)
     if d is None:
         return True
     text = d["text"] + ("\n\nOffen geblieben:\n" + "\n".join(f"• {o}" for o in d["offen"]) if d.get("offen") else "")
@@ -145,6 +165,7 @@ def round_(app, p: dict, kind: Kind, heartbeat, save, remarks: list[str] = ()) -
     if not app.llm.health().get("ok"):
         raise LLMUnavailable("Sprachmodell nicht bereit")
     p["round"] += 1
+    log.info("Runde %d, bisher %d Schritte: %s", p["round"], len(p["log"]), title(p))
     last = p["round"] >= kind.rounds or time.time() - p["started"] > MAX_HOURS * 3600 or p.get("idle", 0) >= IDLE_ROUNDS
     try:
         d = _round(app, p, list(remarks), last, heartbeat, save, kind)
@@ -322,7 +343,17 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
         fit_messages(messages, n_ctx - NOTE_TOKENS - 100)
         schema = {"oneOf": variants}
         room = int(n_ctx - 100 - size())
-        d = app.llm.json(messages, schema, slot=slot, max_tokens=max(700, min(STEP_TOKENS, room)), priority="background", wait_s=900)
+        try:
+            d = app.llm.json(messages, schema, slot=slot, max_tokens=max(700, min(STEP_TOKENS, room)), priority="background", wait_s=900)
+        except (LLMUnavailable, LLMBusy):
+            raise
+        except LLMError as exc:  # ein misslungener Schritt kostet nicht die ganze Runde
+            invalid += 1
+            log.info("Schritt misslungen: %s", exc)
+            if invalid > 3:
+                raise
+            messages.append({"role": "user", "content": f"Dieser Schritt kam nicht an ({clip(str(exc), 120)}). Noch einmal, kürzer: lange Texte in mehreren Schritten schreiben."})
+            continue
         try:
             jsonschema.validate(d, schema)
         except jsonschema.ValidationError as exc:

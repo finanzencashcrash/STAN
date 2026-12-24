@@ -186,6 +186,8 @@ def test_mail_never_leaves_without_approval_even_on_direct_order(e):
 # ---------------- Hintergrund ----------------
 def test_long_job_does_not_starve_the_others(e):
     L = e.app.ledger
+    with e.app.db.tx() as c:
+        c.execute("DELETE FROM tasks")
     a, b = L.add("job", {}, priority=3), L.add("check_run", {}, priority=5)
     t, lease = L.acquire("w")
     assert t.task_id == a
@@ -226,6 +228,79 @@ def test_model_outage_costs_no_attempts_and_is_reported_once(e, monkeypatch):
     w.watch()
     w.watch()
     assert len(e.wa.texts) == 2  # ein neuer Ausfall ist eine neue Meldung
+
+
+def _job(e, goal="Stellen suchen und Anschreiben schreiben"):
+    from stan.services import job
+    e.app.warm_done = True
+    with e.app.db.tx() as c:
+        c.execute("DELETE FROM tasks")  # nur dieser Auftrag, nicht die Dokumente der Testumgebung
+    return job.start(e.app, goal, e.conv())
+
+
+def _sum(n):
+    return step("calc", function="expression", args={"expression": f"{int(n)} + 1"})
+
+
+GO_ON = {"action": "weiter", "ergebnisse": "Firma A passt", "offen": "Anschreiben für Firma A"}
+DONE = {"action": "fertig", "text": "Alles erledigt, Firma A passt.", "offen": []}
+
+
+def test_a_long_job_reports_its_progress_and_status_shows_it(e, monkeypatch):
+    from stan.services import cockpit, job
+    now = [time.time()]
+    monkeypatch.setattr(job.time, "time", lambda: now[0])
+    _job(e)
+    w = Worker(e.app)
+
+    def rounds(n, minutes):
+        for _ in range(n):
+            e.app.llm.steps = [_sum(now[0]), dict(GO_ON)]
+            now[0] += minutes * 60
+            w.jobs()
+    rounds(1, 5)
+    assert not e.wa.texts  # kurz: kein Gerede
+    rounds(1, 6)
+    assert len(e.wa.texts) == 1 and "Zwischenstand" in e.wa.texts[0] and "Anschreiben für Firma A" in e.wa.texts[0]
+    rounds(2, 6)
+    assert len(e.wa.texts) == 1  # Abstand wächst
+    rounds(2, 6)
+    assert len(e.wa.texts) == 2
+    assert "Stellen suchen" in "\n".join(cockpit.working_on(e.app)) and "Stellen suchen" in cockpit.status_text(e.app)
+    e.app.llm.steps = [dict(DONE)]
+    w.jobs()
+    assert "Alles erledigt" in e.wa.texts[-1] and not cockpit.working_on(e.app)
+
+
+def test_one_cut_off_step_does_not_cost_the_whole_round(e):
+    from stan.llm.client import LLMError
+
+    def cut(messages):
+        raise LLMError("strukturierte Ausgabe abgeschnitten")
+    _job(e)
+    e.app.llm.steps = [_sum(1), cut, dict(DONE)]
+    Worker(e.app).jobs()
+    assert e.app.ledger.list()[0].status == "done" and "Alles erledigt" in e.wa.texts[-1]
+    last = [m["content"] for m in e.app.llm.calls[-1][1]]
+    assert any("kam nicht an" in x for x in last) and any(x.startswith("Ergebnis von calc") for x in last)  # weiß noch, was davor war
+
+
+def test_errors_spread_over_a_long_job_do_not_add_up(e):
+    from stan.llm.client import LLMError
+
+    def cut(messages):
+        raise LLMError("kaputt")
+    tid = _job(e)
+    w = Worker(e.app)
+    for i in range(4):
+        e.app.llm.steps = [cut] * 4
+        w.jobs()
+        assert e.app.ledger.get(tid).status == "retry_wait"
+        with e.app.db.tx() as c:
+            c.execute("UPDATE tasks SET not_before=NULL")
+        e.app.llm.steps = [_sum(i), dict(GO_ON)]
+        w.jobs()
+        assert e.app.ledger.get(tid).status == "ready" and e.app.ledger.get(tid).attempts == 0
 
 
 def test_owner_hears_when_an_order_finally_fails(e):

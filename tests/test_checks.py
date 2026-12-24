@@ -99,7 +99,7 @@ def test_repeated_failures_notify_once(app):
 
     out = []
     for _ in range(4):
-        app.llm.steps = [boom]
+        app.llm.steps = [boom] * 4  # ein einzelner misslungener Schritt bricht den Lauf nicht mehr ab
         out.append(C.execute(app, c["id"]))
     assert [bool(x) for x in out] == [False, False, True, False]
 

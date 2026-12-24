@@ -849,8 +849,8 @@ class Agent:
                   notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {done}".strip(), kept=sorted(ctx.kept),
                   private=any(s.get("tool") in PRIVATE | {"read_more"} for s in steps), foreign=not direct(ctx))
         ctx.record("keep_working", "gestartet", text=goal or r.text)
-        reply = self._finish(conv, r, ctx, ws, steps, "Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter, bis es fertig ist, "
-                             "und schicke dir dann das Ergebnis.", "", t_start, quoted)
+        reply = self._finish(conv, r, ctx, ws, steps, "Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter und schicke dir das Ergebnis, "
+                             "das kann eine Stunde oder länger dauern. Zwischendurch melde ich mich mit dem Stand.", "", t_start, quoted)
         reply.handed_over = True
         return reply
 

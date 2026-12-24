@@ -41,6 +41,22 @@ def abilities(app) -> dict[str, bool]:
             "GitHub/Skills": bool(app.cfg.github.enabled and app.cfg.skills.enabled)}
 
 
+def working_on(app) -> list[str]:
+    """Woran STAN im Hintergrund sitzt und wann dabei zuletzt etwas passiert ist: So ist ein langer Auftrag von einem hängenden zu unterscheiden."""
+    from datetime import datetime
+    from ..util import BERLIN
+    from .briefing import ORDERED, task_title
+    states = {"running": "in Arbeit", "ready": "ist gleich wieder dran", "retry_wait": "neuer Versuch folgt", "blocked": "hängt", "outcome_unknown": "Ausgang unklar"}
+    out = []
+    for t in app.ledger.unfinished().values():
+        if t.kind in ORDERED:
+            moved = app.db.one("SELECT updated_at FROM tasks WHERE task_id=?", (t.task_id,))["updated_at"]
+            steps = f", {len(t.payload['log'])} Schritte" if t.kind == "job" and t.payload.get("log") else ""
+            out.append(f"• {task_title(app, t)}: {states[t.status]}{steps}, zuletzt {datetime.fromisoformat(moved).astimezone(BERLIN):%d.%m. %H:%M}"
+                       + (f" ({t.last_error[:120]})" if t.last_error else ""))
+    return out[:8]
+
+
 def status_text(app) -> str:
     s = status(app)
     lines = ["STAN Status"]
@@ -49,6 +65,7 @@ def status_text(app) -> str:
                  + (f" (ctx {s['llm'].get('n_ctx')})" if s['llm'].get('n_ctx') else ""))
     if s["llm_last"]:
         lines.append(f"  letzter Aufruf: {s['llm_last']}")
+    lines += working_on(app)
     lines.append(f"• Tasks: {s['tasks'] or 'keine'} · Outbox offen {s['outbox_pending']}, fehlerhaft {s['outbox_failed']}")
     lines.append(f"• Freigaben offen: {s['approvals_pending']}")
     lines.append(f"• Wissen: {s['documents']} Dokumente, {s['knowledge']} Knowledge, {s['events']} Events, "

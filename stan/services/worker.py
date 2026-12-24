@@ -185,11 +185,11 @@ class Worker:
                 step = job.step if task.kind == "job" else worklist.step
                 more = step(app, task, lease)
                 # zwischen zwei Einträgen kommen auch andere Aufgaben an die Reihe
-                app.ledger.finish(lease, "ready" if more else "done", uncounted=more)
+                app.ledger.finish(lease, "ready" if more else "done", uncounted=more, progress=more)
             elif task.kind == "check_run":
                 from .checks import step
                 more, msg, files = step(app, task.payload, lambda: app.ledger.heartbeat(lease, 1800), lambda: app.ledger.save_payload(lease, task.payload))
-                app.ledger.finish(lease, "ready" if more else "done", result=None if more else {"notified": bool(msg)}, uncounted=more)
+                app.ledger.finish(lease, "ready" if more else "done", result=None if more else {"notified": bool(msg)}, uncounted=more, progress=more)
                 if msg:
                     app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders", files=files,
                                               remember=not _known_conv(app, task.payload["check_id"]))
