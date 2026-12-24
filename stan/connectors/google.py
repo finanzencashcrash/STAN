@@ -500,6 +500,12 @@ class Google:
         return {"attachments": [a["filename"] for a in atts], "handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
                 "subject": hd.get("subject", ""), "body": self._text(texts, m.get("id"))}
 
+    def draft_delete(self, handle: str) -> None:
+        did, _ = self.resolve(handle, "draft")
+        self._req("DELETE", f"{GMAIL}/drafts/{did}")
+        with self.app.db.tx() as c:
+            c.execute("DELETE FROM ext_refs WHERE handle=?", (handle.upper(),))
+
     def draft_send(self, handle: str) -> dict:
         if not self.draft_get(handle)["to"]:
             raise GoogleError(f"In {handle} fehlt der Empfänger – erst mit mail_draft (draft={handle}, to=…) ergänzen")

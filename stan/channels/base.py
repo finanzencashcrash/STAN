@@ -155,7 +155,7 @@ class ChannelHub:
             reply_fn(f"Verstanden: „{text}“\n\n{reply.text}" if spoken else reply.text)
             self._send_files(ch, msg, reply)
             n = self.app.cfg.notify  # für eigene Nachrichten (Chat mit dir selbst) meldet WhatsApp am Handy nichts
-            if role == "owner" and msg.channel == "whatsapp" and n.answers and time.monotonic() - started >= n.answers_after_s:
+            if role == "owner" and msg.channel == "whatsapp" and n.answers and not getattr(reply, "handed_over", False) and time.monotonic() - started >= n.answers_after_s:
                 self.app.push.send("STAN: Fertig", "Die Antwort steht in WhatsApp.")
             if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:

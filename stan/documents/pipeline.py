@@ -380,6 +380,19 @@ class DocumentService:
                 pass
 
     # ---------- Lesen ----------
+    def keep_source(self, scope: str, document_id: str, text: str) -> None:
+        """Ursprungstext eines selbst erstellten Dokuments: Aus PDF oder Word ließe er sich nicht verlustfrei zurückholen."""
+        safe_write_bytes(self.L.scope_root(scope), Path("documents") / "derived" / document_id / "source.md", text.encode())
+
+    def source(self, scope: str, document_id: str) -> str:
+        try:
+            return safe_read_bytes(self.L.scope_root(scope), Path("documents") / "derived" / document_id / "source.md").decode()
+        except FileNotFoundError:
+            name, data = self.original(scope, document_id)
+            if name.lower().endswith((".md", ".txt", ".csv")):
+                return data.decode("utf-8", "replace")
+            return "\n\n".join(s["text"] for s in self.segments(scope, document_id))
+
     def segments(self, scope: str, document_id: str) -> list[dict]:
         base = self.L.scope_root(scope)
         try:

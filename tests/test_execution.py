@@ -100,11 +100,12 @@ def test_history_contains_action_and_approval_line(app):
     r = app.agent.handle(conv, "Schreib Anna per WhatsApp an 4915112345678: Bin gleich da")
     code = r.approvals[0].short_code
     msgs = broker.history_messages(app, conv)
-    assert f"[Aktionen: send_message: Freigabe {code} offen]" in msgs[-1]["content"]
+    assert msgs[-1] == {"role": "user", "content": f"[Aktionen: send_message: Freigabe {code} offen]"}  # nie in STANs eigener Antwort
+    assert "Aktionen" not in msgs[-2]["content"]
     # Freigabe per Code landet ebenfalls im Verlauf – das Modell weiß danach, dass sie erledigt ist
     assert app.agent.handle(conv, f"ok {code}").text.startswith("Erledigt") and sent
     msgs = broker.history_messages(app, conv)
-    assert msgs[-2]["content"] == f"ok {code}" and "message.send: erledigt" in msgs[-1]["content"]
+    assert msgs[-3]["content"].endswith(f"ok {code}") and "message.send: erledigt" in msgs[-1]["content"]
 
 
 def test_action_line_is_prefix_stable(app):
@@ -115,7 +116,7 @@ def test_action_line_is_prefix_stable(app):
     app.llm.answers = ["Gern."]
     app.agent.handle(conv, "Danke")
     second = broker.history_messages(app, conv)
-    assert second[:len(first)] == first
+    assert second[:len(first) - 1] == first[:-1] and second[len(first) - 1]["content"].startswith(first[-1]["content"])
     assert "set_reminder: erledigt" in first[-1]["content"]
 
 

@@ -94,8 +94,19 @@ def test_step_limit(app):
     ingest(app, "a.txt", b"Text ueber Risiken.")
     app.llm.steps = [{"action": "search", "args": {"query": f"risiko {i}"}} for i in range(20)]
     app.llm.answers = [lambda msgs: "LIMIT" if "Schrittlimit" in last_user_content(msgs) else "?"]
+    app.cfg.agent.finish_jobs = False
     r = app.agent.handle(owner_conv(app), "Was steht im Skript zu Risiken?")
     assert r.text == "LIMIT" and len(r.steps) == MIN_STEPS
+
+
+def test_step_limit_hands_the_job_over_instead_of_stopping(app):
+    ingest(app, "a.txt", b"Text ueber Risiken.")
+    app.llm.steps = [{"action": "search", "args": {"query": f"risiko {i}"}} for i in range(MIN_STEPS)] + [
+        {"auftrag": "Alle Risiken sammeln", "ergebnisse": "Bisher zwei gefunden", "offen": "Kapitel 3"}]
+    r = app.agent.handle(owner_conv(app), "Was steht im Skript zu Risiken?")
+    assert r.handed_over and "im Hintergrund weiter" in r.text
+    job = next(t for t in app.ledger.list() if t.kind == "job")
+    assert "Alle Risiken sammeln" in job.payload["goal"] and "Was steht im Skript" in job.payload["goal"] and "Kapitel 3" in job.payload["notes"][0]
 
 
 def test_invalid_step_is_rejected_not_executed(app):

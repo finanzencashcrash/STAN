@@ -33,7 +33,7 @@ Actions:
 - Changes only via tools. Status "freigabe_nötig" = not done yet; the owner sees the request below your reply, say what it is for.
 - Do what was asked, nothing extra: no unrequested mails, files, events.
 - Act, don't announce: call the tool, then report. Owner asked: do it, no "soll ich?".
-- Several steps: keep calling tools until the whole job is done. Look things up instead of asking.
+- Several steps: keep calling tools until the whole job is done. Look up instead of asking. Too big for one reply: keep_working.
 - A listed skill fits: load it (skill_show) or run it (skill_run) first. No tool for the job: say exactly what is missing. Never pretend. New skills (skill_learn, skill_write) only when the owner wants one; otherwise at most suggest it.
 - "Merk dir"/lasting preference: remember. Owner corrects how you work: remember or skill_write.
 - Recurring checks = check_create (set_reminder only sends text). Offer one when useful.
@@ -60,7 +60,7 @@ STEP_INSTRUCTION_INLINE = """Next step as JSON:
 - User confirms ("ja", "mach", "los", "ok") something you proposed: call the tool now, details from the conversation.
 - {"action": "answer", "text": "<German, short, citations in [ ]>", "stand": "…"} only for a finished result, a real question back, or chat. {hint}
   stand = your honest check of that text: auskunft (information, chat), ausgefuehrt (done by a tool), rueckfrage (you need a detail),
-  nicht_gefunden (not or only partly found, or you send the owner to look somewhere himself), geht_nicht (no tool or access for it), noch_offen (you announce something not yet done).
+  nicht_gefunden (not or only partly found, or you send the owner to look somewhere himself), geht_nicht (no tool or access for it), noch_offen (you announce something not yet done, or ask whether to go on although the order is clear).
   The text states what WAS done (or the approval code), never what you are about to do.
 - Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args. Inside JSON strings quote with „…“, never with the \\" character."""
 
@@ -68,6 +68,7 @@ STANDS = ("auskunft", "ausgefuehrt", "rueckfrage", "nicht_gefunden", "geht_nicht
 # Nachfrage, wenn das Modell selbst sagt, dass es etwas nur angekündigt hat (höchstens einmal pro Turn)
 NUDGE_INSTRUCTION = ("That was only an announcement – nothing has been executed. Do not announce. "
                      "Call the matching tool now. If a detail is missing, ask one concrete question. "
+                     "Never ask whether to go on: go on. Too much for one reply: keep_working finishes it in the background. "
                      "If nothing is to be done, give the actual result.")
 
 MAX_TABLES_PER_DOC = 5  # große PDFs liefern oft dutzende Tabellen: nur wenige beschreiben, Rest per Werkzeug
@@ -126,8 +127,12 @@ def resolve_working_set(app, conv, text: str, new_docs: list[str]) -> list[str]:
     by_id = {m["document_id"]: m for m in docs}
     ws: list[str] = list(new_docs)
     for did in re.findall(r"\b[Dd](\d{1,6})\b", text):
-        if f"D{did}" in by_id:
-            ws.append(f"D{did}")
+        m = app.documents.manifest(conv.scope, f"D{did}") if f"D{did}" not in by_id else None
+        while m and m.get("superseded_by"):  # der Owner nennt noch die alte Kennung
+            m = app.documents.manifest(conv.scope, m["superseded_by"])
+        did = m["document_id"] if m else f"D{did}"
+        if did in by_id:
+            ws.append(did)
     for tid in re.findall(r"\b[Tt](\d{1,6})\b", text):
         ds = app.tables.get(conv.scope, f"T{tid}")
         if ds:
@@ -275,6 +280,10 @@ def facts_block(app) -> str:
 
 def running_block(app, conv) -> str:
     """Was in diesem Gespräch gerade läuft oder pausiert – das Modell entscheidet, ob die Nachricht dazu gehört."""
+    if conv.role == "owner" and (jobs := {h: t for h, t in app.ledger.unfinished().items() if t.kind == "job"}):
+        return "\n".join(f"Du arbeitest im Hintergrund an {h}: {t.payload['goal'][:300]} (Runde {t.payload['round']}, {len(t.payload['log'])} Schritte)"
+                         + (f"\nStand: {t.payload['notes'][-1][:500]}" if t.payload["notes"] else "") + (f"\nOffen: {t.payload['todo'][:300]}" if t.payload["todo"] else "")
+                         for h, t in jobs.items()) + "\nErgänzt oder ändert der Owner das: keep_working mit zu=A…"
     fl = app.finance.store.flow(conv.scope)
     if fl and fl["mode"] == "paused":
         return "Offen: Lebensplan-Fragebogen pausiert (weitermachen: lebensplan was=weiter)."
@@ -315,24 +324,43 @@ def action_line(actions: list[dict]) -> str:
     return "; ".join(parts)
 
 
-def render_entry(h: dict) -> str:
-    """Verlaufseintrag für den Prompt. Rein aus gespeicherten Daten abgeleitet, damit der Präfix stabil bleibt."""
-    content = h["content"]
-    if h["role"] != "assistant":
-        return content
+OWN_LOG = re.compile(r"(?s)\n*\[(?:Aktionen:|Nur angekündigt)[^\n]*\]?\s*$")
+
+
+def strip_log(text: str) -> str:
+    """Schreibt das Modell das Protokoll nach, gehört das weder zum Owner noch in den Verlauf: Es wäre erfunden."""
+    return OWN_LOG.sub("", text).strip() or text.strip()
+
+
+def protocol(h: dict) -> str:
+    """Was zu einem Eintrag wirklich ausgeführt wurde. Rein aus gespeicherten Daten abgeleitet, damit der Präfix stabil bleibt."""
     meta = h.get("meta") or {}
+    if h["role"] != "assistant":
+        return ""
     if meta.get("actions"):
-        return f"{content}\n[Aktionen: {action_line(meta['actions'])}]"
-    announce = bool(meta.get("announce"))
-    if announce:
-        return f"{content}\n[Nur angekündigt – nichts ausgeführt.]"
-    return content
+        return f"[Aktionen: {action_line(meta['actions'])}]"
+    return "[Nur angekündigt – nichts ausgeführt.]" if meta.get("announce") else ""
+
+
+def render_entry(h: dict) -> str:
+    text = strip_log(h["content"]) if h["role"] == "assistant" else h["content"]
+    return f"{text}\n{protocol(h)}".rstrip("\n")
 
 
 def history_messages(app, conv) -> list[dict]:
     """Aktiver Verlauf komplett (kein gleitendes Fenster – das würde den Cache-Präfix jedes Mal zerstören).
     Begrenzt wird blockweise über compact_history()."""
-    out = [{"role": h["role"], "content": render_entry(h)} for h in app.sessions.history(conv.conv_id, limit=200)]
+    out, done = [], []
+    for h in app.sessions.history(conv.conv_id, limit=200):
+        if h["role"] == "assistant":
+            out.append({"role": "assistant", "content": strip_log(h["content"])})
+            done.append(protocol(h))
+            continue
+        # Das Protokoll steht vor der nächsten Nachricht und nicht in STANs eigener Antwort: Dort hat er es nachgeahmt statt zu handeln
+        out.append({"role": h["role"], "content": "\n".join([*(x for x in done if x), h["content"]])})
+        done = []
+    if any(done):
+        out.append({"role": "user", "content": "\n".join(x for x in done if x)})
     if out and out[0]["role"] != "user":  # Verlauf beginnt mit einer Meldung von STAN (Erinnerung, neue Mail)
         out.insert(0, {"role": "user", "content": "(keine Nachricht – STAN meldet sich von selbst)"})
     return out

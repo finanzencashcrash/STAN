@@ -144,6 +144,16 @@ def _trash(app, a, scope):
     return OpResult({"im_papierkorb": len(done), "fehler": failed}, target_ref="gmail:trash")
 
 
+def _draft_delete_describe(app, a, scope):
+    d = _call(app.google.draft_get, a["draft"])
+    return f"Entwurf {a['draft']} löschen", f"An: {d['to'] or '-'}\nBetreff: {d['subject'] or '-'}\n\n{d['body'][:600]}\n\nEntwürfe löscht Gmail endgültig."
+
+
+def _draft_delete(app, a, scope):
+    _call(app.google.draft_delete, a["draft"])
+    return OpResult({"gelöscht": a["draft"]}, target_ref="gmail:drafts")
+
+
 ADDR = {"type": "string", "pattern": r"^[^\s\"<>]{3,200}@[^\s\"<>]{3,200}$"}
 MAX_SWEEP = 1000
 
@@ -386,6 +396,10 @@ def register(ex) -> None:
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
         _send, roles={"owner", "runtime", "system"}, approval="always", external=True, describe=_send_describe,
         target_state=_send_state, side_effects=["externe E-Mail"]))
+    ex.register(Operation("mail.draft_delete", {
+        "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
+        _draft_delete, roles={"owner", "runtime"}, approval="always", external=True, describe=_draft_delete_describe,
+        side_effects=["Gmail-Entwurf löschen"]))
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},

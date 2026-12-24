@@ -84,6 +84,9 @@ class FakeGoogle:
             self.sent.append(self.mail(body["id"]))
             self.drafts.pop(body["id"])
             return ok({"id": "sent1", "threadId": "t1"})
+        if (m := re.search(r"/drafts/(\w+)$", path)) and req.method == "DELETE":
+            self.drafts.pop(m.group(1))
+            return httpx.Response(204)
         if m := re.search(r"/drafts/(\w+)$", path):
             if req.method == "PUT":
                 self.drafts[m.group(1)] = body["message"]["raw"]

@@ -279,13 +279,27 @@ ist öffentlich, aber nicht offiziell zugesichert, sie kann sich ändern. Übert
 **Job-Alarme per Mail:** Portale, die Programme aussperren, schicken dir neue Stellen selbst, wenn du dort einen Alarm an dein Gmail
 einrichtest. STAN liest daraus Titel, Firma, Ort und Link und sucht die ganze Anzeige bei Bedarf woanders.
 
-**Frühere Ergebnisse:** Suchtreffer, gelesene Seiten und Mails bleiben lokal abgelegt (die letzten 60), damit du später
+**Frühere Ergebnisse:** Suchtreffer, gelesene Seiten und Mails bleiben lokal abgelegt (die letzten 300), damit du später
 nach den Links fragen kannst, ohne dass STAN neu suchen muss.
 
 **Listen abarbeiten** (`work_list`): „Mach zu allen ein Anschreiben“ läuft im Hintergrund, je Eintrag ein eigener Lauf (höchstens 60).
 Jeder fertige Eintrag kommt einzeln mit seiner Datei, am Ende eine Übersicht mit allem, was offen blieb. Ist ein Link gesperrt, sucht STAN
 dieselbe Sache auf einer anderen Seite und nennt dir die benutzte Quelle. Gesendet oder gelöscht wird dabei nichts. „Halt die Liste an“
 stoppt nach dem aktuellen Eintrag.
+
+**Aufträge zu Ende bringen** (`keep_working`): Was nicht in eine Antwort passt (viele Seiten sichten, alles bewerten, ein Dokument pflegen),
+läuft im Hintergrund in Runden weiter, bis es fertig ist. Jede Runde beginnt mit leerem Arbeitsspeicher und bekommt den Auftrag, die Notizen
+der bisherigen Runden und eine Liste der schon erledigten Aufrufe. Du bekommst eine Nachricht am Ende, mit Datei und Push, keine
+Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit, Schritten oder Platz scheitert oder er nach echter Arbeit nur noch
+ankündigt. Abschalten: `agent.finish_jobs: false`.
+- „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab der nächsten Runde.
+- Grenzen: höchstens 40 Runden oder 5 Stunden; zwei Runden ohne neuen Schritt beenden den Auftrag. Fehlt etwas, steht es unter „Offen geblieben“.
+- Gesendet, gelöscht oder in den Kalender geschrieben wird dabei nichts. Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
+  Links aus Ergebnissen und Seiten von Portalen, die du im Auftrag nennst.
+
+**Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
+neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen. Word- und
+PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
 
 ## Erinnerungen und Wochenplan
 
@@ -428,7 +442,7 @@ Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne d
   „Ausgeführt ist damit noch nichts.“
 - **Folge-Nachrichten:** „ja“, „mach“, „los“, „ok“ oder eine kurze Antwort auf eine Rückfrage übernehmen die
   Aufgabenklasse des vorigen Turns (z. B. Kalender), samt Werkzeugen und Bezug auf den ursprünglichen Auftrag.
-- **Verlauf mit Aktionen:** Hinter jeder Antwort steht im Prompt eine knappe Zeile wie
+- **Verlauf mit Aktionen:** Vor deiner nächsten Nachricht steht im Prompt eine knappe Zeile wie
   `[Aktionen: calendar_add: Freigabe ABCDE offen]` oder `[Nur angekündigt – nichts ausgeführt.]`.
   Entscheidungen mit `ok CODE` / `nein CODE` landen ebenfalls im Verlauf.
 - **Zusammenfassung statt Abschnitt:** Wird der Verlauf zu lang (`agent.history_tokens`), fasst STAN die ältere Hälfte

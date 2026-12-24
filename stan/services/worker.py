@@ -171,8 +171,9 @@ class Worker:
                 app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
             elif task.kind == "skill_run":
                 self.run_skill(task, lease)
-            elif task.kind == "work_list":
-                from .worklist import step
+            elif task.kind in ("work_list", "job"):
+                from . import job, worklist
+                step = job.step if task.kind == "job" else worklist.step
                 more = step(app, task, lease)
                 # zwischen zwei Einträgen kommen auch andere Aufgaben an die Reihe
                 app.ledger.finish(lease, "ready" if more else "done", uncounted=more)

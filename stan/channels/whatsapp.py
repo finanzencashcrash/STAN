@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 
 import httpx
 
@@ -11,6 +12,13 @@ from .base import Inbound
 
 log = logging.getLogger("stan.whatsapp")
 CHUNK = 3500
+
+
+def to_whatsapp(text: str) -> str:
+    """Markdown des Modells in WhatsApp-Schreibweise: fett ist hier *so*, Überschriften und benannte Links gibt es nicht."""
+    text = re.sub(r"(?m)^#{1,6}\s+(.+?)\s*#*$", lambda m: "*" + m.group(1).replace("*", "") + "*", text)
+    text = re.sub(r"\*{2,3}(?=\S)([^*\n]+?)(?<=\S)\*{2,3}", r"*\1*", text)
+    return re.sub(r"(?<!!)\[([^\]\n]+)\]\((https?://[^\s)]+)\)", lambda m: m.group(2) if m.group(1) == m.group(2) else f"{m.group(1)}: {m.group(2)}", text)
 
 
 def split_message(text: str, size: int = CHUNK) -> list[str]:
@@ -61,7 +69,7 @@ class WhatsAppChannel:
         return self._http.get("/qr", timeout=5).json()
 
     def send_text(self, to: str, text: str) -> None:
-        for part in split_message(text):
+        for part in split_message(to_whatsapp(text)):
             try:
                 r = self._http.post("/send", json={"to": to, "text": part})
             except httpx.TimeoutException as exc:

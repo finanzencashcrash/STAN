@@ -19,7 +19,7 @@ STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "bloc
 
 # Alles, was STAN im Hintergrund erledigt
 KINDS = ["mail_triage", "compile_document", "make_cards", "research", "skill_run", "check_run", "learn", "ahead", "reflection", "briefing",
-         "weekly_plan", "backup", "work_list"]
+         "weekly_plan", "backup", "work_list", "job"]
 
 
 class LeaseLost(Exception):

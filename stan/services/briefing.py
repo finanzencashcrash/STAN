@@ -68,7 +68,7 @@ def open_loops(app, horizon_days: int = 14) -> dict:
 
 # Eigene Hauswirtschaft kommt beim nächsten Mal von selbst wieder; Bestelltes soll der Owner gleich erfahren
 OWN_UPKEEP = ("briefing", "weekly_plan", "ahead", "learn", "reflection")
-ORDERED = ("research", "make_cards", "skill_run", "check_run", "work_list")
+ORDERED = ("research", "make_cards", "skill_run", "check_run", "work_list", "job")
 
 
 def task_title(app, t) -> str:
@@ -80,7 +80,10 @@ def task_title(app, t) -> str:
         name = (app.checks.get(p.get("check_id")) or {}).get("title")
     label = {"compile_document": "Dokument aufbereiten", "make_cards": "Lernkarten erstellen", "mail_triage": "Mail einordnen",
              "research": "Recherche", "check_run": "Prüfung", "skill_run": "Ablauf", "learn": "Aus Gesprächen lernen", "ahead": "Mitdenken",
-             "backup": "Backup", "briefing": "Briefing", "weekly_plan": "Wochenplan", "reflection": "Monatsrückblick", "work_list": "Liste"}.get(t.kind, "Aufgabe")
+             "backup": "Backup", "briefing": "Briefing", "weekly_plan": "Wochenplan", "reflection": "Monatsrückblick", "work_list": "Liste", "job": "Auftrag"}.get(t.kind, "Aufgabe")
+    if t.kind == "job":
+        from .job import title
+        name = f"{title(p)} (Runde {p['round']})"
     if t.kind == "work_list":
         name = f"{p['title']}, {len(p.get('done') or [])} von {len(p['items'])} angefangen"
     name = name or p.get("topic") or p.get("name") or p.get("mail")

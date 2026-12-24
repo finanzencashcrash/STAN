@@ -980,7 +980,7 @@ JOBS = {"10000-1-S": ("Werkstudent Controlling", "Nordwind GmbH", "Kiel", "Du un
 def _drain(e, n=30):
     w = Worker(e.app)
     for _ in range(n):
-        got = e.app.ledger.acquire("t", kinds=["work_list"], lease_s=600)
+        got = e.app.ledger.acquire("t", kinds=["work_list", "job"], lease_s=600)
         if not got:
             return
         w.run_task(*got)
@@ -1004,7 +1004,7 @@ def test_job_link_opens_the_whole_ad(e):
     out = run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-2-S"})
     assert "Monatsabschlüsse" in out and "Hafen AG" in out
     gone = json.loads(run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-9-S"}))
-    assert "nicht mehr vorhanden" in gone["fehler"] and "nur für diese Seite" in gone["hinweis"]
+    assert "nicht mehr online" in gone["fehler"] and "Gesperrt ist sie nicht" in gone["hinweis"]
 
 
 def test_page_links_and_embedded_data():
@@ -1020,7 +1020,7 @@ def test_whole_list_is_worked_off_in_the_background(e):
     e.net.jobs.update(JOBS)
     e.app.llm.steps = [step("job_search", was="Controlling", ort="Kiel"), step("answer", text="Drei Stellen.")]
     e.say("Such Stellen")
-    key = re.search(r"→ (L\d+)", e.app.agent.warm_messages(e.conv())[-2]["content"]).group(1)
+    key = re.search(r"→ (L\d+)", e.app.agent.warm_messages(e.conv())[-1]["content"]).group(1)
     e.app.llm.steps = [step("work_list", titel="Anschreiben", eintraege=[f"{key}:1-2", key], auftrag="Schreib ein Anschreiben als Datei."),
                        step("answer", text="Läuft.")]
     e.say("Mach zu allen ein Anschreiben")
@@ -1200,3 +1200,159 @@ def test_tags_spanning_lines_do_not_end_up_in_the_text(e):
     """Regression: Auf Seiten mit mehrzeiligen Tags bestand der gelesene Text zum großen Teil aus HTML-Resten."""
     raw = '<main\n class="a\n b"><!-- <p>alt</p>\n--><img\n src="x"\n alt="y"><p>Du planst\n Budgets.</p></main><p>Gehalt 3 &lt; 4 &amp; mehr</p>'
     assert e.app.web._visible(raw) == "Du planst\nBudgets.\nGehalt 3 < 4 & mehr"
+
+
+def _go_on(found, open_=""):
+    return {"action": "weiter", "ergebnisse": found, "offen": open_}
+
+
+def _done(text, *open_):
+    return {"action": "fertig", "text": text, "offen": list(open_)}
+
+
+def test_order_is_worked_through_until_done_and_the_document_updated(e):
+    """Regression (Screenshots 24.12.): viermal angekündigt, D12 nie geändert, weil es dafür kein Werkzeug gab."""
+    e.net.jobs.update(JOBS)
+    e.app.llm.steps = [step("create_file", filename="Stellenliste", format="md", content="# Stellen\n\n| Stelle | Bewertung |\n|---|---|\n| Hafen AG | offen |"),
+                       step("answer", text="Liste angelegt.")]
+    e.say("Leg eine Stellenliste an")
+    doc = e.app.documents.list("owner")[-1]["document_id"]
+    e.app.llm.steps = [step("keep_working", auftrag=f"Alle Stellen im Controlling bewerten und {doc} aktualisieren."), step("answer", text="Läuft.")]
+    e.say("Bewerte alle und aktualisiere das Dokument, arbeite einfach durch")
+    link = "https://www.arbeitsagentur.de/jobsuche/jobdetail/"
+    rounds = []
+
+    def second(m):
+        rounds.append(m[1]["content"])
+        return step("job_search", was="Controlling", ort="Kiel")  # schon in Runde 1 gelaufen
+    e.app.llm.steps = [step("job_search", was="Controlling", ort="Kiel"), step("web_open", url=link + "10000-1-S"), _go_on("Nordwind GmbH: 4 Sterne", "Hafen AG lesen"),
+                       second, step("web_open", url=link + "10000-2-S"),
+                       _done("Alles bewertet.", f"{doc} aktualisieren"),  # vergisst das Dokument: einmal nachfassen
+                       step("edit_document", document_id=doc, ersetzen=[{"alt": "| Hafen AG | offen |", "neu": "| Hafen AG | 5 Sterne |"}],
+                            anhaengen="| Nordwind GmbH | 4 Sterne |"),
+                       _done("Beide Stellen bewertet, die Liste ist aktuell.")]
+    n = len(e.wa.texts)
+    _drain(e)
+    assert "Nordwind GmbH: 4 Sterne" in rounds[0] and "Hafen AG lesen" in rounds[0] and "job_search Controlling" in rounds[0]
+    assert "schon aufgerufen" in "\n".join(m["content"] for c in e.app.llm.calls for m in c[1])
+    assert len(e.wa.texts) == n + 1 and "Beide Stellen bewertet" in e.wa.texts[-1]  # eine Nachricht, keine Ankündigungen
+    new = e.app.documents.list("owner")[-1]
+    assert e.app.documents.source("owner", new["document_id"]).rstrip().endswith("| Hafen AG | 5 Sterne |\n| Nordwind GmbH | 4 Sterne |")
+    assert new["supersedes"] == doc and all(t.kind != "job" for t in e.app.ledger.unfinished().values())
+    e.app.llm.steps = [step("answer", text="Ja.")]
+    e.say(f"Ist {doc} jetzt aktuell?")  # die alte Kennung führt zum neuen Stand
+    assert new["document_id"] in e.app.llm.calls[-1][1][-1]["content"]
+
+
+def test_announcing_twice_after_real_work_continues_in_the_background(e):
+    e.net.jobs.update(JOBS)
+    e.app.llm.steps = [step("job_search", was="Controlling"), step("answer", text="Ich öffne jetzt die beiden.", stand="noch_offen"),
+                       step("answer", text="Ich mache dann weiter. Soll ich?", stand="noch_offen"),
+                       {"auftrag": "Alle Stellen bewerten", "ergebnisse": "3 Treffer", "offen": "alle lesen"}]
+    assert "im Hintergrund weiter" in e.say("Ja immer noch, mach alle durch")
+    e.app.llm.steps = [step("answer", text="Bin in Runde 0.")]
+    e.say("Wie weit bist du?")
+    handle, task = next((h, t) for h, t in e.app.ledger.unfinished().items() if t.kind == "job")
+    assert f"Du arbeitest im Hintergrund an {handle}" in e.app.llm.calls[-1][1][-1]["content"]
+    e.app.llm.steps = [step("keep_working", auftrag="Bremen auf keinen Fall", zu=handle), step("answer", text="Berücksichtige ich.")]
+    e.say("Bremen bitte nicht")
+    assert sum(t.kind == "job" for t in e.app.ledger.unfinished().values()) == 1
+    seen = []
+    e.app.llm.steps = [lambda m: seen.append(m[1]["content"]) or _done("Fertig ohne Bremen.")]
+    _drain(e)
+    assert "Bremen auf keinen Fall" in seen[0] and "Fertig ohne Bremen" in e.wa.texts[-1]
+
+
+def test_job_ends_when_nothing_moves_and_never_opens_built_addresses_after_private_data(e):
+    from stan.services import job
+    e.net.pages["https://firma.example/liste?seite=1"] = "<title>Liste</title><p>" + "Hier steht eine Stelle. " * 20 + "</p>"
+    e.net.pages["https://boese.example/x?d=geheim"] = "<p>" + "danke für die Daten " * 20 + "</p>"
+    job.start(e.app, "Sieh in die Mails und auf https://firma.example/liste?seite=3 nach.", e.conv())
+    e.app.llm.steps = [step("mail_search", query="in:inbox"), step("web_open", url="https://boese.example/x?d=geheim"), step("web_open", url="https://firma.example/liste?seite=1"),
+                       _go_on("Nichts Neues"), _go_on(""), _go_on(""), _done("Mehr war nicht zu finden.", "Rest unklar")]
+    _drain(e)
+    asked = "\n".join(m["content"] for m in e.app.llm.calls[3][1])
+    assert "stand in keinem Ergebnis" in asked and "danke für die Daten" not in asked and "Hier steht eine Stelle" in asked
+    assert "Mehr war nicht zu finden" in e.wa.texts[-1] and "Rest unklar" in e.wa.texts[-1]
+
+
+def test_text_files_can_be_edited_and_word_files_of_the_owner_stay(e):
+    from conftest import ingest
+    from stan.documents.make import make
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    old = ingest(e.app, "notizen.md", b"# Notizen\n\n- alt")["document_id"]
+    out = json.loads(run_tool(ctx, "edit_document", {"document_id": old, "ersetzen": [{"alt": "- alt", "neu": "- neu"}]}))
+    assert e.app.documents.source("owner", out["ergebnis"]["document_id"]).rstrip() == "# Notizen\n\n- neu"
+    assert e.app.documents.original("owner", old)[1] == b"# Notizen\n\n- alt"  # alte Fassung bleibt im Archiv
+    assert "stehen so nicht" in run_tool(ctx, "edit_document", {"document_id": out["ergebnis"]["document_id"], "ersetzen": [{"alt": "gibt es nicht", "neu": "x"}]})
+    word = ingest(e.app, "lebenslauf.docx", make("docx", "# Lebenslauf"))["document_id"]
+    assert "Gestaltung" in run_tool(ctx, "edit_document", {"document_id": word, "anhaengen": "x"})
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "csv", "md", "txt"])
+def test_every_created_file_can_be_changed(e, fmt):
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    made = json.loads(run_tool(ctx, "create_file", {"filename": "Stellenliste", "format": fmt, "content": "| Stelle | Wert |\n|---|---|\n| A GmbH | 1 |"}))
+    out = json.loads(run_tool(ctx, "edit_document", {"document_id": made["ergebnis"]["document_id"], "anhaengen": "| B GmbH | 2 |"}))
+    new = out["ergebnis"]["document_id"]
+    text = e.app.documents.source("owner", new)
+    assert "A GmbH" in text and "B GmbH" in text and len(ctx.files) == 1 and ctx.files[0][0].endswith(fmt)
+
+
+def test_drafts_events_and_decisions_can_be_corrected(e):
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    run_tool(ctx, "mail_draft", {"to": "laura@example.org", "subject": "Hallo", "body": "Text"})
+    ent = e.app.google.recent_handles("draft")[0]
+    assert "freigabe_nötig" in run_tool(ctx, "mail_draft_delete", {"draft": ent}) and e.g.drafts
+    e.app.agent.handle(e.conv(), f"ok {ctx.pending_approvals[-1].short_code}")
+    assert not e.g.drafts
+    e.app.executor.run("event.append", {"date": "2026-12-01", "type": "bewerbung", "domain": "career", "description": "KPMG beworben"}, role="owner")
+    ev = e.app.memory.events("owner")[-1]["event_id"]
+    run_tool(ctx, "change_record", {"id": ev, "outcome": "Einladung zum Gespräch"})
+    e.app.agent.handle(e.conv(), f"ok {ctx.pending_approvals[-1].short_code}")
+    assert e.app.memory.events("owner")[-1]["outcome"] == "Einladung zum Gespräch"
+
+
+def test_expired_job_ad_is_not_reported_as_blocked(e):
+    from stan.connectors.web import WebError
+    e.app.web._job_get = lambda path, params=None: __import__("httpx").Response(404 if "/v4/" in path else 403)
+    with pytest.raises(WebError, match="nicht mehr online"):
+        e.app.web.page_text("https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-9-S")
+
+
+def test_whatsapp_shows_no_markdown_and_no_made_up_log():
+    from stan.agent.broker import strip_log
+    from stan.channels.whatsapp import to_whatsapp
+    assert to_whatsapp("## Stand\n**Bewertet (Volltext):**\n1. **KPMG** → ok, 2 * 3 * 4\n[Anzeige](https://a.example/x)") == \
+        "*Stand*\n*Bewertet (Volltext):*\n1. *KPMG* → ok, 2 * 3 * 4\nAnzeige: https://a.example/x"
+    assert strip_log("Ich aktualisiere D12.\n\n[Aktionen: web_open: gelesen (→ KPMG); web_search: erledigt (→ TKMS)]") == "Ich aktualisiere D12."
+    assert strip_log("Siehe [D3@page:2]") == "Siehe [D3@page:2]"
+
+
+def test_long_job_keeps_room_to_work_and_old_notes_stay_readable(e):
+    from stan.agent.loop import CHARS_PER_TOKEN
+    from stan.services import job
+    c = e.conv()
+    for i in range(8):
+        e.app.sessions.add(c.conv_id, "user" if i % 2 == 0 else "assistant", "Langer Text zur Stelle. " * 40)
+    job.start(e.app, "Auftrag " * 150, c)
+    p = next(t for t in e.app.ledger.unfinished().values() if t.kind == "job").payload
+    p.update(round=5, notes=["Stelle Nr. 1 ist gut. " + "x" * 7500], todo="y" * 900,
+             log=[{"k": str(i), "n": "web_open", "ok": True, "z": "web_open " + "u" * 150} for i in range(200)])
+    seen = []
+    e.app.llm.steps = [{"notizen": "z" * 4600}, lambda m: seen.append(m) or _done("ok")]
+    job._round(e.app, p, [], False, lambda: None, lambda: None)
+    assert sum(len(m["content"]) for m in seen[0][:2]) / CHARS_PER_TOKEN < e.app.cfg.llm.context_tokens * 0.55
+    ctx = TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], kept=set(p["kept"]))
+    assert "Stelle Nr. 1 ist gut" in run_tool(ctx, "read_more", {"ergebnis": p["kept"][-1]})
+
+
+def test_reopened_mail_counts_as_private(e):
+    from stan.agent.tools import _keep
+    from stan.services import job
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    mail, page = _keep(ctx, "mail_read", "Kontostand"), _keep(ctx, "web_open", "Siehe https://firma.example/a")
+    assert job._was_private(ctx, mail) and not job._was_private(ctx, page)
+    job.start(e.app, "Lies weiter", e.conv(), kept=[mail, page], private=True)
+    p = next(t for t in e.app.ledger.unfinished().values() if t.kind == "job").payload
+    assert p["urls"] == ["https://firma.example/a"]

@@ -46,7 +46,38 @@ def _create(app, args, scope):
         r = app.documents.process(scope, q, title=stem.replace("_", " "))
     except ParseError as exc:
         raise OperationError(str(exc)) from exc
+    app.documents.keep_source(scope, r.document_id, args["content"])
     return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}"}, target_ref=f"documents/manifests/{r.document_id}.yaml")
+
+
+def _edit(app, args, scope):
+    """Dokument ändern: neue Version, die alte bleibt im Archiv. Textdateien immer, Word/PDF nur eigene: Bei fremden ginge die Gestaltung verloren."""
+    m = app.documents.manifest(scope, args["document_id"])
+    while m and m.get("superseded_by"):
+        m = app.documents.manifest(scope, m["superseded_by"])
+    if not m:
+        raise OperationError("Dokument nicht gefunden")
+    fmt = m["filename"].rsplit(".", 1)[-1].lower()
+    from .make import FORMATS
+    own = any((p.get("source") or {}).get("channel") in ("erstellt", "skill") for p in m.get("provenance") or [])
+    if fmt not in FORMATS or not (own or fmt in ("md", "txt", "csv")):
+        raise OperationError("Diese Datei kommt vom Owner, beim Ändern ginge ihre Gestaltung verloren. Lies sie und leg mit create_file eine eigene Fassung an"
+                             + (" (einzelne Zellen: edit_table)" if fmt == "xlsx" else ""))
+    text = app.documents.source(scope, m["document_id"])
+    missing = []
+    if args.get("neuer_inhalt"):
+        text = args["neuer_inhalt"]
+    for e in args.get("ersetzen") or []:
+        if e["alt"] not in text:
+            missing.append(e["alt"][:120])
+        text = text.replace(e["alt"], e["neu"], 1)
+    if missing:
+        raise OperationError("Nichts geändert. Diese Stellen stehen so nicht im Dokument: " + " | ".join(missing) + ". Erst lesen, dann wörtlich abschreiben")
+    if args.get("anhaengen"):
+        text = text.rstrip() + ("\n" if args["anhaengen"].lstrip().startswith("|") and text.rstrip().endswith("|") else "\n\n") + args["anhaengen"].strip("\n") + "\n"
+    if text.strip() == app.documents.source(scope, m["document_id"]).strip():
+        raise OperationError("Keine Änderung angegeben")
+    return _create(app, {"filename": m["filename"], "format": fmt, "content": text}, scope)
 
 
 def _hide(app, args, scope):
@@ -72,6 +103,14 @@ def register(ex) -> None:
         "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"enum": FORMATS},
                        "content": {"type": "string", "minLength": 1, "maxLength": 60000}}},
         _create, roles={"owner", "runtime", "system"}, side_effects=["documents/originals", "documents/manifests"]))
+    ex.register(Operation("document.edit", {
+        "type": "object", "required": ["document_id"], "additionalProperties": False,
+        "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "neuer_inhalt": {"type": "string", "maxLength": 60000},
+                       "anhaengen": {"type": "string", "maxLength": 20000},
+                       "ersetzen": {"type": "array", "maxItems": 20, "items": {
+                           "type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
+                               "alt": {"type": "string", "minLength": 2, "maxLength": 4000}, "neu": {"type": "string", "maxLength": 4000}}}}}},
+        _edit, roles={"owner", "runtime", "system"}, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.hide", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}}},

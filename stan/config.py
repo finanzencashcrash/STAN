@@ -59,6 +59,8 @@ class AgentConfig:
     tool_result_tokens: int = 1500
     # Antwort direkt in der Schrittentscheidung erlauben: spart einen kompletten Modellaufruf
     inline_answer: bool = True
+    # Aufträge, die nicht in eine Antwort passen, im Hintergrund zu Ende bringen (stan/services/job.py)
+    finish_jobs: bool = True
     # In Gesprächspausen Dauerhaftes aus den eigenen Nachrichten des Owners merken (stan/services/reflect.py)
     learn: bool = True
     # Einmal am Tag von sich aus nachsehen, ob etwas übersehen wird; meldet sich nur, wenn es sich lohnt (stan/services/ahead.py)

@@ -72,6 +72,7 @@ class Reply:
     stats: str = ""
     # Dateien zur Antwort (Name, Inhalt, MIME), z. B. Grafik/PDF des Lebensplans
     files: list[tuple[str, bytes, str]] = field(default_factory=list)
+    handed_over: bool = False  # arbeitet im Hintergrund weiter
 
 
 def approval_channel(conv) -> str | None:
@@ -484,7 +485,10 @@ class Agent:
         return f"<notizen>\n{notes}\n</notizen>\n\n" if notes else ""
 
     def _assemble(self, conv, system: str, last: str) -> list[dict]:
-        messages = [{"role": "system", "content": system}, *broker.history_messages(self.app, conv), {"role": "user", "content": last}]
+        history = broker.history_messages(self.app, conv)
+        if history and history[-1]["role"] == "user":  # Protokoll zur letzten Antwort
+            last = f"{history.pop()['content']}\n{last}"
+        messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": last}]
         messages[1]["content"] = self._notes(conv) + messages[1]["content"]
         return messages
 
@@ -664,6 +668,8 @@ class Agent:
                         calls[key] = messages[-1]
                 else:
                     forced_reason = "Schrittlimit erreicht"
+            if (forced_reason in TOO_BIG or open_end and inline_text) and self._can_hand_over(conv, ctx, steps):
+                return self._hand_over(conv, r, ctx, ws, steps, messages, slot, t_start, quoted)
             if inline_text and not forced_reason:
                 if on_token:
                     on_token(inline_text)
@@ -696,6 +702,7 @@ class Agent:
     def _finish(self, conv, r: Route, ctx, ws, steps, text: str, stats: str, t_start: float, quoted,
                 open_end: bool = False) -> Reply:
         app = self.app
+        text = broker.strip_log(text)
         actions = ctx.actions or []
         acted = any(a["status"] in ("erledigt", "freigabe", "gestartet") for a in actions) or bool(ctx.pending_approvals)
         # Sagt das Modell auch nach der Nachfrage, dass etwas offen ist, steht das ehrlich dabei – und im Verlauf markiert,
@@ -727,6 +734,35 @@ class Agent:
         log.info("turn steps=%d %.1fs %s", len(steps), time.monotonic() - t_start, stats)
         log.info("Zeit %s", ameta["zeit"])
         return Reply(text, ctx.pending_approvals or [], steps, stats, files=[*(ctx.final[1] if ctx.final else []), *(ctx.files or [])])
+
+    def _can_hand_over(self, conv, ctx, steps: list[dict]) -> bool:
+        return (conv.role == "owner" and self.cfg.finish_jobs and any(s.get("tool") for s in steps) and not ctx.pending_approvals
+                and not any(s.get("tool") in ("keep_working", "work_list") for s in steps) and not self.app.stop.active())
+
+    def _hand_over(self, conv, r: Route, ctx, ws, steps, messages: list[dict], slot, t_start: float, quoted) -> Reply:
+        """Der Auftrag passt nicht in eine Antwort: Statt mittendrin aufzuhören, läuft er im Hintergrund zu Ende."""
+        from ..services import job
+        from ..services.checks import PRIVATE
+        notes, goal = "", ""
+        ask = messages + [{"role": "user", "content": HAND_OVER}]
+        fit_messages(ask, self.app.cfg.llm.context_tokens - 1500)
+        try:
+            d = self.app.llm.json(ask, HAND_OVER_SCHEMA, slot=slot, max_tokens=1200)
+            jsonschema.validate(d, HAND_OVER_SCHEMA)
+            goal, notes = d["auftrag"], f"{d['ergebnisse']}\nNoch offen: {d['offen']}"
+        except LLMUnavailable:
+            raise
+        except (LLMError, jsonschema.ValidationError) as exc:
+            log.info("Übergabe ohne eigene Notizen: %s", exc)
+        done = broker.action_line([a for a in ctx.actions or []])
+        job.start(self.app, (f"{goal}\n\n" if goal else "") + f"Wörtlich vom Owner: „{clip(r.text, 1500)}“", conv,
+                  notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {done}".strip(), kept=sorted(ctx.kept),
+                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in steps))
+        ctx.record("keep_working", "gestartet", text=goal or r.text)
+        reply = self._finish(conv, r, ctx, ws, steps, "Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter, bis es fertig ist, "
+                             "und schicke dir dann das Ergebnis.", "", t_start, quoted)
+        reply.handed_over = True
+        return reply
 
     @staticmethod
     def _second_look(stand: str | None, steps: list[dict], tools, conv) -> str:
@@ -779,6 +815,13 @@ class Agent:
         return {"oneOf": variants}
 
 
+TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
+HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dann aber mit leerem Arbeitsspeicher. Schreib dir auf: "
+             "auftrag = was der Owner insgesamt will, mit allen Kriterien und Grenzen und dem, was am Ende vorliegen soll (Kennungen D… nennen). "
+             "ergebnisse = was du schon herausgefunden hast, konkret mit Namen, Bewertungen und Links. offen = was noch zu tun ist.")
+HAND_OVER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["auftrag", "ergebnisse", "offen"], "properties": {
+    "auftrag": {"type": "string", "minLength": 5, "maxLength": 1500}, "ergebnisse": {"type": "string", "maxLength": 2500},
+    "offen": {"type": "string", "maxLength": 700}}}
 MIN_STEPS, MIN_TIMEOUT_S, MIN_RESULT_TOKENS = 14, 900, 3000
 CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
 RESULT_PREFIX = "Ergebnis von "

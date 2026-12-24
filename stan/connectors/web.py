@@ -42,6 +42,10 @@ class WebError(Exception):
     pass
 
 
+class WebGone(WebError):
+    """Seite gibt es nicht (mehr) – im Unterschied zu gesperrt."""
+
+
 def _strip_html(s: str) -> str:
     s = re.sub(r"(?is)<(script|style).*?</\1>", " ", s or "")
     s = re.sub(r"<[^>]+>", " ", s)
@@ -203,10 +207,12 @@ class Web:
         ref = urllib.parse.unquote(url[len(JOB_PAGE):].split("?")[0].split("#")[0].strip("/"))
         code = base64.b64encode(ref.encode()).decode()
         r = self._job_get(f"/pc/v4/jobdetails/{code}")
+        if r.status_code in (404, 410):
+            raise WebGone("Diese Anzeige ist nicht mehr online (abgelaufen oder gelöscht)")
         if r.status_code != 200:
-            r = self._job_get(f"/pc/v3/jobdetails/{code}")
-        if r.status_code != 200:
-            raise WebError("Anzeige nicht mehr vorhanden" if r.status_code == 404 else f"HTTP {r.status_code}")
+            old, r = r, self._job_get(f"/pc/v3/jobdetails/{code}")
+            if r.status_code != 200:
+                raise WebError(f"HTTP {old.status_code}")
         d = r.json()
         title = str(_pick(d, "stellenangebotsTitel", "titel", "beruf") or "Stellenangebot")
         places = []
@@ -280,6 +286,8 @@ class Web:
                     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
                         url = urllib.parse.urljoin(url, r.headers["location"])
                         continue
+                    if r.status_code in (404, 410):
+                        raise WebGone(f"Diese Seite gibt es nicht (mehr) (HTTP {r.status_code})")
                     if r.status_code >= 400:
                         raise WebError(f"HTTP {r.status_code}")
                     buf = bytearray()

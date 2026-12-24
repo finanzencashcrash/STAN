@@ -274,6 +274,19 @@ def t_create_file(ctx, a):
     return _fmt(r)
 
 
+def t_edit_document(ctx, a):
+    out = _exec(ctx, "document.edit", {k: v for k, v in a.items() if v not in (None, "", [])})
+    r = json.loads(out)
+    if r.get("status") == "erledigt":
+        new = r["ergebnis"]["document_id"]
+        old = {f[0] for f in ctx.files or []}
+        name = _attach(ctx, new)
+        if name in old:  # in derselben Antwort mehrfach geändert: nur den letzten Stand schicken
+            ctx.files = [f for f in ctx.files[:-1] if f[0] != name] + ctx.files[-1:]
+        r["hinweis"] = f"Geändert, der neue Stand hat die Kennung {new} (vorher {a['document_id']}) und geht automatisch an den Owner."
+    return _fmt(r)
+
+
 def t_send_file(ctx, a):
     name = _attach(ctx, a["document_id"])
     ctx.record("send_file", "erledigt", text=name)
@@ -386,6 +399,25 @@ def t_mail_draft(ctx, a):
     return _fmt(r)
 
 
+def t_draft_delete(ctx, a):
+    return _exec(ctx, "mail.draft_delete", a)
+
+
+def _records(ctx) -> dict[str, str]:
+    """Ereignisse und Entscheidungen der letzten Zeit, die sich berichtigen lassen."""
+    m = ctx.app.memory
+    return {**{e["event_id"]: "event" for e in m.events(ctx.scope)[-40:]}, **{d["decision_id"]: "decision" for d in m.decisions(ctx.scope)[-30:]}}
+
+
+def t_change_record(ctx, a):
+    kind = _records(ctx)[a["id"]]
+    fits = {"event": ("date", "description", "outcome", "lessons"), "decision": ("date", "title", "reason", "result", "lessons", "review_date")}[kind]
+    changes = {k: v for k, v in a.items() if k != "id" and v not in (None, "")}
+    if not changes or set(changes) - set(fits):
+        return _fmt({"fehler": f"Hier lassen sich ändern: {', '.join(fits)}"})
+    return _exec(ctx, f"{kind}.{'amend' if kind == 'event' else 'update'}", {f"{kind}_id": a["id"], "changes": changes})
+
+
 def t_mail_send(ctx, a):
     return _exec(ctx, "mail.send", {"draft": a["draft"]})
 
@@ -488,12 +520,15 @@ BLOCKED = ("Diese Seite lässt sich nicht automatisch lesen. Das gilt nur für d
 
 def t_web_open(ctx, a):
     import httpx
-    from ..connectors.web import WebError
+    from ..connectors.web import WebError, WebGone
     try:
         p = ctx.app.web.page_text(a["url"], max_chars=200_000)
     except (WebError, httpx.HTTPError) as exc:
         ctx.record("web_open", "fehler", text=f"{a['url']}: {exc}")
-        return _fmt({"url": a["url"], "fehler": str(exc), "hinweis": BLOCKED})
+        guessed = ctx.seen and a["url"].rstrip("/") not in ctx.seen
+        return _fmt({"url": a["url"], "fehler": str(exc), "hinweis": (
+            "Diese Adresse stand in keinem Ergebnis, sie ist wohl geraten. Links nur aus Ergebnissen nehmen (Trefferliste mit links=true öffnen). " if guessed else "")
+            + ("Gesperrt ist sie nicht. Dieselbe Sache kann woanders noch stehen: danach suchen." if isinstance(exc, WebGone) else BLOCKED)})
     if not p.pop("gekürzt", False):
         p["umfang"] = "ganze Seite"
     links = p.pop("links", [])
@@ -766,6 +801,13 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"enum": ["pdf", "docx", "xlsx", "csv", "md", "txt"]},
              "content": {"type": "string", "minLength": 1, "maxLength": 12000}}}, t_create_file, owner_only=True, arg_tokens=2600),
+    Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, und jede Textdatei (md, txt, csv). ersetzen = Textstellen wörtlich (alt) durch neue, "
+         "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
+             "document_id": {"enum": _doc_ids(c)}, "anhaengen": {"type": "string", "maxLength": 12000},
+             "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
+                 "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
+             "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=2600),
     Tool("send_file", "Gespeichertes Dokument (D…) als Datei in den Chat schicken.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}}}, t_send_file),
@@ -828,6 +870,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("ads_scan", "Posteingang nach Werbung/Newsletter durchsuchen, gruppiert nach Absender (bis 500 Mails, löscht nichts).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "max": {"type": "integer", "minimum": 20, "maximum": 500}}}, t_ads_scan, owner_only=True),
+    Tool("mail_draft_delete", "Mail-Entwurf (ENT…) löschen, braucht Owner-Freigabe.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"enum": _handles(c, "draft")}}},
+         t_draft_delete, owner_only=True),
+    Tool("change_record", "Festgehaltenes Ereignis oder Entscheidung berichtigen oder ergänzen (Ergebnis, Datum …), braucht Owner-Freigabe. id aus memory (events, decisions).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+             "id": {"enum": list(_records(c)) or ["-"]}, **{k: {"type": "string", "maxLength": 1000} for k in
+                                                            ("description", "outcome", "lessons", "title", "reason", "result")},
+             **{k: {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"} for k in ("date", "review_date")}}}, t_change_record, owner_only=True),
     Tool("mail_trash_senders", "ALLE Werbemails dieser Absender (Adressen aus ads_scan) in den Papierkorb – 30 Tage rückholbar, "
          "braucht Owner-Freigabe, nur Absender, die der Owner bestätigt hat.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["senders"], "properties": {
@@ -1099,16 +1149,16 @@ TOOLS.update({t.name: t for t in [
 
 
 ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
-              "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_send", "ads_scan", "mail_trash_senders", "mail_trash",
+              "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_draft_delete", "mail_send", "ads_scan", "mail_trash_senders", "mail_trash",
               "set_reminder", "list_reminders", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
-              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "send_file",
+              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file",
               "table_query", "describe_table", "edit_table", "trading_stats", "calc",
-              "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "record_decision",
+              "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "record_decision", "change_record",
               "chat_search", "send_message",
               "web_search", "web_open", "job_search", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "kairos_plan", "work_list", "background_tasks", "lebensplan", "make_cards", "quiz_start", "learning_stats", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "quiz_start", "learning_stats", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
@@ -1151,10 +1201,10 @@ def t_background(ctx, a):
                      "hinweis": "Hängendes versucht STAN einige Tage lang selbst neu. Ein unvollständig aufbereitetes Dokument ist trotzdem lesbar."})
     pick = {h: t for h, t in tasks.items() if (h in a["aufgaben"] if a.get("aufgaben") else t.status in TASK_STATES and t.status != "running")}
     for t in tasks.values():  # eine Liste ist fast immer gerade in Arbeit: sie hält nach dem aktuellen Eintrag an
-        if a["was"] == "verwerfen" and t.kind == "work_list" and t.status == "running" and t in pick.values():
+        if a["was"] == "verwerfen" and t.kind in ("work_list", "job") and t.status == "running" and t in pick.values():
             led.want_stop(t.task_id)
             ctx.record("background_tasks", "erledigt", text=f"angehalten: {task_title(ctx.app, t)}")
-            return _fmt({"status": "erledigt", "betrifft": task_title(ctx.app, t), "hinweis": "Hält nach dem aktuellen Eintrag an."})
+            return _fmt({"status": "erledigt", "betrifft": task_title(ctx.app, t), "hinweis": "Hält nach dem aktuellen Schritt an."})
     n = led.resolve([t.task_id for t in pick.values()], "retry" if a["was"] == "nachholen" else "discard")
     names = [task_title(ctx.app, t) for t in pick.values()]
     if n:
@@ -1191,7 +1241,7 @@ def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
 
 
 # ---------------- Ergebnisse behalten: in Teilen lesen und später wieder öffnen ----------------
-KEEP = 60  # so viele Ergebnisse je Bereich bleiben liegen
+KEEP, OFFERED = 300, 60  # so viele Ergebnisse je Bereich bleiben liegen; so viele stehen im Gespräch zur Wahl
 RESULTS_SQL = """CREATE TABLE IF NOT EXISTS tool_results (
   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, tool TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)"""
 # Nachgeschlagenes: Ohne Ablage wäre es nach der Antwort weg, und auf „gib mir die Links“ wüsste STAN nichts mehr davon
@@ -1226,7 +1276,7 @@ def _kept(ctx, key: str) -> dict | None:
 def _kept_ids(ctx) -> list[str]:
     if ctx.conv is None:
         return sorted(ctx.kept) or ["L0"]
-    return [f"L{r['id']}" for r in _results_db(ctx).query("SELECT id FROM tool_results WHERE scope=? ORDER BY id DESC LIMIT ?", (ctx.scope, KEEP))] or ["L0"]
+    return [f"L{r['id']}" for r in _results_db(ctx).query("SELECT id FROM tool_results WHERE scope=? ORDER BY id DESC LIMIT ?", (ctx.scope, OFFERED))] or ["L0"]
 
 
 def entries(text: str) -> list[dict]:
@@ -1333,6 +1383,30 @@ TOOLS["work_list"] = Tool(
         "titel": {"type": "string", "minLength": 3, "maxLength": 80},
         "eintraege": {"type": "array", "minItems": 1, "maxItems": 60, "items": {"type": "string", "minLength": 2, "maxLength": 1500}},
         "auftrag": {"type": "string", "maxLength": 2000}, "ablauf": {"enum": _chains(c)}}}, t_work_list, owner_only=True, arg_tokens=2000)
+
+def t_keep_working(ctx, a):
+    from ..services import job
+    from ..services.checks import PRIVATE
+    app = ctx.app
+    if app.stop.active():
+        return _fmt({"fehler": "STOP aktiv – kein neuer Auftrag"})
+    running = {h: t for h, t in app.ledger.unfinished().items() if t.kind == "job"}
+    if a.get("zu") in running:
+        job.add_remark(app, running[a["zu"]].task_id, a["auftrag"])
+        ctx.record("keep_working", "erledigt", text=f"ergänzt: {a['auftrag']}")
+        return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab der nächsten Runde."})
+    said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
+    job.start(app, said, ctx.conv, kept=sorted(ctx.kept), private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []))
+    ctx.record("keep_working", "gestartet", text=a["auftrag"])
+    return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})
+
+
+TOOLS["keep_working"] = Tool(
+    "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist: viele Seiten sichten, alles bewerten, Liste oder Dokument daraus pflegen. "
+    "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = laufender Auftrag A…, wenn der Owner dazu etwas ergänzt oder ändert.",
+    lambda c: {"type": "object", "additionalProperties": False, "required": ["auftrag"], "properties": {
+        "auftrag": {"type": "string", "minLength": 10, "maxLength": 2500},
+        "zu": {"enum": [h for h, t in c.app.ledger.unfinished().items() if t.kind == "job"] or ["A0"]}}}, t_keep_working, owner_only=True, arg_tokens=1200)
 
 TOOLS["job_search"] = Tool(
     "job_search", "Stellenangebote suchen (Datenbank der Bundesagentur für Arbeit, die größte in Deutschland), mit Link je Stelle. Geht auch, wenn Jobportale oder deren Webseite blocken. was = Berufsbezeichnung oder Stichwort.",
