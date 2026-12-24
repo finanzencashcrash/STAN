@@ -295,6 +295,8 @@ def parse_docx(data: bytes, filename: str) -> Parsed:
                 line = " | ".join(c.replace("\n", "; ") for c in r if c)
                 if line:
                     md_lines.append(line)
+            if len(rows) > 300:
+                md_lines.append(f"(… und {len(rows) - 300} weitere Zeilen, vollständig in Tabelle {t_count})")
             md_lines.append("")
     for n in sorted(x for x in z.namelist() if re.match(r"word/header\d*\.xml$", x))[:3]:  # Kontaktdaten im Briefkopf
         head = [t for t in (para(q) for q in ET.fromstring(z.read(n)).iter(f"{W}p")) if t]

@@ -35,7 +35,7 @@ log = logging.getLogger("stan.job")
 MAX_ROUNDS, MAX_HOURS, ROUND_STEPS, IDLE_ROUNDS = 40, 5, 16, 2
 # Zusammen höchstens die Hälfte des Arbeitsspeichers (16k), damit je Runde mehrere Ergebnisse Platz haben
 NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS = 7000, 3000, 2400, 2000, 1700, 4200
-LIMITS = {"mail_draft": 20, "set_reminder": 5, "kairos_capture": 10}
+LIMITS = {"mail_draft": 80, "set_reminder": 50, "kairos_capture": 50}
 # Alles, was STAN kann, geht auch hier. Ausgenommen ist nur, was selbst einen Lauf oder ein Gespräch startet – mit Grund, ein Test prüft das
 NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "work_list": "die Einträge arbeitet dieser Lauf selbst ab", "check_run": "der Lauf erledigt das Nachsehen selbst",
             "quiz_start": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen"}
@@ -483,7 +483,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
             log.info("Schritt misslungen: %s", exc)
             if invalid > 3:
                 raise
-            messages.append({"role": "user", "content": f"Dieser Schritt kam nicht an ({clip(str(exc), 120)}). Noch einmal, kürzer: lange Texte in mehreren Schritten schreiben."})
+            messages.append({"role": "user", "content": f"Dieser Schritt kam nicht an ({clip(str(exc), 120)}). Noch einmal, kürzer. Lange Texte in Teilen: erst create_file mit dem Anfang, dann edit_document mit anhaengen."})
             continue
         try:
             jsonschema.validate(d, schema)

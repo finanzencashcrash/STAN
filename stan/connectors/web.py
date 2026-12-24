@@ -68,7 +68,7 @@ def clean_url(url: str) -> str:
     return u._replace(query="&".join(p for p in u.query.split("&") if not TRACKING.match(p.split("=")[0]))).geturl()
 
 
-def page_links(raw: str, base: str = "", limit: int = 80) -> list[dict]:
+def page_links(raw: str, base: str = "", limit: int = 250) -> list[dict]:
     """Alle Links einer Seite oder Mail mit ihrer Beschriftung, jeder einmal."""
     out: dict[str, str] = {}
     for m in re.finditer(r"""(?is)<a\b[^>]*?href\s*=\s*["']([^"'#][^"']*)["'][^>]*>(.*?)</a>""", raw):

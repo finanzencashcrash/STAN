@@ -29,9 +29,23 @@ ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv",
 
 
 def safe_filename(name: str) -> str:
-    name = unicodedata.normalize("NFC", Path(str(name)).name)
-    name = re.sub(r"[^\w.\- ()äöüÄÖÜß]", "_", name).strip(" .") or "datei"
-    return name[:120]
+    name = unicodedata.normalize("NFC", str(name))
+    if re.match(r"\.{0,2}[/\\]|[A-Za-z]:[/\\]", name):  # ein Pfad: nur der Name zählt
+        name = re.split(r"[/\\]", name)[-1]
+    name = re.sub(r"\.{2,}", ".", re.sub(r"[/\\]+", "-", name))  # „Bericht 11/2026“ bleibt lesbar
+    name = re.sub(r"[\"'„“”‚‘’«»:*?<>|]+", "", name)
+    name = re.sub(r"[^\w.\- ()äöüÄÖÜß]+", "_", name)
+    return re.sub(r"\s*_\s+|\s+_\s*|\s{2,}", " ", name).strip(" .-_")[:120].strip() or "datei"
+
+
+def decode(data: bytes) -> tuple[str, str]:
+    """Text und seine Kodierung, damit eine geänderte Datei in derselben zurückgeschrieben wird."""
+    for enc in ("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8", "cp1252"):
+        try:
+            return data.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", "replace"), "utf-8"
 
 
 def norm_name(name: str) -> str:
@@ -449,6 +463,24 @@ class DocumentService:
                 return data.decode("utf-8", "replace")
             return "\n\n".join(s["text"] for s in self.segments(scope, document_id))
 
+    def has_source(self, scope: str, document_id: str) -> bool:
+        """Liegt der Text vor, aus dem STAN diese Datei gebaut hat?"""
+        return (self.L.scope_root(scope) / "documents" / "derived" / document_id / "source.md").exists()
+
+    def table_text(self, scope: str, m: dict) -> str:
+        """Tabellen zum Lesen: CSV wie in der Datei, Excel als Zeilen mit | … |. Bei sehr langen steht dabei, wie viel fehlt."""
+        if str(m.get("filename", "")).lower().endswith((".csv", ".tsv")):
+            return decode(self.original(scope, m["document_id"])[1])[0]
+        out = []
+        for ds_id in m.get("dataset_ids") or []:
+            if not (ds := self.app.tables.get(scope, ds_id)):
+                continue
+            rows = self.app.tables.sample(scope, ds, 200)
+            cells = [[c["label"] for c in ds.columns], ["---"] * len(ds.columns), *([("" if v is None else str(v)).replace("\n", " ") for v in r.values()] for r in rows)]
+            out.append(ds.describe() + "\n" + "\n".join("| " + " | ".join(r) + " |" for r in cells)
+                       + (f"\n… und {ds.row_count - len(rows)} weitere Zeilen (table_query)" if ds.row_count > len(rows) else ""))
+        return "\n\n".join(out)
+
     def segments(self, scope: str, document_id: str) -> list[dict]:
         base = self.L.scope_root(scope)
         try:
@@ -483,7 +515,7 @@ class DocumentService:
             used.append(s["locator"])
         m = self.manifest(scope, document_id) or {}
         return {"document_id": document_id.upper(), "title": m.get("title"), "locators": used, "text": text,
-                "available_locators": [s["locator"] for s in segs][:60],
+                "available_locators": [s["locator"] for s in segs],
                 "original_path": m.get("original_path"), "truncated": cut or len(used) < len(hits)}
 
     def catalog_line(self, m: dict) -> str:

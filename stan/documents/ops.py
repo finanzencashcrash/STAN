@@ -6,6 +6,7 @@ import logging
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, below
+from ..util import clip
 from .parsers import ParseError
 
 
@@ -48,7 +49,7 @@ def _current(app, scope: str, document_id: str) -> dict:
 
 def _create(app, args, scope):
     """Datei erzeugen (PDF, Word, Excel, CSV, Text) und als Dokument ablegen."""
-    from .make import make
+    from .make import beside_tables, make
     from .pipeline import safe_filename
     fmt = args["format"]
     stem = safe_filename(args["filename"])
@@ -83,6 +84,8 @@ def _create(app, args, scope):
     app.documents.keep_source(scope, r.document_id, content, look)
     new = app.documents.manifest(scope, r.document_id) or {}
     pages = {}
+    if fmt in ("xlsx", "csv") and (left := beside_tables(content, fmt)):
+        pages = {"nicht_übernommen": f"In die Datei kamen nur Tabellen{', bei csv nur die erste' if fmt == 'csv' else ''}. Es fehlt: {clip(left, 300)}"}
     if fmt == "pdf":  # ein Brief, der gerade so auf die zweite Seite läuft, fällt sonst erst dem Owner auf
         import pymupdf
         pages = {"seiten": pymupdf.open("pdf", data).page_count}
@@ -94,18 +97,65 @@ def _edit(app, args, scope):
     m = _current(app, scope, args["document_id"])
     fmt = m["filename"].rsplit(".", 1)[-1].lower()
     from .make import FORMATS
+    from .parsers import sniff_kind
     own = any((p.get("source") or {}).get("channel") in ("erstellt", "skill") for p in m.get("provenance") or [])
     if fmt == "docx" and not own and not args.get("neuer_inhalt"):
         return _edit_word(app, args, scope, m)
-    if fmt not in FORMATS or not (own or fmt in ("md", "txt", "csv")):
+    data = app.documents.original(scope, m["document_id"])[1]
+    if fmt == "csv" or not own and sniff_kind(data, m["filename"]) in ("text", "html", "csv"):
+        return _edit_raw(app, args, scope, m, data, own)
+    if fmt == "xlsx" and own and not app.documents.has_source(scope, m["document_id"]):  # inzwischen mit edit_table geändert: neu bauen würde das verlieren
+        raise OperationError("Diese Tabelle ändert edit_table, auch neue Zeilen darunter")
+    if fmt not in FORMATS or not own:
         raise OperationError("Diese Datei kommt vom Owner, beim Ändern ginge ihre Gestaltung verloren. "
                              + {"xlsx": "Zellen ändert edit_table", "docx": "Einzelne Stellen gehen mit ersetzen und anhaengen, dabei bleibt sie"}.get(
                                  fmt, "Lies sie und leg mit create_file eine eigene Fassung an (vorlage übernimmt das Aussehen)"))
     old = app.documents.source(scope, m["document_id"])
+    if fmt == "xlsx" and args.get("anhaengen") and any(x.strip() and not x.lstrip().startswith("|") for x in args["anhaengen"].splitlines()):
+        raise OperationError("In eine Tabelle passen nur Zeilen der Form | A | B |, anderer Text ginge verloren")
     text = apply_edits(args.get("neuer_inhalt") or old, args)
     if text.strip() == old.strip():
         raise OperationError("Keine Änderung angegeben")
-    return _create(app, {"filename": m["filename"], "format": fmt, "content": text, "aussehen": app.documents.source_look(scope, m["document_id"]), "ersetzt": m["document_id"]}, scope)
+    res = _create(app, {"filename": m["filename"], "format": fmt, "content": text, "aussehen": app.documents.source_look(scope, m["document_id"]), "ersetzt": m["document_id"]}, scope)
+    if res.data["document_id"] == m["document_id"]:
+        raise OperationError("Die Datei sieht danach genauso aus wie vorher, geändert ist nichts")
+    return res
+
+
+def _edit_raw(app, args, scope, m: dict, data: bytes, own: bool):
+    """Textdatei jeder Art (md, txt, csv, json, html, log, ics …): Zeichen für Zeichen, Kodierung und Zeilenenden bleiben."""
+    import csv
+    import io
+    from .make import make
+    from .pipeline import decode
+    text, enc = decode(data)
+    crlf = "\r\n" in text
+    text = text.replace("\r\n", "\n")
+    args = {**args}
+    if m["filename"].lower().endswith((".csv", ".tsv")):  # Zeilen in der Schreibweise | A | B | bekommen das Trennzeichen der Datei
+        first = text.split("\n", 1)[0]
+        mark = max(";,\t", key=first.count)
+        for k in ("anhaengen", "neuer_inhalt"):
+            if (args.get(k) or "").lstrip().startswith("|"):
+                head = "" if k == "neuer_inhalt" else "| " + " | ".join("x" * (first.count(mark) + 1)) + " |\n|" + "---|" * (first.count(mark) + 1) + "\n"
+                rows = list(csv.reader(io.StringIO(make("csv", head + args[k]).decode("utf-8-sig")), delimiter=";"))[bool(head):]
+                out = io.StringIO()
+                csv.writer(out, delimiter=mark, lineterminator="\n").writerows(rows)
+                args[k] = out.getvalue()
+    new = apply_edits(args.get("neuer_inhalt") or text, args, "\n\n" if m["filename"].lower().endswith((".md", ".txt")) else "\n")
+    if new.strip() == text.strip():
+        raise OperationError("Keine Änderung angegeben")
+    new = new.replace("\n", "\r\n") if crlf else new
+    try:
+        data = new.encode(enc)
+    except UnicodeEncodeError:
+        data = new.encode()
+    q = app.documents.receive(scope, m["filename"], data, {"channel": "erstellt" if own else "bearbeitet", "derived_from": m["document_id"]})
+    try:
+        r = app.documents.process(scope, q, title=m["title"], replaces=m["document_id"])
+    except ParseError as exc:
+        raise OperationError(str(exc)) from exc
+    return OpResult({"document_id": r.document_id, "datei": m["filename"], "ersetzt": m["document_id"]}, target_ref=f"documents/manifests/{r.document_id}.yaml")
 
 
 def _edit_word(app, args, scope, m: dict):

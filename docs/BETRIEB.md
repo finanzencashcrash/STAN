@@ -307,10 +307,11 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
 - Gleicher Name und ähnlicher Inhalt heißt neue Fassung. Steht unter demselben Namen etwas ganz anderes („Rechnung.pdf“ von zwei Firmen), bleiben beide
   sichtbar. Hängt die alte Fassung noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen. „Nimm wieder die alte“ geht auch.
 
-**Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
+**Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei (auch json, html, ics, log …) kann er ergänzen, stellenweise ändern oder
 neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen.
 In **Word-Dateien von dir** ersetzt und ergänzt er einzelne Stellen, die Gestaltung bleibt. In **Excel-Dateien** (`edit_table`) ändert er nur die genannten
 Zellen; Formeln, Diagramme und Formate bleiben, und LibreOffice rechnet neu. PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
+Dateien, die er nicht selbst lesen kann (ZIP, Video, Programme), wirft er nicht weg: Sie liegen unter `~/Downloads/STAN`, und er arbeitet dort mit Befehlen weiter.
 
 **Mail-Entwürfe**: STAN sieht alle Entwürfe in Gmail (`mail_drafts`), auch von dir angefangene, und ändert Text, Empfänger und Anhänge darin, ohne Formatierung,
 Verlauf oder deine eigenen Anhänge zu verlieren. `mail_mark` setzt gelesen, Stern, Labels und Archiv.

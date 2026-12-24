@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Callable
 
-from ..llm.client import LLMError, LLMUnavailable
+from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable
 from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
 from ..ops.ledger import KINDS
@@ -144,6 +144,9 @@ class Agent:
             ingest_notes.append(note)
             if doc_id:
                 new_docs.append(doc_id)
+            else:  # das Modell muss davon wissen, sonst antwortet es, als wäre nichts gekommen
+                live = live or Live()
+                live.note = f"{live.note}\nDatei aus dieser Nachricht: {note}".strip()
             desc = self._look(conv, filename, data, text, doc_id)
             if desc:
                 seen_images.append(desc)
@@ -285,6 +288,11 @@ class Agent:
         role = "shared" if conv.role == "shared" else "runtime"
         res = app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=conv.scope, role=role)
         if not res.ok:
+            if conv.role == "owner" and app.cfg.pc.enabled:  # ZIP, Video, Programmdatei …: nicht wegwerfen, mit Befehlen lässt sich damit arbeiten
+                try:
+                    return f"{filename} kann ich nicht direkt lesen ({res.message}). Die Datei liegt auf dem PC unter {app.pc.keep(filename, data)}", None
+                except OSError as exc:
+                    log.warning("Datei nicht abgelegt: %s", exc)
             return f"{filename}: nicht übernommen – {res.message}", None
         d = res.data
         parts = [f"{filename} abgelegt als [{d['document_id']}] {d['title']}"]
@@ -673,6 +681,10 @@ class Agent:
                         raise
                     except LLMError as exc:
                         steps.append({"error": str(exc)})
+                        invalid += 1
+                        if isinstance(exc, LLMBadOutput) and invalid <= 2:
+                            messages.append({"role": "user", "content": TOO_LONG})
+                            continue
                         forced_reason = "Schrittentscheidung ungültig"
                         break
                     try:
@@ -908,6 +920,8 @@ class Agent:
 
 CARRY_ON = ("[Freigabe erteilt: {}. Das Ergebnis steht direkt darüber.] Mach mit dem Auftrag weiter, zu dem das gehört, bis er ganz erledigt ist. "
             "Ist er damit erledigt, sag nur kurz das Ergebnis.")
+TOO_LONG = ("Dieser Schritt kam nicht an, er war zu lang. Noch einmal, kürzer. Lange Texte in Teilen schreiben: erst create_file mit dem Anfang, "
+            "dann edit_document mit anhaengen.")
 TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
 HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dann aber mit leerem Arbeitsspeicher. Schreib dir auf: "
              "auftrag = was der Owner insgesamt will, mit allen Kriterien und Grenzen und dem, was am Ende vorliegen soll (Kennungen D… nennen). "

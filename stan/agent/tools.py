@@ -20,7 +20,7 @@ from ..services.learn import SOURCES as SKILL_SOURCES
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
-from ..util import clip
+from ..util import clip, first
 
 
 @dataclass
@@ -158,16 +158,17 @@ def t_read(ctx, a):
     _read_from(ctx, a["document_id"])
     if not r["text"].strip():
         m = ctx.app.documents.manifest(ctx.scope, a["document_id"]) or {}
+        if m.get("dataset_ids") and (text := ctx.app.documents.table_text(ctx.scope, m)):
+            more = {"weiter": f"Es gibt mehr: read_document mit offset={off + room}, zum Suchen und Rechnen table_query"} if len(text) > off + room else {}
+            return _fmt({"document_id": r["document_id"], "title": r["title"], **more, "text": text[off:off + room]})
         why = "; ".join(m.get("warnings") or []) or "kein Text gespeichert"
-        if m.get("dataset_ids"):
-            why = "Inhalt liegt als Tabelle vor: table_query mit " + ", ".join(m["dataset_ids"][:5])
-        elif a.get("locator") and r["available_locators"]:
-            why = f"Stelle {a['locator']} gibt es nicht. Vorhanden: " + ", ".join(r["available_locators"][:30])
+        if a.get("locator") and r["available_locators"]:
+            why = f"Stelle {a['locator']} gibt es nicht. Vorhanden: " + ", ".join(first(r["available_locators"], 30))
         return _fmt({"document_id": r["document_id"], "title": r["title"], "fehler": f"Nichts zu lesen: {why}"})
     out = {"document_id": r["document_id"], "title": r["title"]}
     if r["truncated"]:  # vor dem Text, damit es beim Kürzen nicht verloren geht
         out["weiter"] = f"Es gibt mehr Text: read_document mit offset={off + room}"
-        out["stellen"] = r["available_locators"][:30]
+        out["stellen"] = first(r["available_locators"], 30)
     return _fmt({**out, "text": r["text"]})
 
 
@@ -904,7 +905,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("search", "Suche in gespeicherten Dokumenten und Wissen (nicht in Mails, Kalender oder Chat). Liefert Belege mit Fundstelle.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": S, "document_ids": {"type": "array", "items": {"enum": _doc_ids(c)}, "maxItems": 5}}}, t_search),
-    Tool("read_document", "Dokument lesen (auch Scans, OCR ist schon gelaufen). Ohne locator ab Anfang; lange Texte mit offset weiterlesen.",
+    Tool("read_document", "Dokument lesen (auch Tabellen und Scans, OCR ist schon gelaufen). Ohne locator ab Anfang; lange Texte mit offset weiterlesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "locator": {"type": "string"},
              "offset": {"type": "integer", "minimum": 0}}}, t_read),
@@ -959,14 +960,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"enum": ["pdf", "docx", "xlsx", "csv", "md", "txt"]},
              "content": {"type": "string", "minLength": 1, "maxLength": 12000}, "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
-             "aussehen": {"type": "string", "maxLength": 1500}}}, t_create_file, owner_only=True, arg_tokens=2600),
-    Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, txt, csv) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
+             "aussehen": {"type": "string", "maxLength": 1500}}}, t_create_file, owner_only=True, arg_tokens=4200),
+    Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, txt, csv, json, html, ics …) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
          "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel des Owners: edit_table.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "anhaengen": {"type": "string", "maxLength": 12000},
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
-             "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=2600),
+             "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=4200),
     Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, sortieren, "
          "verschieben, Programme, Netz, Systemzustand. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
          "minuten = Zeitgrenze (sonst 3). Programme, die offen bleiben sollen: systemd-run --user --collect …",
@@ -1066,7 +1067,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["senders"], "properties": {
              "senders": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string"}}}},
          t_trash_senders, owner_only=True),
-    Tool("mail_attachment", "Anhang einer Mail als Dokument importieren.",
+    Tool("mail_attachment", "Anhang einer Mail als Dokument importieren. Was sich nicht lesen lässt (ZIP …), liegt danach auf dem PC.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail", "filename"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "filename": S}}, t_mail_attachment, owner_only=True),
     Tool("calendar_list", "Google-Kalender lesen. from/to als Datum (Standard: heute + 7 Tage).",

@@ -164,6 +164,20 @@ class PC:
         tables = [f"Tabelle {t.name}\n" + "\n".join(" | ".join("" if v is None else str(v) for v in r) for r in [t.columns, *t.rows]) for t in d.tables]
         return "\n\n".join([s.text for s in d.segments] + tables) or "Kein Text enthalten"
 
+    def keep(self, name: str, data: bytes) -> Path:
+        """Eine Datei, die STAN nicht selbst lesen kann (ZIP, Video, Programmdatei …), sichtbar ablegen statt sie wegzuwerfen."""
+        from ..documents.pipeline import safe_filename
+        folder = self.home / "Downloads" / "STAN"
+        folder.mkdir(parents=True, exist_ok=True)
+        base = folder / safe_filename(name)
+        p, n = base, 1
+        while p.exists() and p.read_bytes() != data:
+            n += 1
+            p = base.with_name(f"{base.stem} ({n}){base.suffix}")
+        p.write_bytes(data)
+        p.chmod(0o600)
+        return p
+
     def bytes(self, p: Path) -> bytes:
         if not p.exists():
             raise PCError(f"{p} gibt es nicht")

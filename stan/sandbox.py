@@ -266,6 +266,7 @@ def make_app(folder: Path, base_cfg=None):
     if base_cfg is not None:
         from dataclasses import replace
         cfg.llm = replace(base_cfg.llm, persist_slots=False)
+        cfg.pc.enabled = False  # ein Übungslauf mit echtem Modell fasst den echten Rechner nicht an
     app = App(cfg)
     net = FakeNet()
     app.http_transport = httpx.MockTransport(net.handler)

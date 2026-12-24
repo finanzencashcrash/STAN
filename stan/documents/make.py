@@ -225,6 +225,21 @@ def _tables(text: str) -> list[tuple[str, list[list[str]]]]:
     return found
 
 
+def beside_tables(text: str, fmt: str) -> str:
+    """Was beim Umwandeln in eine Tabelle wegfällt: Text neben den Tabellen, bei csv auch jede weitere Tabelle."""
+    bl = blocks(text)
+    if not any(k == "table" for k, _ in bl):
+        return ""
+    seen, out = 0, []
+    for kind, val in bl:
+        seen += kind == "table"
+        if kind == "table" and fmt == "csv" and seen > 1:
+            out.append(f"Tabelle {seen}")
+        elif kind != "table" and kind[0] != "h" and str(val).strip():
+            out.append(" ".join(str(val).split()))
+    return " / ".join(out)
+
+
 def _value(s: str):
     from .parsers import _parse_number
     s = _plain(str(s)).strip()

@@ -56,6 +56,12 @@ class FakeLLM:
         return {"ok": True, "status": "fake", "n_ctx": 16384}
 
 
+@pytest.fixture(autouse=True)
+def own_home(tmp_path_factory, monkeypatch):
+    """Kein Test schreibt in das echte Benutzerverzeichnis."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("heim")))
+
+
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     cfg_path = tmp_path / "cfg" / "stan.yaml"

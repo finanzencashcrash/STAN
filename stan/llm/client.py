@@ -50,6 +50,10 @@ def background_slot(slots: int) -> int:
     return max(0, slots - 1)
 
 
+class LLMBadOutput(LLMError):
+    """Das Modell hat geantwortet, aber unbrauchbar (abgeschnitten, kein JSON): Ein zweiter, kürzerer Versuch lohnt sich."""
+
+
 class LLMUnavailable(LLMError):
     pass
 
@@ -299,10 +303,10 @@ class LLMClient:
         if text.startswith("```"):
             text = re.sub(r"^```\w*\n?|```$", "", text).strip()
         if not text:
-            raise LLMError("leere strukturierte Ausgabe")
+            raise LLMBadOutput("leere strukturierte Ausgabe")
         if comp.finish_reason == "length":
-            raise LLMError("strukturierte Ausgabe abgeschnitten")
+            raise LLMBadOutput("strukturierte Ausgabe abgeschnitten")
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"kein gültiges JSON: {text[:120]}") from exc
+            raise LLMBadOutput(f"kein gültiges JSON: {text[:120]}") from exc

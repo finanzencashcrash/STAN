@@ -8,7 +8,7 @@ from .. import schemas
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
-from ..util import dump_yaml, iso, read_yaml, sha256_bytes, split_frontmatter
+from ..util import dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
 from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
 
 SOURCE_REF = {"type": "object", "properties": {"source_type": {"enum": ["document", "knowledge", "event", "decision"]},
@@ -206,7 +206,7 @@ def _active_change(app, args, scope):
     if len(hits) != 1:
         items = [t for _, t in app.memory.open_items()]
         raise OperationError(("Kein Eintrag passt" if not hits else "Mehrere Einträge passen, genauer angeben")
-                             + ". Vorhanden: " + ("; ".join(x[:80] for x in items[:15]) or "keine"))
+                             + ". Vorhanden: " + ("; ".join(first([x[:80] for x in items], 25)) or "keine"))
     old = lines[hits[0]][2:]
     if args["action"] == "change":
         lines[hits[0]] = "- " + args["new"].strip()

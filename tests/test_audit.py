@@ -508,3 +508,107 @@ def test_reminders_from_before_keep_the_31st(e):
     r.due(datetime(2027, 2, 1, tzinfo=BERLIN))
     r.due(datetime(2027, 3, 1, tzinfo=BERLIN))
     assert "31.03." in r.list("owner")[0]["wann"]
+
+
+def test_a_cut_off_step_in_the_chat_is_tried_again(e):
+    from stan.llm.client import LLMBadOutput
+
+    def cut(messages):
+        raise LLMBadOutput("strukturierte Ausgabe abgeschnitten")
+    seen = []
+    e.app.llm.steps = [cut, lambda m: seen.append(m[-1]["content"]) or {"action": "create_file", "args": {"filename": "Bericht", "format": "md", "content": "# Teil 1\nText"}},
+                       {"action": "answer", "text": "Der Bericht liegt bei.", "stand": "ausgefuehrt"}]
+    r = e.app.agent.handle(e.conv(), "Schreib einen langen Bericht")
+    assert "in Teilen" in seen[0] and "liegt bei" in r.text and [f[0] for f in r.files] == ["Bericht.md"]
+
+
+# ---------------- Dateien im Kreislauf ----------------
+def edited(e, d, **a):
+    r = done(call(ctx(e), "edit_document", document_id=d, **a))
+    return r["document_id"], e.app.documents.original("owner", r["document_id"])[1]
+
+
+def test_every_text_file_can_be_changed_and_keeps_encoding_and_line_ends(e):
+    d = add_document(e.app, "daten.json", b'{"a": 1,\r\n "b": 2}\r\n', "whatsapp")
+    d, data = edited(e, d, ersetzen=[{"alt": '"b": 2', "neu": '"b": 3'}])
+    assert data == b'{"a": 1,\r\n "b": 3}\r\n' and e.app.documents.manifest("owner", d)["filename"] == "daten.json"
+    d = add_document(e.app, "alt.txt", "Grüße aus Köln\n".encode("cp1252"), "whatsapp")
+    assert edited(e, d, anhaengen="Schöne Tage")[1] == "Grüße aus Köln\n\nSchöne Tage\n".encode("cp1252")
+    d = add_document(e.app, "seite.html", b"<h1>Hallo</h1><p>Alter Text hier</p>", "whatsapp")
+    assert edited(e, d, ersetzen=[{"alt": "Alter Text", "neu": "Neuer Text"}])[1] == b"<h1>Hallo</h1><p>Neuer Text hier</p>"
+    d = add_document(e.app, "liste.csv", b"Name;Betrag\nMiete;700,50\n", "whatsapp")
+    assert "Miete;700,50" in run_tool(ctx(e), "read_document", {"document_id": d})
+    assert edited(e, d, anhaengen="| Strom | 80 |")[1] == b"Name;Betrag\nMiete;700,50\nStrom;80\n"
+
+
+def test_tables_can_be_read_and_nothing_added_gets_lost(e):
+    d = done(call(ctx(e), "create_file", filename="Kosten", format="xlsx", content="| Posten | Betrag |\n|---|---|\n| Miete | 700 |"))["document_id"]
+    assert "| Miete | 700" in call(ctx(e), "read_document", document_id=d)["text"]
+    assert "nur Zeilen" in run_tool(ctx(e), "edit_document", {"document_id": d, "anhaengen": "Ein Satz dazu."})
+    d = edited(e, d, anhaengen="| Strom | 80 |")[0]
+    sheet = e.app.tables.list("owner")[-1]
+    r = done(call(ctx(e), "edit_table", document_id=d, sheet=sheet.name, edits=[{"cell": "B2", "value": "750"}]))
+    # danach neu bauen hieße, die Änderung zu verlieren
+    assert "edit_table" in run_tool(ctx(e), "edit_document", {"document_id": r["document_id"], "anhaengen": "| Gas | 40 |"})
+    text = call(ctx(e), "read_document", document_id=r["document_id"])["text"]
+    assert "| Miete | 750" in text and "| Strom | 80" in text
+    r = done(call(ctx(e), "create_file", filename="B", format="csv", content="Vorwort\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n| C | D |\n|---|---|\n| 3 | 4 |"))
+    assert "Vorwort" in r["nicht_übernommen"] and "Tabelle 2" in r["nicht_übernommen"]
+
+
+def test_file_names_stay_readable_and_harmless():
+    from stan.documents.pipeline import safe_filename
+    assert safe_filename('Bericht 11/2026: "Teil 1".pdf') == "Bericht 11-2026 Teil 1.pdf"
+    assert safe_filename("../../etc/passwd") == "passwd" and safe_filename("a/../b") == "a-.-b" and safe_filename("..") == "datei" and safe_filename("Ünï 😀 Datei.md") == "Ünï Datei.md"
+    assert safe_filename("lebens_lauf (2).docx") == "lebens_lauf (2).docx"
+
+
+def test_a_file_stan_cannot_read_is_kept_and_the_model_knows_where(e):
+    import io as _io
+    b = _io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr("a.txt", "Inhalt")
+    seen = []
+    e.app.llm.steps = [lambda m: seen.append(m[-1]["content"]) or {"action": "answer", "text": "Das Archiv liegt bereit.", "stand": "auskunft"}]
+    e.app.agent.handle(e.conv(), "Pack das bitte aus", [("Scans.zip", b.getvalue())])
+    path = e.app.pc.home / "Downloads" / "STAN" / "Scans.zip"
+    assert path.read_bytes() == b.getvalue() and str(path) in seen[0]
+    assert e.app.pc.keep("Scans.zip", b"anders").name == "Scans (2).zip" and e.app.pc.keep("Scans.zip", b"anders").name == "Scans (2).zip"
+
+
+def test_a_whole_batch_of_letters_is_turned_into_pdfs_and_swapped_in(e):
+    """Der Fall aus dem Alltag: Anschreiben lagen als .md an den Entwürfen, sollen als PDF mit eigener Vorlage hinein, samt Lebenslauf."""
+    import email
+    pattern = add_document(e.app, "Muster.pdf", make("pdf", "Max Muster\nWeg 1\n\n**Bewerbung**\n\nSehr geehrte Damen,\n\nText.", "body{font-size:12pt}"), "whatsapp")
+    cv = next(m["document_id"] for m in e.app.documents.list("owner") if "Lebenslauf" in m["filename"])
+    letters, drafts = [], []
+    for n in range(9):
+        letters.append(done(call(ctx(e), "create_file", filename=f"Anschreiben Firma {n}", format="md", content=f"Bewerbung bei Firma {n}\n\nSehr geehrte Damen und Herren,\n\nText {n * 37}"))["document_id"])
+        drafts.append(done(call(ctx(e), "mail_draft", to=f"hr{n}@firma.example", subject=f"Bewerbung {n}", body=f"Guten Tag, anbei meine Unterlagen {n}.", attachments=[letters[-1]]))["entwurf"])
+    steps, made = [], {}
+    for n in range(9):
+        steps.append({"action": "create_file", "args": {"filename": f"Anschreiben Firma {n}", "format": "pdf", "aus": letters[n], "vorlage": pattern}})
+        steps.append(lambda m, n=n: made.setdefault(n, max(e.app.documents.list("owner"), key=lambda x: int(x["document_id"][1:]))["document_id"]) and
+                     {"action": "mail_draft", "args": {"draft": drafts[n], "attachments": [made[n], cv]}})
+    script = iter(steps)
+
+    def think(messages, schema, **kw):
+        names = [v["properties"]["action"].get("const") for v in schema.get("oneOf", [])]
+        if names and "create_file" not in names:  # Runde voll: aufschreiben, danach geht es weiter
+            return {"action": "weiter", "ergebnisse": "", "offen": "Rest"}
+        nxt = next(script, None)
+        return (nxt(messages) if callable(nxt) else nxt) or {"action": "fertig", "text": "Alle Anschreiben liegen als PDF an den Entwürfen.", "offen": []}
+    e.app.llm.json = think
+    e.app.ledger.get(job.start(e.app, "Mach die Anschreiben als PDF und tausch sie in den Entwürfen aus", None))
+    for _ in range(8):
+        if got := e.app.ledger.acquire("t", kinds=["job"], lease_s=600):
+            Worker(e.app).run_task(*got)
+    assert "Alle Anschreiben" in e.wa.texts[-1] and all(t.status == "done" for t in e.app.ledger.list() if t.kind == "job")
+    assert len(e.g.drafts) == 9
+    for n, raw in enumerate(e.g.drafts.values()):
+        import base64
+        m = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=="))
+        names = [p.get_filename() for p in m.walk() if p.get_content_disposition() == "attachment"]
+        assert names == [f"Anschreiben Firma {n}.pdf", "Lebenslauf.docx"], names
+        assert m["To"] == f"hr{n}@firma.example" and f"Unterlagen {n}" in str(m)
+    assert len(e.wa.files) == 9  # alle fertigen PDFs kommen mit dem Bericht

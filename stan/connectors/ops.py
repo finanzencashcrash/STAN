@@ -211,7 +211,10 @@ def _import_att(app, a, scope):
                                                                 "from": info["from"]})
     res = app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=scope, role="system")
     if not res.ok:
-        raise OperationError(res.message)
+        if not app.cfg.pc.enabled or scope != "owner":
+            raise OperationError(res.message)
+        path = app.pc.keep(att["filename"], data)
+        return OpResult({"datei": att["filename"], "liegt_unter": str(path), "hinweis": f"Selbst lesen geht nicht ({res.message}), mit pc_shell und pc_read weiter"})
     return OpResult(res.data, target_ref=f"document:{res.data['document_id']}")
 
 
