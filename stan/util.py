@@ -122,10 +122,15 @@ def truncate_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
     return text[:limit], True
 
 
+def first(items: list, n: int, hint: str = "") -> list:
+    """Die ersten n Einträge. Fehlt etwas, sagt die letzte Zeile, wie viel: Eine still gekürzte Liste liest sich wie eine vollständige."""
+    return items if len(items) <= n else [*items[:n], f"… und {len(items) - n} weitere{hint}"]
+
+
 def clip(text: str, limit: int, note: str = "Auszug, nur hier gekürzt; das Original ist länger") -> str:
     """Kürzen, aber nie still: Sonst hält das Modell (oder der Owner) den Anfang für das Ganze."""
     text = text or ""
-    return text if len(text) <= limit else f"{text[:limit]} …[{note}]"
+    return text if len(text) <= limit else f"{text[:limit]} …" + (f"[{note}]" if note else "")
 
 
 def compact_ids(ids: list[str], keep: int = 4) -> str:

@@ -18,6 +18,7 @@ deshalb keine fremden IDs erfinden (Enums im Werkzeugschema).
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import html
 import json
@@ -30,6 +31,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -155,12 +157,12 @@ class Google:
     def ref(self, kind: str, ext_id: str, data: dict | None = None) -> str:
         db = self.app.db
         with db.tx() as c:
-            r = c.execute("SELECT handle FROM ext_refs WHERE kind=? AND ext_id=?", (kind, ext_id)).fetchone()
+            r = c.execute("SELECT handle, data FROM ext_refs WHERE kind=? AND ext_id=?", (kind, ext_id)).fetchone()
             if r:
                 # created_at = zuletzt gesehen: auch alte, gerade wiedergefundene Mails sind danach ansprechbar
                 c.execute("UPDATE ext_refs SET created_at=? WHERE handle=?", (iso(), r[0]))
-                if data:
-                    c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps(data, ensure_ascii=False), r[0]))
+                if data:  # ergänzen: Was der Mailwächter dazu notiert hat (Einordnung, Antwortbedarf), überlebt eine spätere Suche
+                    c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps({**json.loads(r[1] or "{}"), **data}, ensure_ascii=False), r[0]))
                 return r[0]
             key = f"ref_counter:{kind}"
             row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -336,13 +338,13 @@ class Google:
         info = {"id": m["id"], "thread_id": m.get("threadId"), "from": hd.get("from", ""), "from_addr": addr.lower(),
                 "from_name": name or addr, "to": hd.get("to", ""), "cc": hd.get("cc", ""), "subject": hd.get("subject", "(ohne Betreff)"),
                 "date": hd.get("date", ""), "snippet": html.unescape(m.get("snippet", "")), "labels": m.get("labelIds", []),
-                "message_id": hd.get("message-id", ""), "references": hd.get("references", ""),
+                "reply_to": hd.get("reply-to", ""), "message_id": hd.get("message-id", ""), "references": hd.get("references", ""),
                 "bulk": bool(hd.get("list-unsubscribe") or hd.get("list-id") or hd.get("precedence", "").lower() in ("bulk", "list")
                              or re.search(r"no-?reply|newsletter|mailer-daemon|notifications?@", addr, re.I))}
         info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"]})
         return info
 
-    HEADERS = ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id", "Precedence", "Message-ID", "References")
+    HEADERS = ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id", "Precedence", "Message-ID", "References", "Reply-To")
 
     def _each(self, fn, items: list) -> list:
         """Viele Abfragen nebeneinander, Ergebnisse in der alten Reihenfolge."""
@@ -355,8 +357,33 @@ class Google:
         ask = [("format", "metadata"), *[("metadataHeaders", h) for h in headers]]
         return self._each(lambda i: self._req("GET", f"{GMAIL}/messages/{i}", params=ask), ids)
 
-    def mail_list(self, query: str | None = None, max_results: int = 10) -> list[dict]:
-        return [self._summary(m) for m in self._meta(self._ids(query or "in:inbox", min(max_results, 100)))]
+    def mail_list(self, query: str | None = None, max_results: int = 10, skip: int = 0) -> list[dict]:
+        return [self._summary(m) for m in self._meta(self._ids(query or "in:inbox", skip + min(max_results, 100))[skip:])]
+
+    def mail_mark(self, handles: list[str], add: list[str], remove: list[str]) -> int:
+        """Gelesen, archiviert, markiert, einsortiert: alles nur Label, jederzeit umkehrbar."""
+        ids = [self.resolve(h, "mail")[0] for h in handles]
+        self._req("POST", f"{GMAIL}/messages/batchModify", json={"ids": ids, "addLabelIds": add, "removeLabelIds": remove})
+        return len(ids)
+
+    def label_id(self, name: str, create: bool = False) -> str:
+        labels = self._req("GET", f"{GMAIL}/labels").get("labels", [])
+        if hit := next((x["id"] for x in labels if x["name"].lower() == name.lower()), None):
+            return hit
+        if not create:
+            own = ", ".join(x["name"] for x in labels if x.get("type") == "user") or "keine"
+            raise GoogleError(f"Label „{name}“ gibt es nicht. Vorhanden: {own}")
+        return self._req("POST", f"{GMAIL}/labels", json={"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"})["id"]
+
+    def waiting_for_reply(self, handle: str, days: int = 21) -> bool:
+        """Liegt die Mail noch unbeantwortet da? Nein, wenn der Owner danach geschrieben hat, sie gelöscht ist oder zu lange her."""
+        mid, data = self.resolve(handle, "mail")
+        thread = self._req("GET", f"{GMAIL}/threads/{data['thread_id']}", params={"format": "minimal"}).get("messages", [])
+        mine = next((m for m in thread if m["id"] == mid), None)
+        if not mine or "TRASH" in mine.get("labelIds", []):
+            return False
+        at = int(mine.get("internalDate", 0))
+        return at > (time.time() - days * 86400) * 1000 and not any("SENT" in m.get("labelIds", []) and int(m.get("internalDate", 0)) > at for m in thread)
 
     def mail_ids(self, query: str, limit: int) -> list[str]:
         return self._ids(query, limit)
@@ -394,6 +421,12 @@ class Google:
 
     def sender_ids(self, addr: str, limit: int = 500) -> list[str]:
         return self._ids(f'{self.ADS_QUERY} from:"{addr}"', limit)
+
+    @staticmethod
+    def reply_address(info: dict) -> str:
+        """Wohin eine Antwort gehört: an die gewünschte Antwortadresse (Reply-To), bei einer eigenen Mail an deren Empfänger."""
+        target = info["to"] if "SENT" in info["labels"] else info["reply_to"] or info["from"]
+        return ", ".join(addr for _, addr in getaddresses([target]) if addr)
 
     def trash_ids(self, ids: list[str]) -> int:
         for i in range(0, len(ids), 500):
@@ -513,34 +546,108 @@ class Google:
         return msg
 
     def draft_create(self, to: str, subject: str, body: str, reply_handle: str | None = None, cc: str | None = None,
-                     files: list[tuple[str, bytes]] | None = None, replace: str | None = None,
-                     file_ids: list[str] | None = None) -> dict:
-        """Entwurf anlegen oder (replace=ENT…) ersetzen. Ohne Empfänger erlaubt: den trägt der Owner nach."""
+                     files: list[tuple[str, bytes]] | None = None, file_ids: list[str] | None = None) -> dict:
+        """Entwurf anlegen. Ohne Empfänger erlaubt: den trägt der Owner nach."""
         reply = None
         thread_id = None
         if reply_handle:
             reply = self.mail_get(reply_handle)
             thread_id = reply["thread_id"]
-            if not to:
-                to = reply.get("from_addr") or reply["from"]
-        for _, addr in getaddresses([x for x in (to, cc) if x]):
-            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", addr):
-                raise GoogleError(f"Ungültige Adresse: {addr}")
-        if sum(len(d) for _, d in files or []) > 20 * 1024 * 1024:
-            raise GoogleError("Anhänge zusammen größer als 20 MB")
+            to = to or self.reply_address(reply)
+        self._check_draft(to, cc, sum(len(d) for _, d in files or []))
         mime = self.build_mime(to, subject, body, reply, cc, files)
         payload = {"message": {"raw": _b64url(mime.as_bytes())}}
         if thread_id:
             payload["message"]["threadId"] = thread_id
-        if replace:
-            did, _ = self.resolve(replace, "draft")
-            d = self._req("PUT", f"{GMAIL}/drafts/{did}", json={"id": did, **payload})
-        else:
-            d = self._req("POST", f"{GMAIL}/drafts", json=payload)
+        d = self._req("POST", f"{GMAIL}/drafts", json=payload)
         info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle,
                 "files": file_ids or [], "anhänge": [n for n, _ in files or []]}
         info["handle"] = self.ref("draft", d["id"], info)
         return info
+
+    @staticmethod
+    def _check_draft(to: str, cc: str | None, size: int) -> None:
+        for _, addr in getaddresses([x for x in (to, cc) if x]):
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", addr):
+                raise GoogleError(f"Ungültige Adresse: {addr}")
+        if size > 20 * 1024 * 1024:
+            raise GoogleError("Anhänge zusammen größer als 20 MB")
+
+    def draft_update(self, handle: str, *, to: str | None = None, cc: str | None = None, subject: str | None = None, body: str | None = None,
+                     files: list[tuple[str, bytes]] | None = None, file_ids: list[str] | None = None, reply_handle: str | None = None) -> dict:
+        """Entwurf ändern. Grundlage ist, was gerade in Gmail liegt: Gestaltung, Verlauf und Anhänge, die der Owner dort ergänzt hat, bleiben.
+        files ersetzt die Anhänge von STAN; [] entfernt alle. None heißt überall: bleibt, wie es ist."""
+        did, old = self.resolve(handle, "draft")
+        m = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
+        cur = message_from_bytes(_unb64url(m["raw"]), policy=policy.default)
+        thread_id = m.get("threadId")
+        mixed = cur.get_content_type() == "multipart/mixed"
+        parts = list(cur.iter_parts()) if mixed else []
+        atts = [p for p in parts if p.get_filename()]
+        if body is None:
+            text = [p for p in parts if not p.get_filename()] if mixed else [copy.deepcopy(cur)]
+            for t in text if not mixed else []:
+                for k in set(t.keys()):
+                    if not k.lower().startswith("content-"):
+                        del t[k]
+        else:
+            text = [EmailMessage(policy=policy.default)]
+            text[0].set_content(body)
+        before = [p.get_filename() for p in atts]
+        if files is not None:
+            mine = {*(old.get("anhänge") or []), *(n for n, _ in files)}
+            atts = [p for p in atts if p.get_filename() not in mine] if files else []
+            for name, data in files:
+                from ..documents.make import mime_of
+                main, _, sub = mime_of(name).partition("/")
+                p = EmailMessage(policy=policy.default)
+                p.set_content(data, maintype=main, subtype=sub, filename=name, disposition="attachment")
+                atts.append(p)
+        head = {k: str(cur[k]) for k in ("From", "To", "Cc", "Bcc", "Subject", "In-Reply-To", "References", "Reply-To") if cur[k]}
+        if reply_handle:
+            reply = self.mail_get(reply_handle)
+            thread_id = reply["thread_id"]
+            head.update({"To": to or self.reply_address(reply), "In-Reply-To": reply["message_id"],
+                         "References": f"{reply.get('references', '')} {reply['message_id']}".strip()})
+        head.update({k: v for k, v in (("To", to), ("Cc", cc), ("Subject", subject)) if v is not None})
+        self._check_draft(head.get("To", ""), head.get("Cc"), sum(len(p.get_payload(decode=True) or b"") for p in atts))
+        if len(text) == 1 and not atts:
+            out = text[0]
+        else:
+            out = EmailMessage(policy=policy.default)
+            out.make_mixed()
+            for p in (*text, *atts):
+                out.attach(p)
+        for k, v in head.items():
+            if v:
+                out[k] = v
+        self._req("PUT", f"{GMAIL}/drafts/{did}", json={"id": did, "message": {"raw": _b64url(out.as_bytes()), **({"threadId": thread_id} if thread_id else {})}})
+        now = [p.get_filename() for p in atts]
+        info = {"to": head.get("To", ""), "cc": head.get("Cc", ""), "subject": head.get("Subject", ""), "reply_to": reply_handle or old.get("reply_to"),
+                "files": file_ids if files is not None else old.get("files") or [], "anhänge": [n for n, _ in files] if files is not None else old.get("anhänge") or []}
+        self.ref("draft", did, info)
+        return {**info, "handle": handle.upper(), "alle_anhänge": now, "entfernt": [n for n in before if n not in now]}
+
+    def _live_drafts(self) -> list[str]:
+        """Entwürfe, die es in Gmail wirklich gibt, neueste zuerst. Vom Owner gesendete oder gelöschte verlieren hier ihre Kennung."""
+        ids, token = [], None
+        while True:
+            d = self._req("GET", f"{GMAIL}/drafts", params={"maxResults": 100, **({"pageToken": token} if token else {})})
+            ids += [x["id"] for x in d.get("drafts", [])]
+            token = d.get("nextPageToken")
+            if not token:
+                break
+        with self.app.db.tx() as c:
+            for r in c.execute("SELECT handle, ext_id FROM ext_refs WHERE kind='draft'").fetchall():
+                if r[1] not in ids:
+                    c.execute("DELETE FROM ext_refs WHERE handle=?", (r[0],))
+        return ids
+
+    def drafts(self, limit: int = 30) -> tuple[list[dict], int]:
+        """Entwürfe in Gmail, auch die der Owner selbst angefangen hat, und wie viele es insgesamt sind."""
+        ids = self._live_drafts()
+        handles = [self.ref("draft", i) for i in reversed(ids[:limit])][::-1]
+        return self._each(self.draft_get, handles), len(ids)
 
     def draft_get(self, handle: str) -> dict:
         did, data = self.resolve(handle, "draft")
@@ -555,23 +662,33 @@ class Google:
 
     def drafts_with(self, document_id: str) -> list[str]:
         """Entwürfe, denen dieses Dokument als Anhang beiliegt. Der Anhang ist eine Kopie und ändert sich nicht mit."""
-        out = []
-        for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='draft'"):
-            if document_id in (json.loads(r["data"] or "{}").get("files") or []):
-                out.append(r["handle"])
+        def known() -> list[str]:
+            return [r["handle"] for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='draft'")
+                    if document_id in (json.loads(r["data"] or "{}").get("files") or [])]
+        out = known()
+        if out:
+            try:
+                self._live_drafts()
+            except GoogleError as exc:
+                log.info("Entwürfe nicht abgeglichen: %s", exc)
+            out = known()
         return out
+
+    def _drop(self, handle: str) -> None:
+        with self.app.db.tx() as c:
+            c.execute("DELETE FROM ext_refs WHERE handle=?", (handle.upper(),))
 
     def draft_delete(self, handle: str) -> None:
         did, _ = self.resolve(handle, "draft")
         self._req("DELETE", f"{GMAIL}/drafts/{did}")
-        with self.app.db.tx() as c:
-            c.execute("DELETE FROM ext_refs WHERE handle=?", (handle.upper(),))
+        self._drop(handle)
 
     def draft_send(self, handle: str) -> dict:
         if not self.draft_get(handle)["to"]:
             raise GoogleError(f"In {handle} fehlt der Empfänger – erst mit mail_draft (draft={handle}, to=…) ergänzen")
         did, _ = self.resolve(handle, "draft")
         d = self._req("POST", f"{GMAIL}/drafts/send", json={"id": did})
+        self._drop(handle)
         return {"message_id": d.get("id"), "thread_id": d.get("threadId")}
 
     # ---------------- Kalender ----------------
@@ -674,7 +791,7 @@ class Google:
     def today_and_tomorrow(self) -> list[dict]:
         now = datetime.now(TZ)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        return self.events(start, start + timedelta(days=2), max_results=20)
+        return self.events(start, start + timedelta(days=2), max_results=60)
 
 
 def secure_permissions(path) -> None:

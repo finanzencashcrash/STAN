@@ -113,13 +113,15 @@ class Approvals:
                         "ORDER BY created_at DESC LIMIT 1", (code.upper(),))
         return Approval.from_row(r) if r else None
 
-    def resume_after(self, approval_id: str) -> None:
-        """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter."""
+    def resume_after(self, approval_id: str, foreign: bool = True) -> None:
+        """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter. foreign: Bis dahin wurde schon Fremdes gelesen."""
         with self.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"weiter:{approval_id}",))
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"weiter:{approval_id}", "fremd" if foreign else "direkt"))
 
-    def resumes(self, approval_id: str) -> bool:
-        return self.db.one("SELECT 1 FROM meta WHERE key=?", (f"weiter:{approval_id}",)) is not None
+    def resumes(self, approval_id: str) -> str | None:
+        """„fremd“ oder „direkt“, wenn nach dem „ja“ weitergearbeitet wird, sonst None."""
+        r = self.db.one("SELECT value FROM meta WHERE key=?", (f"weiter:{approval_id}",))
+        return (("direkt" if r["value"] == "direkt" else "fremd") if r else None)
 
     def pending(self) -> list[Approval]:
         return [Approval.from_row(r) for r in self.db.query(

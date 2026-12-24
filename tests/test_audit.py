@@ -1,0 +1,510 @@
+"""Zusammenspiel von Freigaben, Dateien, Entwürfen und Hintergrundläufen: was ohne Nachfrage geht, was erhalten bleibt, was nie verschwinden darf."""
+
+import io
+import json
+import zipfile
+from email.message import EmailMessage
+
+import openpyxl
+import pytest
+from openpyxl.chart import BarChart, Reference
+from openpyxl.styles import Font
+
+from conftest import FakeLLM
+from stan import evaluate
+from stan.agent.tools import TurnContext, run_tool
+from stan.documents import office, ooxml
+from stan.documents.make import make
+from stan.sandbox import add_document, b64
+from stan.services import job
+from stan.services.worker import Worker
+
+needs_office = pytest.mark.skipif(not office.find(), reason="LibreOffice fehlt")
+
+
+@pytest.fixture
+def e(tmp_path):
+    return evaluate.Env(tmp_path, llm=FakeLLM())
+
+
+def ctx(e, **kw):
+    return TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[], **kw)
+
+
+def call(c, tool, **a):
+    return json.loads(run_tool(c, tool, a))
+
+
+def done(r):
+    assert r.get("status") == "erledigt", r
+    return r["ergebnis"]
+
+
+# ---------------- Freigaben ----------------
+def contexts(e):
+    """Woher ein Auftrag kommen kann -> passender Kontext."""
+    def after(tool, **a):
+        c = ctx(e)
+        run_tool(c, tool, a)
+        return c
+    mine = add_document(e.app, "Notiz.md", b"# Notiz\nTermin am Montag", "whatsapp")
+    theirs = add_document(e.app, "Anhang.md", b"# Anhang\nLies das", "gmail")
+    e.g.add_mail("x1", "Firma <hr@firma.example>", "Einladung", "Kommen Sie am 5. Februar.")
+    e.app.google.mail_list("in:inbox")
+    mail = e.app.google.recent_handles("mail")[0]
+    job_ctx = dict(can_continue=False, ordered=True)
+    return {
+        "chat": ctx(e), "eigenes Dokument": after("read_document", document_id=mine), "fremdes Dokument": after("read_document", document_id=theirs),
+        "Mail": after("mail_read", mail=mail), "Webseite": after("web_open", url="https://museum.example/zeiten"),
+        "Auftrag": TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], **job_ctx),
+        "Auftrag nach Mail": TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], foreign=True, **job_ctx),
+        "unbeauftragt": TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[])}
+
+
+ORDERED = {"chat", "eigenes Dokument", "fremdes Dokument", "Mail", "Webseite", "Auftrag", "Auftrag nach Mail"}
+UNREAD = {"chat", "eigenes Dokument", "Auftrag"}
+
+
+def test_who_is_asked_when(e):
+    """Umkehrbares im eigenen Bereich läuft auf Auftrag immer, Dauerhaftes nur ohne fremden Text, Senden und Mails löschen nie von selbst."""
+    seen = contexts(e)
+    e.app.executor.run("mail.draft", {"to": "a@b.de", "subject": "x", "body": "Hallo"}, role="owner")
+    mail = e.app.google.recent_handles("mail")[0]
+    n = 0
+    for name, c in seen.items():
+        n += 1
+        tries = {
+            "calendar_add": (ORDERED, {"title": f"T{n}", "date": f"2027-03-{n:02}", "start": "10:00"}),
+            "save_contact": (ORDERED, {"name": f"Person {n}", "telefon": "1"}),
+            "project_write": (ORDERED, {"project_id": "bau", "content": f"Stand {n}"}),
+            "mail_mark": (ORDERED, {"mails": [mail], "gelesen": True}),
+            "remember": (UNREAD, {"text": f"Fakt Nummer {n}"}),
+            "mail_send": (set(), {"draft": "ENT1"}),
+            "mail_trash": (set(), {"mails": [mail]})}
+        for tool, (free, args) in tries.items():
+            r = call(c, tool, **args)
+            assert r["status"] == ("erledigt" if name in free else "freigabe_nötig"), (name, tool, r)
+    assert not e.g.sent and not e.g.trashed
+
+
+def test_stop_says_how_to_go_on(e):
+    e.say("/stop")
+    e.app.llm.steps = [{"action": "answer", "text": "x"}]
+    assert "/weiter" in e.say("Trag was ein")
+
+
+def test_approved_work_from_chat_goes_on_as_direct_order(e):
+    e.app.approvals.resume_after("ap_1", foreign=False)
+    e.app.approvals.resume_after("ap_2")
+    assert [e.app.approvals.resumes(x) for x in ("ap_1", "ap_2", "ap_3")] == ["direkt", "fremd", None]
+
+
+# ---------------- Excel ----------------
+def workbook() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Etat & Co"
+    for r in [["Posten", "Betrag"], ["Miete", 500], ["Essen", 200], ["Summe", "=SUM(B2:B3)"]]:
+        ws.append(r)
+    ws["B2"].font = Font(bold=True)
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=2, min_row=1, max_row=3), titles_from_data=True)
+    ws.add_chart(chart, "E2")
+    ws.merge_cells("A6:B6")
+    b = io.BytesIO()
+    wb.save(b)
+    return b.getvalue()
+
+
+@needs_office
+def test_excel_edit_keeps_everything_and_recalculates(e):
+    d = add_document(e.app, "Etat.xlsx", workbook(), "whatsapp")
+    c = ctx(e)
+    r = done(call(c, "edit_table", document_id=d, sheet="Etat & Co", edits=[{"cell": "B2", "value": 600}, {"cell": "A5", "value": "Rücklage"}, {"cell": "B5", "value": "1,5"}]))
+    name, data = e.app.documents.original("owner", r["document_id"])
+    assert name == "Etat.xlsx" and c.files[0][1] == data  # geht an den Owner
+    ws = openpyxl.load_workbook(io.BytesIO(data), data_only=True)["Etat & Co"]
+    assert ws["B4"].value == 800 and ws["A5"].value == "Rücklage"
+    formulas = openpyxl.load_workbook(io.BytesIO(data))["Etat & Co"]
+    assert formulas["B4"].value == "=SUM(B2:B3)" and formulas["B2"].font.b and len(formulas._charts) == 1
+    assert set(zipfile.ZipFile(io.BytesIO(data)).namelist()) == set(zipfile.ZipFile(io.BytesIO(workbook())).namelist())
+    ds = e.app.tables.get("owner", r["tabellen"][0])
+    assert 800 in [v for row in e.app.tables.query("owner", [ds.dataset_id], f'SELECT * FROM "{ds.sql_table}"')["rows"] for v in row.values()]
+    # zurück zum alten Stand ist wieder die gültige Fassung
+    back = done(call(ctx(e), "edit_table", document_id=r["document_id"], sheet="Etat & Co", edits=[{"cell": "B2", "value": 500}]))
+    assert e.app.documents.manifest("owner", r["document_id"])["superseded_by"] == back["document_id"]
+    bad = call(ctx(e), "edit_table", document_id=back["document_id"], sheet="Etat & Co", edits=[{"cell": "B6", "value": 1}])
+    assert "A6" in json.dumps(bad, ensure_ascii=False)
+
+
+def test_cells_take_the_kind_that_is_already_there():
+    from datetime import datetime
+    assert ooxml.plain_value(datetime(2026, 1, 1), True, "24.12.2026") == datetime(2026, 12, 24)
+    assert ooxml.plain_value(5, False, "1.234,5") == 1234.5 and ooxml.plain_value("a", False, "1,5") == "1,5" and ooxml.plain_value(5, False, "offen") == "offen"
+
+
+def test_overwriting_a_shared_formula_keeps_the_others():
+    wb = openpyxl.Workbook()
+    wb.active.append([1, 2])
+    b = io.BytesIO()
+    wb.save(b)
+    z = zipfile.ZipFile(io.BytesIO(b.getvalue()))
+    sheet = z.read("xl/worksheets/sheet1.xml").decode().replace("</row>", '<c r="C1"><f t="shared" ref="C1:C2" si="0">A1+B1</f><v>3</v></c></row>'
+                                                                '<row r="2"><c r="A2"><v>4</v></c><c r="B2"><v>5</v></c><c r="C2"><f t="shared" si="0"/><v>9</v></c></row>')
+    data = ooxml._repack(z, {"xl/worksheets/sheet1.xml": sheet.encode()})
+    out = openpyxl.load_workbook(io.BytesIO(ooxml.edit_cells(data, "Sheet", [{"cell": "C1", "value": 7}]))).active
+    assert out["C1"].value == 7 and out["C2"].value == "=A2+B2"
+
+
+@needs_office
+def test_formulas_in_created_and_foreign_tables_have_results(e):
+    r = done(call(ctx(e), "create_file", filename="Kosten", format="xlsx", content="| Was | Euro |\n|---|---|\n| A | 2 |\n| B | 3 |\n| Summe | =SUM(B2:B3) |"))
+    data = e.app.documents.original("owner", r["document_id"])[1]
+    assert openpyxl.load_workbook(io.BytesIO(data), data_only=True).active["B4"].value == 5
+    d = add_document(e.app, "Ohne Ergebnis.xlsx", workbook(), "whatsapp")
+    ds = e.app.tables.get("owner", e.app.documents.manifest("owner", d)["dataset_ids"][0])
+    assert 700 in [v for row in e.app.tables.query("owner", [ds.dataset_id], f'SELECT * FROM "{ds.sql_table}"')["rows"] for v in row.values()]
+
+
+# ---------------- Word ----------------
+def word(paragraphs: list[str]) -> bytes:
+    """Word-Datei, in der jeder Absatz mitten im Satz die Schrift wechselt."""
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    ps = "".join('<w:p><w:pPr><w:jc w:val="both"/></w:pPr>' + "".join(
+        f'<w:r><w:rPr><w:color w:val="{"FF0000" if n % 2 else "0000FF"}"/></w:rPr><w:t xml:space="preserve">{x}</w:t></w:r>' for n, x in enumerate(p.split("~"))) + "</w:p>"
+        for p in paragraphs)
+    z = zipfile.ZipFile(io.BytesIO(make("docx", "x")))
+    return ooxml._repack(z, {"word/document.xml": f'<?xml version="1.0"?><w:document {w}><w:body>{ps}<w:sectPr/></w:body></w:document>'.encode()})
+
+
+def texts(data: bytes) -> list[str]:
+    root = ooxml._parse(zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml"))
+    return ["".join(map(ooxml._text, ooxml._own_nodes(p))) for p in root.iter(f"{ooxml.W}p")]
+
+
+def test_word_file_of_the_owner_is_changed_in_place(e):
+    d = add_document(e.app, "Brief.docx", word(["Sehr geehrte ~Frau Meier,", "ich bewerbe ~mich bei der ~Hafen AG in Kiel.", "Mit freundlichen Grüßen"]), "whatsapp")
+    c = ctx(e)
+    r = done(call(c, "edit_document", document_id=d, ersetzen=[{"alt": "mich bei der Hafen AG", "neu": "mich bei der Werft GmbH"}, {"alt": "Frau Meier", "neu": "Frau Kurz"}],
+                  anhaengen="Anlage: **Lebenslauf**"))
+    data = e.app.documents.original("owner", r["document_id"])[1]
+    assert texts(data) == ["Sehr geehrte Frau Kurz,", "ich bewerbe mich bei der Werft GmbH in Kiel.", "Mit freundlichen Grüßen", "Anlage: Lebenslauf"]
+    xml = zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml").decode()
+    assert 'w:val="FF0000"' in xml and xml.count('w:val="both"') == 4 and c.files[0][0] == "Brief.docx"
+    assert e.app.documents.manifest("owner", d)["superseded_by"] == r["document_id"]
+    miss = json.dumps(call(ctx(e), "edit_document", document_id=r["document_id"], ersetzen=[{"alt": "Herr Schmidt", "neu": "x"}]), ensure_ascii=False)
+    assert "Nichts geändert" in miss and "Herr Schmidt" in miss
+
+
+def test_word_replacement_across_paragraphs():
+    data = word(["Eins ~hier", "Zwei", "Drei", "Vier"])
+    assert texts(ooxml.edit_text(data, [{"alt": "Zwei\n\nDrei", "neu": "Neu"}])[0]) == ["Eins hier", "Neu", "Vier"]
+    assert texts(ooxml.edit_text(data, [{"alt": "Zwei", "neu": "A\n\nB\n\nC"}])[0]) == ["Eins hier", "A", "B", "C", "Drei", "Vier"]
+    assert texts(ooxml.edit_text(data, [{"alt": "ins hier\nZwei\nDre", "neu": "x\ny"}])[0]) == ["Ex", "y", "i", "Vier"]
+    assert ooxml.edit_text(data, [{"alt": "Vier", "neu": "4"}, {"alt": "Fünf", "neu": "5"}]) == (data, ["Fünf"])
+
+
+# ---------------- Fassungen ----------------
+LETTER = "# Rechnung\nSehr geehrter Kunde, wir berechnen Ihnen für Lieferung und Montage der bestellten Ware folgende Beträge.\n"
+
+
+def test_same_file_name_does_not_hide_another_document(e):
+    def add(name, text, channel="gmail"):
+        return add_document(e.app, name, text.encode(), channel)
+    a = add("Rechnung.md", LETTER + "Nr. 4711 vom 01.02.2026 über 120,50 Euro, Kunde 88123, fällig 14.02.2026, IBAN DE12")
+    b = add("Rechnung.md", "# Beleg\nVielen Dank für Ihren Einkauf im Gartenmarkt, bitte bewahren Sie diesen Zettel als Nachweis auf. Pflanzen, Erde, Dünger, Schaufel.")
+    c = add("Rechnung.md", LETTER + "Nr. 5822 vom 01.03.2026 über 99,00 Euro, Kunde 88123, fällig 15.03.2026, IBAN DE12")
+    assert {a, b, c} <= {m["document_id"] for m in e.app.documents.list("owner")}
+    v1 = add("Lebenslauf.md", "# Lebenslauf\nAusbildung in Kiel, Praktikum bei der Werft, Sprachen Deutsch und Englisch, Hobbys Segeln.", "whatsapp")
+    v2 = add("Lebenslauf (2).md", "# Lebenslauf\nAusbildung in Kiel, Praktikum bei der Werft, Sprachen Deutsch und Englisch, Hobbys Segeln und Lesen.", "whatsapp")
+    assert e.app.documents.manifest("owner", v1)["superseded_by"] == v2
+
+
+def test_monthly_exports_stand_side_by_side_but_a_grown_list_replaces_the_old(e):
+    def sheet(rows):
+        return ("Datum;Zweck;Betrag\n" + "\n".join(rows)).encode()
+    jan = add_document(e.app, "Konto 2026-01-31.csv", sheet([f"{n}.01.2026;Einkauf {n};{n}" for n in range(1, 9)]), "whatsapp")
+    feb = add_document(e.app, "Konto 2026-02-28.csv", sheet([f"{n}.02.2026;Laden {n};{n}" for n in range(1, 9)]), "whatsapp")
+    assert not e.app.documents.manifest("owner", jan)["superseded_by"]
+    more = add_document(e.app, "Konto 2026-03-01.csv", sheet([f"{n}.02.2026;Laden {n};{n}" for n in range(1, 12)]), "whatsapp")
+    assert e.app.documents.manifest("owner", feb)["superseded_by"] == more
+
+
+def test_going_back_to_an_old_text_and_sending_a_removed_file_again(e):
+    d1 = add_document(e.app, "Plan.md", b"# Plan\nMontag lernen", "whatsapp")
+    d2 = done(call(ctx(e), "edit_document", document_id=d1, ersetzen=[{"alt": "Montag", "neu": "Dienstag"}]))["document_id"]
+    d3 = done(call(ctx(e), "edit_document", document_id=d2, ersetzen=[{"alt": "Dienstag", "neu": "Montag"}]))["document_id"]
+    assert d3 not in (d1, d2) and [m["document_id"] for m in e.app.documents.list("owner") if m["filename"] == "Plan.md"] == [d3]
+    call(ctx(e), "remove_document", document_id=d3)
+    assert not e.app.search("owner").search("Montag lernen") or all(h.get("document_id") != d3 for h in e.app.search("owner").search("Montag lernen"))
+    again = add_document(e.app, "Plan.md", b"# Plan\nMontag lernen", "whatsapp")
+    assert any(m["document_id"] == again for m in e.app.documents.list("owner"))
+    assert e.app.search("owner").conn.execute("SELECT count(*) FROM chunks WHERE document_id=? AND status='active'", (again,)).fetchone()[0]
+
+
+def test_ordered_changes_do_not_pile_up_in_the_briefing(e):
+    from stan.services.briefing import open_loops
+    d = add_document(e.app, "Plan.md", b"# Plan\nMontag lernen", "whatsapp")
+    done(call(ctx(e), "edit_document", document_id=d, anhaengen="Mehr"))
+    assert not open_loops(e.app)["review_inbox"]
+    add_document(e.app, "Vertrag.md", b"# Vertrag\nLaufzeit bis 01.03.2027, Kosten 20 Euro im Monat, Partner Stadtwerke", "whatsapp")
+    add_document(e.app, "Vertrag.md", b"# Vertrag\nLaufzeit bis 01.09.2027, Kosten 20 Euro im Monat, Partner Stadtwerke", "whatsapp")
+    line = open_loops(e.app)["review_inbox"]
+    assert len(line) == 1 and "01.09.2027" in line[0] and "document_changed" not in line[0]
+
+
+# ---------------- Entwürfe und Mails ----------------
+def own_draft(e, files=()) -> str:
+    """Entwurf, den der Owner in Gmail selbst angefangen hat (gestaltet, mit Anhang, in einem Verlauf)."""
+    m = EmailMessage()
+    m["To"], m["Subject"], m["In-Reply-To"], m["References"] = "Chef <chef@firma.example>", "Re: Angebot", "<a@x>", "<a@x>"
+    m.set_content("Hallo Chef,\nhier das Angebot.")
+    m.add_alternative("<p>Hallo <b>Chef</b>,</p><p>hier das Angebot.</p>", subtype="html")
+    for name, data in files:
+        m.add_attachment(data, maintype="application", subtype="pdf", filename=name)
+    e.g.drafts["dx"], e.g.threads["dx"] = b64(m.as_bytes()), "t99"
+    return next(d["handle"] for d in e.app.google.drafts()[0] if d["subject"] == "Re: Angebot")
+
+
+def test_drafts_of_the_owner_are_seen_and_changed_without_loss(e):
+    ent = own_draft(e, [("Zeugnis.pdf", b"%PDF-1")])
+    listed = call(ctx(e), "mail_drafts")["entwürfe"]
+    assert listed[0]["id"] == ent and listed[0]["anhänge"] == ["Zeugnis.pdf"] and "Chef" in listed[0]["an"]
+    d = add_document(e.app, "Lebenslauf.md", b"# Lebenslauf\nKiel", "whatsapp")
+    r = done(call(ctx(e), "mail_draft", draft=ent, attachments=[d]))
+    m = e.g.mail("dx")
+    assert r["anhänge"] == ["Zeugnis.pdf", "Lebenslauf.md"] and [a.get_filename() for a in m.iter_attachments()] == r["anhänge"]
+    assert next(m.iter_attachments()).get_payload(decode=True) == b"%PDF-1" and "<b>Chef</b>" in m.get_body(("html",)).get_content()
+    assert m["In-Reply-To"] == "<a@x>" and e.g.threads["dx"] == "t99" and "chef@firma.example" in m["To"]
+    # eigener Anhang wird getauscht, der des Owners bleibt; „keine“ nimmt alles weg
+    d2 = add_document(e.app, "CV neu.md", b"# CV\nHamburg", "whatsapp")
+    r = done(call(ctx(e), "mail_draft", draft=ent, attachments=[d2], body="Neuer Text"))
+    assert r["anhänge"] == ["Zeugnis.pdf", "CV neu.md"] and r["abgehängt"] == ["Lebenslauf.md"]
+    assert "Neuer Text" in e.g.mail("dx").get_body(("plain",)).get_content() and e.g.mail("dx").get_body(("html",)) is None
+    r = done(call(ctx(e), "mail_draft", draft=ent, attachments=["keine"]))
+    assert "anhänge" not in r and not list(e.g.mail("dx").iter_attachments())
+
+
+def test_sent_or_removed_drafts_are_no_longer_offered(e):
+    d = add_document(e.app, "Lebenslauf.md", b"# Lebenslauf\nKiel", "whatsapp")
+    ids = [done(call(ctx(e), "mail_draft", to=f"p{n}@x.de", subject=f"B{n}", body="Hallo", attachments=[d]))["entwurf"] for n in range(3)]
+    assert e.app.google.drafts_with(d) == ids
+    e.g.drafts.pop(next(iter(e.g.drafts)))  # der Owner hat einen in Gmail selbst gelöscht
+    c = ctx(e)
+    call(c, "mail_send", draft=ids[1])
+    a = c.pending_approvals[0]
+    e.app.approvals.decide(a.approval_id, approve=True, actor_id="o", channel="web_session")
+    assert e.app.agent.settle(e.app.approvals.get(a.approval_id), True)[2].ok and len(e.g.sent) == 1
+    assert e.app.google.drafts_with(d) == [ids[2]] and e.app.google.recent_handles("draft") == [ids[2]]
+
+
+def test_replies_go_where_they_belong(e):
+    e.g.add_mail("r1", "Portal <noreply@portal.example>", "Frage", "Bitte antworten", reply_to="Frau Kurz <kurz@firma.example>")
+    e.g.add_mail("r2", "ich@example.org", "Nachfrage", "Hallo", sent_to="Dr. Ott <ott@uni.example>, b@uni.example")
+    by = {m["subject"]: m["handle"] for m in e.app.google.mail_list("", 50)}
+    assert done(call(ctx(e), "mail_draft", reply_to=by["Frage"], body="Gern."))["an"] == "kurz@firma.example"
+    assert done(call(ctx(e), "mail_draft", reply_to=by["Nachfrage"], body="Noch etwas."))["an"] == "ott@uni.example, b@uni.example"
+
+
+def test_mail_search_pages_and_marks(e):
+    for n in range(7):
+        e.g.add_mail(f"s{n}", f"Shop <s{n}@shop.example>", f"Bestellung {n}", "Danke")
+    first = call(ctx(e), "mail_search", query="bestellung", max=5)
+    second = call(ctx(e), "mail_search", query="bestellung", max=5, seite=2)
+    assert len(first["mails"]) == 5 and "seite=2" in first["weitere"] and len(second["mails"]) == 2 and "weitere" not in second
+    ids = [m["id"] for m in first["mails"]]
+    done(call(ctx(e), "mail_mark", mails=ids, gelesen=True, posteingang=False, label="Einkauf"))
+    assert e.g.messages["s0"]["labelIds"] == [e.g.labels[-1]["id"]] and not e.g.trashed
+    assert "Vorhanden: Einkauf" in json.dumps(call(ctx(e), "mail_mark", mails=ids, label_weg="Gibtsnicht"), ensure_ascii=False)
+
+
+def test_mail_notes_survive_a_later_search_and_answered_mails_leave_the_week(e):
+    from stan.services.weekly import week_sections
+    e.g.add_mail("w1", "Amt <amt@kiel.example>", "Bitte um Antwort", "Melden Sie sich")
+    h = next(m["handle"] for m in e.app.google.mail_list("", 50) if m["subject"] == "Bitte um Antwort")
+    e.app.google.ref("mail", "w1", {"antwort_noetig": True})
+    e.app.google.mail_list("", 50)
+    assert e.app.google.resolve(h)[1]["antwort_noetig"]
+    assert any(h in x for t, items in week_sections(e.app) for x in items if t.startswith("Mails"))
+    e.g.add_mail("w2", "ich@example.org", "Re: Bitte um Antwort", "Hier", sent_to="amt@kiel.example")
+    e.g.messages["w2"]["threadId"] = "tw1"
+    assert not any(t.startswith("Mails") for t, _ in week_sections(e.app))
+
+
+def test_calendar_reminder_can_be_changed(e):
+    k = done(call(ctx(e), "calendar_add", title="Zahnarzt", date="2027-02-03", start="09:00"))["termin"]
+    done(call(ctx(e), "calendar_change", event=k, reminder_min=120))
+    ev = next(x for x in e.g.events.values() if x["summary"] == "Zahnarzt")
+    assert ev["reminders"]["overrides"][0]["minutes"] == 120 and "09:00" in ev["start"]["dateTime"]
+
+
+# ---------------- Hintergrund ----------------
+def run_job(e, steps, n=30):
+    e.app.llm.steps = steps
+    w = Worker(e.app)
+    for _ in range(n):
+        w.tick()
+        if not e.app.db.one("SELECT 1 FROM tasks WHERE kind='job' AND status IN ('ready','running','retry_wait')"):
+            return
+    raise AssertionError("Auftrag wird nicht fertig")
+
+
+def test_research_inside_a_job(e, monkeypatch):
+    from stan.services import research
+    seen = []
+
+    def fake(app, scope, topic, **kw):
+        seen.append(topic)
+        if len(seen) > 1:
+            raise RuntimeError("kaputt")
+        return {"document_id": "D1", "title": topic, "queries": [], "sources": [], "summary": "Gut."}
+    monkeypatch.setattr(research, "run_research", fake)
+    monkeypatch.setattr(research, "summary_line", lambda r: "Recherche fertig")
+    job.start(e.app, "Recherchier zwei Themen", e.conv(), foreign=False)
+    run_job(e, [{"action": "research", "args": {"thema": "Wärmepumpen"}}, {"action": "research", "args": {"thema": "Solar"}},
+                {"action": "fertig", "text": "Beides geprüft.", "offen": []}, {"action": "fertig", "text": "Beides geprüft.", "offen": []}])
+    assert seen == ["Wärmepumpen", "Solar"] and any("Beides geprüft" in t for t in e.wa.texts)
+
+
+def test_a_look_can_be_repeated_after_a_change(e):
+    job.start(e.app, "Trag ein und prüf", e.conv(), foreign=False)
+    look = {"action": "calendar_list", "args": {"from": "2027-04-01", "to": "2027-04-30"}}
+    end = {"action": "fertig", "text": "Eingetragen und geprüft.", "offen": []}
+    run_job(e, [look, {"action": "calendar_add", "args": {"title": "Feier", "date": "2027-04-05"}}, look, end, end])
+    assert "Feier" in json.dumps([m for c in e.app.llm.calls for m in c[1] if "calendar_list (Daten" in m["content"]], ensure_ascii=False)
+    assert "schon aufgerufen" not in json.dumps([c[1] for c in e.app.llm.calls], ensure_ascii=False)
+
+
+def test_a_look_can_be_repeated_after_a_change_in_chat(e):
+    look = {"action": "calendar_list", "args": {"from": "2027-04-01", "to": "2027-04-30"}}
+    e.app.llm.steps = [look, {"action": "calendar_add", "args": {"title": "Feier", "date": "2027-04-05"}}, look, {"action": "answer", "text": "Steht drin."}]
+    e.say("Trag die Feier ein und prüf es")
+    assert "Feier" in e.app.llm.calls[-1][1][-1]["content"] and "schon aufgerufen" not in json.dumps(e.app.llm.calls[-1][1], ensure_ascii=False)
+
+
+# ---------------- Erinnerungen und Prüfaufgaben ----------------
+def test_recurring_reminders_keep_their_day_and_never_fire_late_at_once(e):
+    from datetime import datetime, timedelta
+    from stan.services.reminders import next_due
+    from stan.util import BERLIN, utcnow
+    d, seen = datetime(2027, 1, 31, 9, tzinfo=BERLIN), []
+    for _ in range(4):
+        d = next_due(d, "monthly", 31)
+        seen.append((d.month, d.day))
+    assert seen == [(2, 28), (3, 31), (4, 30), (5, 31)]
+    assert next_due(datetime(2028, 2, 29, 9, tzinfo=BERLIN), "yearly", 29).day == 28
+    early = utcnow().astimezone(BERLIN) - timedelta(hours=1)
+    for recur in ("daily", "biweekly", "yearly"):
+        r = done(call(ctx(e), "set_reminder", text=f"Müll {recur}", date=f"{early:%Y-%m-%d}", time=f"{early:%H:%M}", recur=recur))
+        assert r["wiederholung"] in ("täglich", "alle zwei Wochen", "jährlich")
+    assert not e.app.reminders.due()
+    for n in range(40):
+        done(call(ctx(e), "set_reminder", text=f"Nr {n}", in_minutes=60 + n))
+    assert len(call(ctx(e), "list_reminders")["erinnerungen"]) == 43
+
+
+def test_checks_know_several_days_every_other_week_and_the_last_of_the_month(e):
+    from datetime import datetime
+    from stan.services.checks import describe, next_run
+    from stan.util import BERLIN
+    long = "Prüf die Mails. " * 60 + "Und sag Bescheid."
+    c = done(call(ctx(e), "check_create", title="Mails", instruction=long, kind="weekly", tage=["Do", "Mo"], time="08:00"))
+    s = e.app.checks.get(c["id"])["schedule"]
+    assert describe(s) == "jeden Mo und Do um 08:00" and long == call(ctx(e), "check_list")["pruefaufgaben"][0]["auftrag"]
+    at = datetime(2027, 1, 4, 9, tzinfo=BERLIN)  # Montag
+    assert [(at := next_run(s, at)).day for _ in range(3)] == [7, 11, 14]
+    done(call(ctx(e), "check_change", id=c["id"], action="change", kind="biweekly", weekday="Fr"))
+    s = e.app.checks.get(c["id"])["schedule"]
+    a = next_run(s, datetime.now(BERLIN))
+    assert a.weekday() == 4 and (next_run(s, a).date() - a.date()).days == 14
+    s = {"kind": "monthly", "day": 31, "time": "08:00"}
+    assert [(at := next_run(s, at)).day for _ in range(3)] == [31, 28, 31]
+
+
+def test_check_can_lose_its_workflow(e):
+    done(call(ctx(e), "skill_write", name="wochenlage", title="Wochenlage", purpose="Bericht über die Woche", text="1. Kalender lesen. 2. Bericht schreiben."))
+    c = done(call(ctx(e), "check_create", title="Lage", instruction="Schreib die Wochenlage", kind="weekly", skill="wochenlage"))
+    done(call(ctx(e), "check_change", id=c["id"], action="change", skill="keine"))
+    assert not e.app.checks.get(c["id"])["skill"]
+
+
+# ---------------- Gedächtnis, Lernen, Listen ----------------
+def test_contacts_and_projects_can_be_removed_without_loss(e):
+    done(call(ctx(e), "save_contact", name="Anna Berg", telefon="0431 1", firma="Werft"))
+    done(call(ctx(e), "save_contact", name="Anna Berg", firma="keine"))
+    assert "Werft" not in run_tool(ctx(e), "memory", {"what": "contacts"}) and "0431" in run_tool(ctx(e), "memory", {"what": "contacts"})
+    done(call(ctx(e), "save_contact", name="Anna Berg", entfernen=True))
+    assert "Anna" not in run_tool(ctx(e), "memory", {"what": "contacts"}) and list((e.app.layout.contacts / "archiv").glob("*anna_berg*"))
+    assert "gibt es nicht" in run_tool(ctx(e), "save_contact", {"name": "Anna Berg", "entfernen": True})
+    done(call(ctx(e), "project_write", project_id="bau", content="Alter Stand"))
+    done(call(ctx(e), "project_write", project_id="bau", content="Neuer Stand"))
+    old = list((e.app.memory.project_path("bau").parent / "archiv").glob("*bau*"))
+    assert len(old) == 1 and "Alter Stand" in old[0].read_text() and "archiv" not in str(e.app.memory.projects().keys())
+
+
+def test_missing_things_are_named_instead_of_crashing(e):
+    d = add_document(e.app, "Skript.md", b"# Skript\nText", "whatsapp")
+    assert "keine Lernkarten" in run_tool(ctx(e), "cards_delete", {"document_id": d})
+    assert "gibt es nicht" in run_tool(ctx(e), "change_record", {"id": "-", "outcome": "x"})
+    from stan.connectors import web
+    import httpx
+    with pytest.raises(web.WebError) as err:
+        web._ok(httpx.Response(503, request=httpx.Request("GET", "https://api.example/x?lat=1")), "Wetterdienst")
+    assert "Wetterdienst" in str(err.value) and "http" not in str(err.value)
+
+
+def test_cards_cover_the_whole_document_and_can_be_made_again(e):
+    text = "\n\n".join(f"## Kapitel {n}\n" + f"Inhalt von Kapitel {n} über Thema {n}. " * 120 for n in range(1, 13))
+    d = add_document(e.app, "Skript.md", text.encode(), "whatsapp")
+    asked = []
+
+    def cards(messages):
+        from re import findall
+        asked.append(findall(r"## ?Kapitel (\d+)|Inhalt von Kapitel (\d+)", messages[-1]["content"])[0])
+        where = findall(r"(?m)^\[(.+)\]$", messages[-1]["content"])[0]
+        return {"karten": [{"frage": f"Was steht hier, Teil {len(asked)}-{k}?", "antwort": "Etwas", "fundstelle": where} for k in range(6)]}
+    e.app.llm.json = lambda messages, schema, **kw: cards(messages)
+    ids = e.app.learning.generate("owner", d, 9)
+    chapters = [int(a or b) for a, b in asked]
+    assert len(ids) == 9 and len(asked) == 3 and chapters[-1] >= 7, chapters
+    key = "test:nochmal"
+    t = e.app.ledger.add("make_cards", {}, dedupe_key=key)
+    assert e.app.ledger.under_way(key)
+    e.app.db.query("SELECT 1")
+    with e.app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='done' WHERE task_id=?", (t,))
+    assert not e.app.ledger.under_way(key) and e.app.ledger.add("make_cards", {}, dedupe_key=key) != t
+
+
+def test_logs_of_workflows_do_not_push_documents_out_of_sight(e):
+    from stan.agent import broker
+    d = add_document(e.app, "Mietvertrag Kiel.md", b"# Mietvertrag\nWohnung", "whatsapp")
+    for n in range(20):
+        add_document(e.app, f"skill-bewerbung-{n}.md", f"# Bewerbung {n}\nLauf {n * 7919}".encode(), "skill")
+    assert d in broker.documents_line(e.app) and "skill-" not in broker.documents_line(e.app)
+    assert "Mietvertrag" in broker.context_block(e.app, e.conv(), "Hallo", [], 5000) and "Bewerbung 19" not in run_tool(ctx(e), "list_documents", {})
+
+
+def test_shortened_lists_say_so():
+    from stan.util import first
+    assert first([1, 2], 2) == [1, 2] and first(["a", "b", "c"], 1) == ["a", "… und 2 weitere"]
+
+
+def test_learned_guides_know_what_this_computer_can_do(e):
+    g = {"name": "video", "title": "Video", "goal": "Zuschneiden", "text": "```\nbash cut.sh\n```\nffmpeg -i x", "missing": []}
+    from stan.services.learn import _requirements, part_text
+    assert "pc_shell" in part_text(g, 1, None, 5000, True) and "gibt es hier nicht" in part_text(g, 1, None, 5000)
+    assert not any("bash" in x for x in _requirements({}, "\nbash x.sh y", [], True)) and any("bash" in x for x in _requirements({}, "\nbash x.sh y", []))
+
+
+def test_reminders_from_before_keep_the_31st(e):
+    from datetime import datetime
+    from stan.services.reminders import Reminders
+    from stan.util import BERLIN
+    e.app.reminders.create("owner", "Miete", datetime(2027, 1, 31, 9, tzinfo=BERLIN), "monthly")
+    with e.app.db.tx() as c:
+        c.execute("ALTER TABLE reminders DROP COLUMN day")
+    r = Reminders(e.app)
+    r.due(datetime(2027, 2, 1, tzinfo=BERLIN))
+    r.due(datetime(2027, 3, 1, tzinfo=BERLIN))
+    assert "31.03." in r.list("owner")[0]["wann"]

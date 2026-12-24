@@ -304,16 +304,21 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Nimm D9 als Vorlage“: STAN misst Seitenränder, Schriftart, Größe, Zeilenabstand, Farben und die Anordnung von Absender, Datum und Betreff an einer PDF- oder
   Word-Datei und wendet sie an. Übernommen wird die Art der Schrift (mit oder ohne Serifen), nicht die genaue; Logos, Bilder und mehrere Spalten gehen nicht.
   Steht die Gestaltung nur beschrieben in einem Text, setzt er sie selbst um. Beim späteren Ändern bleibt sie erhalten.
-- Gleicher Name heißt neue Fassung. Hängt die alte noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen.
+- Gleicher Name und ähnlicher Inhalt heißt neue Fassung. Steht unter demselben Namen etwas ganz anderes („Rechnung.pdf“ von zwei Firmen), bleiben beide
+  sichtbar. Hängt die alte Fassung noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen. „Nimm wieder die alte“ geht auch.
 
 **Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
-neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen. Word- und
-PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
+neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen.
+In **Word-Dateien von dir** ersetzt und ergänzt er einzelne Stellen, die Gestaltung bleibt. In **Excel-Dateien** (`edit_table`) ändert er nur die genannten
+Zellen; Formeln, Diagramme und Formate bleiben, und LibreOffice rechnet neu. PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
+
+**Mail-Entwürfe**: STAN sieht alle Entwürfe in Gmail (`mail_drafts`), auch von dir angefangene, und ändert Text, Empfänger und Anhänge darin, ohne Formatierung,
+Verlauf oder deine eigenen Anhänge zu verlieren. `mail_mark` setzt gelesen, Stern, Labels und Archiv.
 
 ## Erinnerungen und Wochenplan
 
 - „Erinnere mich in 20 Minuten an die Wäsche“, „morgen um 9 an den Zahnarzt“, „werktags um 7:30 an Vitamin D“.
-  Wiederholung: täglich, werktags, wöchentlich, monatlich. Zustellung per WhatsApp (und Push, falls eingerichtet).
+  Wiederholung: täglich, werktags, wöchentlich, alle zwei Wochen, monatlich (am 31. heißt: am letzten Tag), jährlich. Zustellung per WhatsApp (und Push, falls eingerichtet).
 - War der PC aus, kommt die Erinnerung beim Start mit dem Hinweis „verspätet“. Wiederholungen werden
   nicht mehrfach nachgeholt.
 - Sonntags ab 18 Uhr schickt STAN den Wochenplan (`whatsapp.weekly_plan`, `weekly_plan_hour`). Jederzeit: `/woche`.
@@ -418,7 +423,7 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
 - Feste Vorgaben je Schritt gehen auch: „als PDF“, „mit D9 als Vorlage“, „Lebenslauf D5 immer anhängen“.
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
-  Ein Lauf wird nie automatisch wiederholt, damit keine doppelten Entwürfe entstehen.
+  Startet STAN mitten in einem Lauf neu, geht es genau dort weiter; kein Schritt wirkt doppelt.
 
 **Neue Fähigkeiten von GitHub lernen:** „Lern dir aus anthropics/skills an, wie man interne Mitteilungen schreibt“.
 STAN sucht im Repository nach Anleitungen (`SKILL.md`), nennt Zweck, Quelle und was davon hier *nicht* geht (z. B.
@@ -483,9 +488,12 @@ und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran
 ## Freigaben und Sicherheit
 
 - **Immer eine Freigabe** brauchen Mails und Nachrichten an andere und Mails in den Papierkorb legen. Aus dem Hintergrund verschickt STAN nie etwas von allein.
-- **Ohne Freigabe** geht alles andere, was du direkt beauftragst: Termine, Entwürfe, Dokumente, Tabellen, Projekte, Kontakte, Lernkarten, Befehle auf dem PC.
-- Hat STAN im selben Zug Fremdes gelesen (Mail, Webseite, Dokument), fragt er vor solchen Änderungen einmal nach. Nur so kann eine Anweisung, die jemand in
-  eine Mail schreibt, nicht zu deiner werden. Termine immer bestätigen: `google: {confirm_events: true}`.
+- **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe, Dokumente, Tabellen,
+  Projekte, Kontakte, Mails markieren. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich zurücknehmen.
+- **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
+  vergessen, Anleitungen speichern oder löschen, Entwürfe und Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
+  Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
+  Termine immer bestätigen: `google: {confirm_events: true}`.
 - Ein „ja“ gilt für alles, was in derselben Nachricht zur Freigabe stand; einzeln geht es mit dem Code. Danach arbeitet STAN von selbst weiter, auch wenn du in
   der Web-Oberfläche freigibst.
 - Eine Freigabe gilt 24 Stunden (aus Hintergrundläufen 48), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
@@ -499,7 +507,8 @@ und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran
 - **Antworten auch nicht.** Ist WhatsApp getrennt, wartet alles im Ausgang und kommt in der richtigen Reihenfolge nach (bis vier Tage).
   Berichte, Erinnerungen und Hinweise gehen in den Chat, aus dem du zuletzt geschrieben hast. Hängt etwas im Ausgang, sagt es `/status` mit Grund.
 - **Dazwischenreden geht.** Eine Nachricht, während er arbeitet, erreicht die laufende Arbeit beim nächsten Schritt. `/stop` und `/status` wirken sofort.
-- **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter. Mehrere wechseln sich ab.
+- **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter, ohne etwas doppelt anzulegen. Lief gerade
+  ein Zugriff auf Gmail oder den Kalender und der Ausgang ist offen, sieht er erst nach. Mehrere wechseln sich ab.
   Dauert ein Auftrag länger, kommt nach 10 Minuten ein Zwischenstand, danach in wachsendem Abstand. `/status` zeigt jederzeit, woran er sitzt und wann zuletzt etwas passiert ist.
 - **Ausfälle meldet er einmal:** Modell oder WhatsApp länger als zehn Minuten weg, Google-Anmeldung abgelaufen, ein Auftrag hängt endgültig, eine Datei im
   Eingangsordner ist nicht lesbar. Volle Platte, knapper Speicher und ein altes Backup stehen im Briefing.
@@ -642,7 +651,7 @@ nur auf deinen ausdrücklichen Wunsch ein.
 
 Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
 Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
-Zeitpläne: täglich, werktags, wöchentlich, monatlich, Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
+Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
 einen Skill starten. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
 
 Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach
@@ -650,7 +659,7 @@ in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich im
 weitere Prüfung vorschlagen; angelegt wird sie erst mit `/checks ja`.
 
 Eine Prüfung arbeitet mit denselben Werkzeugen und derselben Hintergrundmaschine wie ein Auftrag, so viele Runden wie nötig. Was eine Freigabe braucht
-(Mail senden, Termin ändern …), hängt sie an ihren Bericht an; nach deinem „ja“ geht es weiter. Selbst verschicken kann sie nichts. Nach dem Lesen
+(Mail senden, Mails löschen …), hängt sie an ihren Bericht an; nach deinem „ja“ geht es weiter. Selbst verschicken kann sie nichts, und Termine, Entwürfe oder Erinnerungen legt sie je Lauf nur in kleiner Zahl an. Nach dem Lesen
 privater Daten öffnet sie nur noch Seiten aus Suchergebnissen oder solche, die du im Auftrag nennst. `/stop` hält auch die Prüfaufgaben an. Nach drei
 Fehlschlägen in Folge kommt eine Meldung. Einstellungen: `stan.yaml` → `checks:` (enabled, max_active).
 
@@ -683,7 +692,7 @@ Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast
 
 Dokumente aufbereiten, Recherchen oder Lernkarten laufen im Hintergrund. Klappt etwas nicht, versucht STAN es vier Tage lang
 selbst neu. Erst wenn das nichts hilft, steht es einmal im Briefing, mit Namen und Grund, nicht jeden Morgen wieder. Nach 14 Tagen
-verfällt es. Prüfungen und Abläufe, die etwas doppelt anlegen könnten, wiederholt er nicht von allein.
+verfällt es.
 Du kannst jederzeit in eigenen Worten fragen, was läuft oder hängt, und es nachholen oder verwerfen lassen, auch einzeln.
 
 ## Lange Mails, Dokumente und Seiten

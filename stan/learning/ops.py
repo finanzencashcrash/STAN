@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ..memory.ops import _untrusted
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.trust import OWN, below
 
 CARD = {"type": "string", "pattern": r"^C\d{1,8}$"}
 
@@ -15,8 +15,11 @@ def _make(app, a, scope):
         raise OperationError(f"Dokument {a['document_id']} unbekannt")
     if not app.documents.segments(scope, a["document_id"]):
         raise OperationError(f"{a['document_id']} enthält keinen lesbaren Text")
+    key = f"cards:{scope}:{a['document_id'].upper()}:{m.get('original_sha256', '')}"
+    if app.ledger.under_way(key):
+        return OpResult({"dokument": a["document_id"].upper(), "titel": m.get("title"), "hinweis": "Läuft schon; STAN meldet sich, wenn die Karten fertig sind."})
     tid = app.ledger.add("make_cards", {"document_id": a["document_id"].upper(), "max_cards": a.get("max_cards")},
-                         scope=scope, priority=5, dedupe_key=f"cards:{scope}:{a['document_id'].upper()}:{m.get('original_sha256', '')}")
+                         scope=scope, priority=5, dedupe_key=key)
     return OpResult({"task": tid, "dokument": a["document_id"].upper(), "titel": m.get("title"),
                      "hinweis": "Läuft im Hintergrund; STAN meldet sich, wenn die Karten fertig sind."})
 
@@ -38,13 +41,14 @@ def _flag(app, a, scope):
 
 
 def _remove_describe(app, a, scope):
-    n = app.db.one("SELECT COUNT(*) n FROM cards WHERE scope=? AND document_id=?", (scope, a["document_id"].upper()))["n"]
+    n = app.learning.documents(scope, active=False).get(a["document_id"].upper())
     if not n:
         raise OperationError(f"Zu {a['document_id']} gibt es keine Lernkarten")
     return f"{n} Lernkarten zu {a['document_id']} löschen", "Mitsamt Lernstand. Das Dokument bleibt."
 
 
 def _remove(app, a, scope):
+    _remove_describe(app, a, scope)  # nichts da: sagen statt „0 gelöscht“
     with app.db.tx() as c:
         ids = [r["card_id"] for r in c.execute("SELECT card_id FROM cards WHERE scope=? AND document_id=?", (scope, a["document_id"].upper()))]
         c.executemany("DELETE FROM card_reviews WHERE card_id=?", [(i,) for i in ids])
@@ -66,7 +70,7 @@ def register(ex) -> None:
         _review, roles=allr, side_effects=["Lernfortschritt"]))
     ex.register(Operation("learning.remove", {
         "type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}}},
-        _remove, roles={"owner", "runtime"}, approval=_untrusted, describe=_remove_describe, side_effects=["Lernkarten löschen"]))
+        _remove, roles={"owner", "runtime"}, approval=below(OWN), describe=_remove_describe, side_effects=["Lernkarten löschen"]))
     ex.register(Operation("learning.flag", {
         "type": "object", "additionalProperties": False, "required": ["card_id"],
         "properties": {"card_id": CARD, "reason": {"type": "string", "maxLength": 200}}},

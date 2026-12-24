@@ -5,18 +5,20 @@ führt sie nach Zeitplan in der Arbeitsschleife von job.py aus, mit allen Werkze
 Gemeldet wird nur, wenn es etwas zu berichten gibt (notify=changes) oder auf Wunsch immer.
 
 Grenzen eines unbeaufsichtigten Laufs:
-- Senden, Löschen und Termine ändern geht nur über eine Freigabefrage, die mit der Meldung kommt
+- Senden und Mails löschen geht nur über eine Freigabefrage, die mit der Meldung kommt. Umkehrbares (Termine, Kontakte, Projekte) läuft, denn der Owner
+  hat die Aufgabe selbst angelegt; wie viel davon je Lauf, ist begrenzt (LIMITS), und die Meldung nennt es
 - nach dem Lesen von Privatem werden im Web nur Adressen geöffnet, die in einem Ergebnis standen (job.may_open)
 - ein Lauf legt nie selbst Prüfaufgaben an; er kann eine vorschlagen, angelegt wird erst nach „ja“
 """
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import jsonschema
 
@@ -33,17 +35,18 @@ SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS checks (
   next_ts INTEGER NOT NULL, last_ts INTEGER, last_result TEXT, last_hash TEXT, fails INTEGER NOT NULL DEFAULT 0,
   runs INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"""
 
-KINDS = ["daily", "weekdays", "weekly", "monthly", "interval"]
+KINDS = ["daily", "weekdays", "weekly", "biweekly", "monthly", "interval"]
 WD = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 MIN_INTERVAL = 30
 
 PROPS = {
     "title": {"type": "string", "minLength": 3, "maxLength": 80},
-    "instruction": {"type": "string", "minLength": 10, "maxLength": 1500},
+    "instruction": {"type": "string", "minLength": 10, "maxLength": 3000},
     "kind": {"enum": KINDS},
     "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
     "weekday": {"enum": WD},
-    "day": {"type": "integer", "minimum": 1, "maximum": 28},
+    "tage": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"enum": WD}},
+    "day": {"type": "integer", "minimum": 1, "maximum": 31},
     "every_minutes": {"type": "integer", "minimum": MIN_INTERVAL, "maximum": 1440},
     "notify": {"enum": ["changes", "always"]},
     "skill": {"type": "string", "maxLength": 40},
@@ -56,7 +59,9 @@ class CheckError(ValueError):
 
 def schedule_of(a: dict, base: dict | None = None) -> dict:
     s = dict(base or {})
-    s.update({k: a[k] for k in ("kind", "time", "weekday", "day", "every_minutes") if a.get(k) not in (None, "")})
+    s.update({k: a[k] for k in ("kind", "time", "weekday", "tage", "day", "every_minutes") if a.get(k) not in (None, "", [])})
+    if a.get("weekday") and not a.get("tage"):
+        s.pop("tage", None)  # ein neuer einzelner Tag löst die alte Auswahl ab
     if s.get("kind") not in KINDS:
         raise CheckError("Zeitplan fehlt: täglich, werktags, wöchentlich, monatlich oder Intervall")
     if s["kind"] == "interval":
@@ -65,8 +70,11 @@ def schedule_of(a: dict, base: dict | None = None) -> dict:
         s["every_minutes"] = max(MIN_INTERVAL, int(s["every_minutes"]))
     else:
         s.setdefault("time", "09:00")
-    if s["kind"] == "weekly":
-        s.setdefault("weekday", "Mo")
+    if s["kind"] in ("weekly", "biweekly"):
+        s["tage"] = sorted(set(s.get("tage") or [s.get("weekday") or "Mo"]), key=WD.index)
+    if s["kind"] == "biweekly" and not s.get("ab"):  # Woche, ab der gezählt wird
+        first = next_run({**s, "kind": "weekly"}, datetime.now(BERLIN))
+        s["ab"] = (first - timedelta(days=first.weekday())).date().isoformat()
     if s["kind"] == "monthly":
         s.setdefault("day", 1)
     return s
@@ -87,9 +95,11 @@ def next_run(s: dict, after: datetime) -> datetime:
             continue
         if s["kind"] == "weekdays" and d.weekday() >= 5:
             continue
-        if s["kind"] == "weekly" and d.weekday() != WD.index(s["weekday"]):
+        if s["kind"] in ("weekly", "biweekly") and WD[d.weekday()] not in (s.get("tage") or [s.get("weekday")]):
             continue
-        if s["kind"] == "monthly" and d.day != s["day"]:
+        if s["kind"] == "biweekly" and (d.date() - date.fromisoformat(s["ab"])).days // 7 % 2:
+            continue
+        if s["kind"] == "monthly" and d.day != min(s["day"], calendar.monthrange(d.year, d.month)[1]):
             continue
         return d
     raise CheckError("Kein nächster Termin berechenbar")
@@ -100,7 +110,8 @@ def describe(s: dict) -> str:
     if k == "interval":
         m = s["every_minutes"]
         return f"alle {m // 60} h" if m % 60 == 0 else f"alle {m} min"
-    head = {"daily": "täglich", "weekdays": "werktags", "weekly": f"jeden {s.get('weekday')}",
+    days = " und ".join(s.get("tage") or [str(s.get("weekday"))])
+    head = {"daily": "täglich", "weekdays": "werktags", "weekly": f"jeden {days}", "biweekly": f"jeden zweiten {days}",
             "monthly": f"monatlich am {s.get('day')}."}[k]
     return f"{head} um {s['time']}"
 
@@ -166,7 +177,7 @@ class Checks:
         with self.app.db.tx() as t:
             t.execute("UPDATE checks SET title=?, instruction=?, schedule=?, notify=?, skill=?, status=?, next_ts=?, fails=0 WHERE id=?",
                       (a.get("title") or c["title"], a.get("instruction") or c["instruction"], json.dumps(s),
-                       a.get("notify") or c["notify"], a.get("skill") or c["skill"], status, nxt, cid))
+                       a.get("notify") or c["notify"], (a["skill"] or None) if "skill" in a else c["skill"], status, nxt, cid))
         return self.get(cid)
 
     def line(self, c: dict) -> str:
@@ -218,9 +229,9 @@ class Checks:
 
 # ---------------- Ausführung ----------------
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
-           "mail_search", "mail_read", "calendar_list", "kairos_read", "pc_read", "pc_shell"}
+           "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell"}
 WEB = {"web_search", "web_open", "job_search"}
-LIMITS = {"mail_draft": 10, "set_reminder": 5, "kairos_capture": 5}  # je Lauf; ein Lauf wiederholt sich, ein Auftrag nicht
+LIMITS = {"mail_draft": 10, "set_reminder": 5, "kairos_capture": 5, "calendar_change": 10, "calendar_delete": 5, "remove_document": 5}  # je Lauf; ein Lauf wiederholt sich, ein Auftrag nicht
 
 REPORT = """- "report": Erst, wenn alles aus dem Auftrag getan ist. relevant=true nur, wenn es etwas gibt, das {owner} wissen oder tun sollte.
   text: Deutsch, Du-Form, kurz, keine Emojis, konkret mit Namen, Daten und Links."""
@@ -387,11 +398,11 @@ def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
                 return False, f"Prüfung „{c['title']}“: Skill {c['skill']} gibt es nicht mehr.", []
             if sk.get("kind") != "anleitung":
                 app.ledger.add("skill_run", {"name": c["skill"], "input": c["instruction"], "documents": [], "conv_id": c["conv_id"]},
-                               priority=4, max_attempts=1)
+                               priority=4)
                 app.checks.record(c["id"], f"Skill {c['skill']} gestartet")
                 return False, None, []
             from .learn import part_text
-            extra = part_text(sk, 1, None, 8000)
+            extra = part_text(sk, 1, None, 8000, app.cfg.pc.enabled)
         p["run"] = new_state(f"Prüfaufgabe „{c['title']}“: {c['instruction']}{last_time(c)}", foreign=True, extra=extra)
     run = p["run"]
     try:

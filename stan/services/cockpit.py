@@ -44,7 +44,7 @@ def abilities(app) -> dict[str, bool]:
 def working_on(app) -> list[str]:
     """Woran STAN im Hintergrund sitzt und wann dabei zuletzt etwas passiert ist: So ist ein langer Auftrag von einem hängenden zu unterscheiden."""
     from datetime import datetime
-    from ..util import BERLIN
+    from ..util import BERLIN, first
     from .briefing import ORDERED, task_title
     states = {"running": "in Arbeit", "ready": "ist gleich wieder dran", "retry_wait": "neuer Versuch folgt", "blocked": "hängt", "outcome_unknown": "Ausgang unklar"}
     out = []
@@ -54,7 +54,7 @@ def working_on(app) -> list[str]:
             steps = f", {len(t.payload['log'])} Schritte" if t.kind == "job" and t.payload.get("log") else ""
             out.append(f"• {task_title(app, t)}: {states[t.status]}{steps}, zuletzt {datetime.fromisoformat(moved).astimezone(BERLIN):%d.%m. %H:%M}"
                        + (f" ({t.last_error[:120]})" if t.last_error else ""))
-    return out[:8]
+    return first(out, 10)
 
 
 def status_text(app) -> str:

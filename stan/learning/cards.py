@@ -112,6 +112,11 @@ class Learning:
                 ids.append(cid)
         return ids
 
+    def documents(self, scope: str, active: bool = True) -> dict[str, int]:
+        """Dokumente mit Karten und wie viele."""
+        return {r["document_id"]: r["n"] for r in self.app.db.query(
+            "SELECT document_id, COUNT(*) n FROM cards WHERE scope=?" + (" AND status='active'" if active else "") + " GROUP BY document_id", (scope,))}
+
     def generate(self, scope: str, document_id: str, max_cards: int | None = None) -> list[str]:
         """Karten aus einem Dokument erzeugen (LLM, sequenziell, belegt)."""
         from ..documents.compiler import _batches
@@ -125,9 +130,14 @@ class Learning:
         made: list[str] = []
         seen_q = {r["question"].lower() for r in app.db.query("SELECT question FROM cards WHERE scope=? AND document_id=?",
                                                                (scope, document_id))}
-        for batch in _batches(segs):
+        batches = _batches(segs)
+        # Mehr Text als Karten: gleichmäßig über das ganze Dokument, nicht nur aus dem Anfang
+        want = min(len(batches), max(1, -(-limit // 3)))
+        order = [batches[i * len(batches) // want] for i in range(want)]
+        for n, batch in enumerate(order):
             if len(made) >= limit:
                 break
+            share = -(-(limit - len(made)) // (want - n))
             schema = json.loads(json.dumps(CARD_SCHEMA_TMPL))
             schema["properties"]["karten"]["items"]["properties"]["fundstelle"]["enum"] = [s["locator"] for s in batch]
             text = "\n\n".join(f"[{s['locator']}]\n{s['text']}" for s in batch)
@@ -145,7 +155,7 @@ class Learning:
                     continue
                 seen_q.add(k["frage"].lower())
                 good.append(k)
-            made += self.add_cards(scope, document_id, deck, good[: limit - len(made)],
+            made += self.add_cards(scope, document_id, deck, good[:share],
                                    f"{app.cfg.llm.model_id}/{PIPELINE_VERSION}")
         return made
 

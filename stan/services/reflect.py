@@ -89,7 +89,7 @@ def _schema(names) -> dict:
 def learn(app) -> list[dict]:
     """Ein Durchgang. Gibt die neu gemerkten Einträge zurück."""
     from ..agent.tools import _same_text
-    from ..connectors.ops import DIRECT_EVENT
+    from ..ops.trust import DIRECT, level
     from ..memory.ops import MAX_FACTS
     from .checks import _words, literal
     rows = new_messages(app)
@@ -134,11 +134,8 @@ def learn(app) -> list[dict]:
         old = next((f for f in facts if f["id"] == x["ersetzt"] and f["id"] not in {o["id"] for o in out}), None)
         if not old and (len(facts) >= MAX_FACTS - KEEP_FREE or any(_same_text(f["text"], x["text"]) for f in facts)):
             continue
-        token = DIRECT_EVENT.set(True)  # belegt mit den eigenen Worten des Owners
-        try:
+        with level(DIRECT):  # belegt mit den eigenen Worten des Owners
             res = app.executor.run("fact.add", {"text": x["text"], **({"replace": old["id"]} if old else {})}, role="runtime")
-        finally:
-            DIRECT_EVENT.reset(token)
         if res.ok and res.data.get("id"):
             saved = next((f["text"] for f in app.memory.facts() if f["id"] == res.data["id"]), x["text"])
             out.append({"id": res.data["id"], "text": saved, "vorher": old["text"] if old else ""})

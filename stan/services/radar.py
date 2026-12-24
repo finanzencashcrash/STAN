@@ -44,7 +44,8 @@ def add_review(app, item: dict) -> None:
     safe_write_bytes(app.layout.root, p.relative_to(app.layout.root), dump_yaml(data).encode())
 
 
-def record_document_change(app, scope: str, old: dict, new: dict) -> dict:
+def record_document_change(app, scope: str, old: dict, new: dict, ordered: bool = False) -> dict:
+    """ordered: STAN hat das Dokument gerade im Auftrag geändert. Dann gibt es nichts nachzusehen."""
     od, on, _ = _tokens(app, scope, old["document_id"])
     nd, nn, _ = _tokens(app, scope, new["document_id"])
     dependents = app.memory.knowledge_dependents(scope, old["document_id"])
@@ -67,7 +68,8 @@ def record_document_change(app, scope: str, old: dict, new: dict) -> dict:
         "stale_knowledge": [m["knowledge_id"] for m in dependents],
         "note": "Semantische Unterschiede sind nur Vorschläge; abhängiges Wissen nach Prüfung neu ableiten.",
     }
-    add_review(app, report)
+    if not ordered:
+        add_review(app, report)
     return report
 
 

@@ -163,10 +163,10 @@ def test_t19_table_edit_snapshot_delta_new_version(app):
     app.approvals.decide(r.approval.approval_id, approve=True, actor_id="o", channel="web_session")
     r2 = app.executor.run("table.edit", args, role="runtime", approval_id=r.approval.approval_id)
     assert r2.ok, r2.message
-    new_id = r2.data["new_document_id"]
+    new_id = r2.data["document_id"]
     assert safe_read_bytes(app.layout.root, m["original_path"]) == orig
     assert (app.layout.root / r2.data["snapshot"]).read_bytes() == orig
-    ds = app.tables.get("owner", r2.data["dataset_ids"][0])
+    ds = app.tables.get("owner", r2.data["tabellen"][0])
     note = app.tables.query("owner", [ds.dataset_id], f'SELECT note FROM "{ds.sql_table}" WHERE modul=\'Mikroökonomie\'')
     assert note["rows"][0]["note"] == 2.0
     assert app.documents.manifest("owner", new_id)["supersedes"] == d["document_id"]

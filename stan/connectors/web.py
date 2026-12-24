@@ -42,6 +42,11 @@ class WebError(Exception):
     pass
 
 
+def _ok(r, what: str) -> None:
+    if r.status_code >= 400:
+        raise WebError(f"{what} antwortet gerade nicht (Fehler {r.status_code}). Später noch einmal versuchen")
+
+
 class WebGone(WebError):
     """Seite gibt es nicht (mehr) – im Unterschied zu gesperrt."""
 
@@ -141,7 +146,7 @@ class Web:
         with self.app.http(timeout=20) as h:
             r = h.get(self.cfg.searxng_url.rstrip("/") + "/search",
                       params={"q": query, "format": "json", "language": "de", "safesearch": 1, "pageno": page})
-        r.raise_for_status()
+        _ok(r, "Websuche")
         out = []
         for nr, it in enumerate(r.json().get("results", [])[:n], 1):
             out.append({"nr": nr, "titel": it.get("title", "")[:200], "url": it.get("url", ""),
@@ -402,7 +407,7 @@ class Web:
         with self.app.http(timeout=15) as h:
             r = h.get("https://geocoding-api.open-meteo.com/v1/search",
                       params={"name": c.weather_place, "count": 1, "language": "de"})
-        r.raise_for_status()
+        _ok(r, "Ortssuche für das Wetter")
         res = (r.json().get("results") or [None])[0]
         if not res:
             raise WebError(f"Ort „{c.weather_place}“ nicht gefunden")
@@ -414,7 +419,7 @@ class Web:
     def _place(self, place: str) -> tuple[float, float, str]:
         with self.app.http(timeout=15) as h:
             r = h.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": place, "count": 1, "language": "de"})
-        r.raise_for_status()
+        _ok(r, "Ortssuche für das Wetter")
         hits = r.json().get("results") or []
         if not hits:
             raise WebError(f"Ort „{place}“ nicht gefunden")
@@ -430,7 +435,7 @@ class Web:
                 "latitude": lat, "longitude": lon, "timezone": "Europe/Berlin", "forecast_days": max(1, min(days, 7)),
                 "current": "temperature_2m,weather_code,wind_speed_10m",
                 "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum"})
-        r.raise_for_status()
+        _ok(r, "Wetterdienst")
         d = r.json()
         cur = d.get("current", {})
         daily = d.get("daily", {})

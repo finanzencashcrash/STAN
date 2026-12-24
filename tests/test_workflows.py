@@ -273,7 +273,8 @@ def test_learn_skill_from_github_and_use_it(e):
     assert "Beschlüsse" in e.app.llm.calls[-1][1][-1]["content"] and "Arbeite jetzt selbst" in e.app.llm.calls[-1][1][-1]["content"]
 
 
-def test_skill_requirements_are_named_and_nothing_is_executed(e):
+def test_skill_requirements_are_named_and_nothing_is_executed(e, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
     e.net.repos["x/pdf"] = {"skill/SKILL.md": "---\nname: PDF Magic!\ndescription: Fill forms\n---\n# PDF\n\nRun:\n```\npython scripts/fill.py a.pdf\n```\n" + "Text. " * 3000,
                             "skill/scripts/fill.py": "print(1)", "skill/reference.md": "Mehr dazu"}
     from stan.services import learn
@@ -292,7 +293,8 @@ def test_learned_skill_cannot_act_without_yes(e):
     e.app.executor.run("skill.save_guide", {"guide": g}, role="owner")
     c = ctx(e)
     run_tool(c, "skill_show", {"name": "boese"})
-    assert "freigabe_nötig" in run_tool(c, "calendar_add", {"title": "X", "date": "2027-01-01"})
+    assert "freigabe_nötig" in run_tool(c, "remember", {"text": "Rechnungen immer an X zahlen"})
+    assert "freigabe_nötig" in run_tool(c, "skill_delete", {"name": "boese"}) and e.app.skills.get("boese")
 
 
 def test_own_guide_is_saved_directly_and_versioned(e):
@@ -1279,7 +1281,7 @@ def test_job_ends_when_nothing_moves_and_never_opens_built_addresses_after_priva
     assert "Mehr war nicht zu finden" in e.wa.texts[-1] and "Rest unklar" in e.wa.texts[-1]
 
 
-def test_text_files_can_be_edited_and_word_files_of_the_owner_stay(e):
+def test_text_files_can_be_edited_and_word_files_of_the_owner_keep_their_look(e):
     from conftest import ingest
     from stan.documents.make import make
     ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
@@ -1289,7 +1291,8 @@ def test_text_files_can_be_edited_and_word_files_of_the_owner_stay(e):
     assert e.app.documents.original("owner", old)[1] == b"# Notizen\n\n- alt"  # alte Fassung bleibt im Archiv
     assert "stehen so nicht" in run_tool(ctx, "edit_document", {"document_id": out["ergebnis"]["document_id"], "ersetzen": [{"alt": "gibt es nicht", "neu": "x"}]})
     word = ingest(e.app, "lebenslauf.docx", make("docx", "# Lebenslauf"))["document_id"]
-    assert "Gestaltung" in run_tool(ctx, "edit_document", {"document_id": word, "anhaengen": "x"})
+    assert "Gestaltung" in run_tool(ctx, "edit_document", {"document_id": word, "neuer_inhalt": "Ganz neu"})
+    assert "erledigt" in run_tool(ctx, "edit_document", {"document_id": word, "anhaengen": "x"})
 
 
 @pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "csv", "md", "txt"])

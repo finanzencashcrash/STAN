@@ -153,9 +153,10 @@ class Worker:
                 app.ledger.finish(lease, "done", result={"cards": ids})
                 if task.scope == "owner":
                     did = task.payload["document_id"]
+                    name = (app.documents.manifest(task.scope, did) or {}).get("title") or did
                     app.channels.notify_owner(
-                        f"{len(ids)} Lernkarten aus {did} erstellt. „lernen {did}“ startet die Abfrage." if ids
-                        else f"Aus {did} ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
+                        f"{len(ids)} Lernkarten aus „{name}“ erstellt, verteilt über das ganze Dokument. „lernen {did}“ startet die Abfrage." if ids
+                        else f"Aus „{name}“ ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
             elif task.kind == "research":
                 from .research import ResearchError, run_research, summary_line
                 try:
@@ -263,10 +264,10 @@ class Worker:
             if task.scope == "owner":
                 app.channels.notify_owner(f"Ablauf {p['name']} nicht gestartet: {exc}")
             return
+        text = report(res)
         app.ledger.check_fence(lease)
         app.ledger.finish(lease, "done", result={k: res[k] for k in ("skill", "error", "document_id")} |
                           {"steps": len(res["outputs"])})
-        text = report(res)
         if conv:  # damit „mach den zweiten Absatz kürzer“ danach weiß, worum es geht
             app.sessions.add(conv.conv_id, "assistant", text, {"actions": res["actions"], "announce": False,
                                                                 "skill": res["skill"]})

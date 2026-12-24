@@ -49,6 +49,8 @@ class Operation:
     # "never" | "always" | Callable(app, args, scope, role) -> bool
     approval: Any = "never"
     external: bool = False
+    # Zweimal ausgeführt ist wie einmal (gleiche Datei, gleicher Inhalt): darf nach einem Neustart mitten darin einfach noch einmal laufen
+    repeatable: bool = False
     allowed_during_stop: bool = False
     describe: Callable[[Any, dict, str], tuple[str, str]] | None = None
     # liefert (target_ref, sha256 des aktuellen Zielzustands oder None)
@@ -104,7 +106,10 @@ class Executor:
         try:
             jsonschema.validate(args, op.args_schema)
         except jsonschema.ValidationError as exc:
-            return ExecResult("blocked", message=f"Argumente ungültig: {exc.message}")
+            missing = [k for k in exc.validator_value if k not in exc.instance] if exc.validator == "required" else []
+            where = ".".join(map(str, exc.absolute_path))
+            return ExecResult("blocked", message=f"Es fehlt die Angabe {', '.join(missing)}" if missing else "Es fehlt, was geändert werden soll" if exc.validator == "minProperties"
+                              else f"Argumente ungültig: {where + ': ' if where else ''}{exc.message}")
 
         try:
             target_ref, before = (op.target_state(app, args, scope) if op.target_state else (None, None))
@@ -172,7 +177,7 @@ class Executor:
                              approval_id, type(exc).__name__)
             return ExecResult(state, message=f"{type(exc).__name__}: {exc}", execution_id=execution_id)
 
-        self._set_state(execution_id, "committed", None, res.after_hash)
+        self._set_state(execution_id, "committed", None, res.after_hash, res.data if task_id else None)
         ok = self._audit_safe(role, name, scope, "committed", task_id, execution_id, res.target_ref or target_ref,
                               before, res.after_hash, approval_id, None)
         if not ok:
@@ -180,10 +185,21 @@ class Executor:
                               message="ausgeführt, aber Audit fehlgeschlagen – Incident")
         return ExecResult("done", data=res.data, execution_id=execution_id)
 
-    def _set_state(self, execution_id: str, state: str, error: str | None, after: str | None = None) -> None:
+    def once(self, name: str, args: dict, *, task_id: str, nth: int = 0, **kw) -> ExecResult:
+        """Wie run, aber für einen Arbeitsschritt (task_id) nur ein einziges Mal: Wird der Schritt nach einem Neustart noch einmal angefangen,
+        kommt das Ergebnis vom ersten Mal zurück, statt dass etwas doppelt entsteht. nth: die wievielte Ausführung dieser Art im Schritt."""
+        row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1 OFFSET ?", (task_id, name, nth))
+        if row and row["state"] == "committed":
+            return ExecResult("done", data=json.loads(row["result_json"] or "{}"), execution_id=row["execution_id"])
+        if row and not self.ops[name].repeatable:
+            return ExecResult("outcome_unknown", execution_id=row["execution_id"],
+                              message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
+        return self.run(name, args, task_id=task_id, **kw)
+
+    def _set_state(self, execution_id: str, state: str, error: str | None, after: str | None = None, result: Any = None) -> None:
         with self.app.db.tx() as c:
-            c.execute("UPDATE executions SET state=?, error=?, after_sha256=COALESCE(?, after_sha256), updated_at=? "
-                      "WHERE execution_id=?", (state, error, after, iso(), execution_id))
+            c.execute("UPDATE executions SET state=?, error=?, after_sha256=COALESCE(?, after_sha256), result_json=?, updated_at=? WHERE execution_id=?",
+                      (state, error, after, None if result is None else json.dumps(result, ensure_ascii=False, default=str), iso(), execution_id))
 
     def _audit_safe(self, role, name, scope, status, task_id, execution_id, target_ref, before, after, approval_id,
                     error_class) -> bool:

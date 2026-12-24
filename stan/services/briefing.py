@@ -11,7 +11,7 @@ import re
 from datetime import date, datetime
 
 from ..paths import safe_write_bytes
-from ..util import BERLIN, parse_iso, read_yaml, sha256_bytes, utcnow
+from ..util import BERLIN, first, parse_iso, read_yaml, sha256_bytes, utcnow
 
 DATE_PATTERNS = [(re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b"), "ymd"), (re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b"), "dmy")]
 
@@ -54,8 +54,8 @@ def open_loops(app, horizon_days: int = 14) -> dict:
         out["freigaben"].append(f"[{a.short_code}] {a.summary}")
     inbox = read_yaml(app.layout.root / "staging" / "review_inbox.yaml", {"items": []}) or {"items": []}
     for it in inbox.get("items", []):
-        if it.get("status") == "open":
-            out["review_inbox"].append(f"{it.get('type')}: {it.get('title') or it.get('key')}")
+        if it.get("status") == "open" and _news_today(app, f"review:{it.get('key') or it.get('created_at')}", today.isoformat()):
+            out["review_inbox"].append(review_line(it))
     for m in app.documents.list("owner"):
         if m.get("status") in ("needs_review", "failed"):
             out["dokumente_prüfen"].append(app.documents.catalog_line(m))
@@ -90,6 +90,15 @@ def task_title(app, t) -> str:
     return f"{label} „{name}“" if name else label
 
 
+def review_line(it: dict) -> str:
+    name = it.get("title") or it.get("key")
+    if it.get("type") != "document_changed":
+        return str(name)
+    moved = [f"{label} {', '.join(it.get(old, [])[:4]) or '–'} → {', '.join(it.get(new, [])[:4]) or '–'}"
+             for label, old, new in (("Daten", "dates_removed", "dates_added"), ("Zahlen", "numbers_removed", "numbers_added")) if it.get(old) or it.get(new)]
+    return f"{name} ({it['new']} ersetzt {it['old']})" + (f": {'; '.join(moved)}" if moved else "")
+
+
 def _news_today(app, task_id: str, today: str) -> bool:
     """Jedes Problem steht an genau einem Tag im Briefing, nicht jeden Morgen aufs Neue."""
     key = f"gemeldet:{task_id}"
@@ -108,7 +117,7 @@ def _extras(app) -> list[str]:
             evs = app.google.today_and_tomorrow()
             if evs:
                 out.append("\nKalender heute/morgen")
-                out += [f"• {e['when']}: {e['title']}" for e in evs[:10]]
+                out += [f"• {x}" for x in first([f"{e['when']}: {e['title']}" for e in evs], 15)]
     except Exception as exc:
         out.append(f"\nKalender nicht abrufbar ({exc.__class__.__name__})")
     try:
@@ -149,13 +158,13 @@ def _machine(app) -> list[str]:
 def build_briefing(app) -> str:
     loops = open_loops(app)
     titles = {"überfällig": "Überfällig", "bald_fällig": "Bald fällig", "entscheidungen_review": "Entscheidungsreviews",
-              "freigaben": "Offene Freigaben", "review_inbox": "Review-Inbox", "dokumente_prüfen": "Dokumente prüfen",
+              "freigaben": "Offene Freigaben", "review_inbox": "Hat sich geändert", "dokumente_prüfen": "Dokumente prüfen",
               "blockiert": "Hat nicht geklappt"}
     lines = [f"Briefing {datetime.now(BERLIN).strftime('%d.%m.%Y')}"]
     for k, items in loops.items():
         if items:
             lines.append(f"\n{titles[k]}")
-            lines += [f"• {x}" for x in items[:10]]
+            lines += [f"• {x}" for x in first(items, 12)]
     machine = _machine(app)
     if machine:
         lines += ["\nAm PC", *(f"• {x}" for x in machine)]

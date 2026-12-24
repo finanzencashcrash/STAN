@@ -27,6 +27,7 @@ from functools import cached_property
 from pathlib import Path
 
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.trust import DIRECT, LEVEL
 from ..util import iso, sha256_bytes
 
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
@@ -207,8 +208,7 @@ class PC:
 # ---------------- Operationen ----------------
 def _unasked(app) -> bool:
     """Darf ohne Rückfrage geändert werden? Nur wenn der Owner das so eingestellt hat und es direkt sein Auftrag ist."""
-    from .ops import DIRECT_EVENT
-    return not app.cfg.pc.ask and DIRECT_EVENT.get()
+    return not app.cfg.pc.ask and LEVEL.get() >= DIRECT
 
 
 def _call(fn, *a):

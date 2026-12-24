@@ -79,6 +79,15 @@ class Ledger:
                        max_attempts, not_before, dedupe_key, now, now))
         return task_id
 
+    def under_way(self, dedupe_key: str) -> bool:
+        """Läuft oder wartet diese Aufgabe schon? Ist sie erledigt oder gescheitert, wird der Schlüssel frei: Auf Wunsch geht es noch einmal."""
+        with self.db.tx() as c:
+            row = c.execute("SELECT task_id, status FROM tasks WHERE dedupe_key=?", (dedupe_key,)).fetchone()
+            if row and row["status"] not in ("ready", "running", "retry_wait"):
+                c.execute("UPDATE tasks SET dedupe_key=? WHERE task_id=?", (f"{dedupe_key}#{row['task_id']}", row["task_id"]))
+                return False
+        return row is not None
+
     def get(self, task_id: str) -> Task | None:
         r = self.db.one("SELECT * FROM tasks WHERE task_id=?", (task_id,))
         return Task.from_row(r) if r else None

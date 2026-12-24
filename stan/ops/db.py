@@ -155,6 +155,8 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys=ON")
         with self._lock:
             self.conn.executescript(schema)
+            if schema is SCHEMA and "result_json" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(executions)")}:
+                self.conn.execute("ALTER TABLE executions ADD COLUMN result_json TEXT")
             self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                               (str(SCHEMA_VERSION),))
 

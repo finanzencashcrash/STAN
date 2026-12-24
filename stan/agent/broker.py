@@ -201,9 +201,10 @@ def context_block(app, conv, text: str, working_set: list[str], budget_tokens: i
         parts.append(block)
         used += approx_tokens(block)
     others = [m for m in app.documents.list(conv.scope) if m["document_id"] not in working_set
-              and (m.get("source") or {}).get("channel") != "skill"]  # Protokolle alter Läufe nur auf Nachfrage
+              and not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
     if others:
-        block = "Weitere Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in others[-15:])
+        block = "Weitere Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in others[-15:]) \
+            + (f"; dazu {len(others) - 15} ältere (list_documents)" if len(others) > 15 else "")
         parts.append(block)
         used += approx_tokens(block)
 
@@ -275,7 +276,7 @@ def skills_line(app) -> str:
 
 def documents_line(app, text: str = "", limit: int = 15) -> str:
     """Welche Dokumente es gibt, mit Titel: die im Text genannten zuerst, dann die neuesten."""
-    docs = [m for m in app.documents.list("owner") if (m.get("source") or {}).get("channel") != "skill"]
+    docs = [m for m in app.documents.list("owner") if not app.documents.is_log(m)]
     named = set(re.findall(r"\bD\d{1,6}\b", text))
     docs = [m for m in docs if m["document_id"] in named] + [m for m in docs if m["document_id"] not in named][-limit:]
     return "Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in docs) if docs else ""

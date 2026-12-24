@@ -198,9 +198,10 @@ def create_app(app, worker=None) -> FastAPI:
             app.sessions.add(c.conv_id, "assistant", text, {"actions": [action], "announce": False, "notice": True})
         if not approve:
             return {"status": "denied"}
-        if c and res.ok and app.approvals.resumes(a.approval_id):
+        how = app.approvals.resumes(a.approval_id)
+        if c and res.ok and how:
             def go_on():
-                r = app.agent.carry_on(c, a.summary)
+                r = app.agent.carry_on(c, a.summary, how == "fremd")
                 if c.channel == "whatsapp" or r.files:
                     app.channels.notify_owner(r.text, files=r.files, remember=False)
             threading.Thread(target=go_on, daemon=True, name="carry-on").start()

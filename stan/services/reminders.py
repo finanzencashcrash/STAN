@@ -2,7 +2,7 @@
 
 - Fälligkeit als Unix-Zeit, Wiederholung in Europe/Berlin-Ortszeit (Sommerzeit-fest).
 - Zustellung höchstens einmal: erst Status/Termin fortschreiben, dann senden.
-- Wiederholung: daily | weekdays | weekly | monthly.
+- Wiederholung: täglich, werktags, wöchentlich, alle zwei Wochen, monatlich, jährlich. „Am 31.“ heißt in kurzen Monaten: am letzten Tag.
 """
 
 from __future__ import annotations
@@ -18,12 +18,14 @@ SCHEMA = [
          recur TEXT, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, sent_count INTEGER NOT NULL DEFAULT 0)""",
     "CREATE INDEX IF NOT EXISTS reminders_due ON reminders(status, due_ts)",
 ]
-RECUR = ["daily", "weekdays", "weekly", "monthly"]
-RECUR_DE = {"daily": "täglich", "weekdays": "werktags", "weekly": "wöchentlich", "monthly": "monatlich"}
+RECUR_DE = {"daily": "täglich", "weekdays": "werktags", "weekly": "wöchentlich", "biweekly": "alle zwei Wochen", "monthly": "monatlich", "yearly": "jährlich"}
+RECUR = list(RECUR_DE)
 WD = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 
 
-def next_due(local: datetime, recur: str) -> datetime:
+def next_due(local: datetime, recur: str, day: int | None = None) -> datetime:
+    """day: eigentlicher Tag im Monat. Ohne ihn würde aus dem 31. nach dem Februar für immer der 28."""
+    day = day or local.day
     if recur == "daily":
         return local + timedelta(days=1)
     if recur == "weekdays":
@@ -33,9 +35,11 @@ def next_due(local: datetime, recur: str) -> datetime:
         return n
     if recur == "weekly":
         return local + timedelta(days=7)
-    if recur == "monthly":
-        y, m = (local.year + (local.month == 12), local.month % 12 + 1)
-        return local.replace(year=y, month=m, day=min(local.day, calendar.monthrange(y, m)[1]))
+    if recur == "biweekly":
+        return local + timedelta(days=14)
+    if recur in ("monthly", "yearly"):
+        y, m = (local.year + 1, local.month) if recur == "yearly" else (local.year + (local.month == 12), local.month % 12 + 1)
+        return local.replace(year=y, month=m, day=min(day, calendar.monthrange(y, m)[1]))
     raise ValueError(recur)
 
 
@@ -50,18 +54,25 @@ class Reminders:
         with app.db.tx() as c:
             for stmt in SCHEMA:
                 c.execute(stmt)
+            if "day" not in {r["name"] for r in c.execute("PRAGMA table_info(reminders)")}:
+                c.execute("ALTER TABLE reminders ADD COLUMN day INTEGER")
+                for r in c.execute("SELECT id, due_ts FROM reminders").fetchall():
+                    c.execute("UPDATE reminders SET day=? WHERE id=?", (datetime.fromtimestamp(r["due_ts"], BERLIN).day, r["id"]))
 
     def create(self, scope: str, text: str, when: datetime, recur: str | None = None) -> dict:
         if when.tzinfo is None:
             when = when.replace(tzinfo=BERLIN)
+        day = when.astimezone(BERLIN).day
+        while recur and when < utcnow():  # „jeden Tag um 8“, gesagt um 10: morgen, nicht sofort als verspätet
+            when = next_due(when.astimezone(BERLIN), recur, day)
         with self.app.db.tx() as c:
-            cur = c.execute("INSERT INTO reminders(scope, text, due_ts, recur, created_at) VALUES (?,?,?,?,?)",
-                            (scope, text, int(when.timestamp()), recur, iso()))
+            cur = c.execute("INSERT INTO reminders(scope, text, due_ts, recur, created_at, day) VALUES (?,?,?,?,?,?)",
+                            (scope, text, int(when.timestamp()), recur, iso(), day))
             rid = cur.lastrowid
         return {"id": f"R{rid}", "text": text, "wann": fmt_due(int(when.timestamp())),
                 "wiederholung": RECUR_DE.get(recur or "", "einmalig")}
 
-    def list(self, scope: str, limit: int = 30) -> list[dict]:
+    def list(self, scope: str, limit: int = 1000) -> list[dict]:
         rows = self.app.db.query("SELECT * FROM reminders WHERE scope=? AND status='active' ORDER BY due_ts LIMIT ?",
                                  (scope, limit))
         return [{"id": f"R{r['id']}", "text": r["text"], "wann": fmt_due(r["due_ts"]), "due_ts": r["due_ts"],
@@ -76,7 +87,8 @@ class Reminders:
                 return None
             due = int(when.timestamp()) if when else r["due_ts"]
             rec = r["recur"] if recur is None else None if recur == "once" else recur
-            c.execute("UPDATE reminders SET text=?, due_ts=?, recur=? WHERE id=?", (text or r["text"], due, rec, n))
+            day = when.astimezone(BERLIN).day if when else r["day"] or datetime.fromtimestamp(due, BERLIN).day
+            c.execute("UPDATE reminders SET text=?, due_ts=?, recur=?, day=? WHERE id=?", (text or r["text"], due, rec, day, n))
         return {"id": f"R{n}", "text": text or r["text"], "wann": fmt_due(due), "wiederholung": RECUR_DE.get(rec or "", "einmalig")}
 
     def cancel(self, scope: str, rid: str) -> bool:
@@ -95,9 +107,9 @@ class Reminders:
             for r in rows:
                 if r["recur"] in RECUR:
                     local = datetime.fromtimestamp(r["due_ts"], BERLIN)
-                    nxt = next_due(local, r["recur"])
+                    nxt = next_due(local, r["recur"], r["day"])
                     while nxt.timestamp() <= now_ts:  # nach Ausfallzeit nicht mehrfach nachholen
-                        nxt = next_due(nxt, r["recur"])
+                        nxt = next_due(nxt, r["recur"], r["day"])
                     c.execute("UPDATE reminders SET due_ts=?, sent_count=sent_count+1 WHERE id=?",
                               (int(nxt.timestamp()), r["id"]))
                 else:

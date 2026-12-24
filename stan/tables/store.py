@@ -198,6 +198,8 @@ class TableStore:
             if not ds:
                 raise TableQueryError(f"Datensatz {did} existiert nicht")
             allowed.add(ds.sql_table)
+            # Die Kennung (T3) gilt in der Abfrage auch als Tabellenname, nur nicht innerhalb von Texten
+            sql = "".join(x if x.startswith("'") else re.sub(rf"(?i)(?<![\w\"`]){did}(?![\w\"`])", ds.sql_table, x) for x in re.split(r"('(?:[^']|'')*')", sql))
         conn = self._conn(scope, readonly=True)
 
         def authorizer(action, arg1, arg2, dbname, source):

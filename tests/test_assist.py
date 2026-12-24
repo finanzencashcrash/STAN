@@ -204,11 +204,12 @@ def test_reminder_tool_deliver_and_recur(app):
     assert [d["text"] for d in app.reminders.due(later)] == ["Wäsche aufhängen"]
     assert app.reminders.list("owner") == []  # einmalig -> erledigt, nicht doppelt
     # Wiederholung werktags: Freitag 9:00 -> Montag 9:00
-    fri = datetime(2026, 12, 18, 9, 0, tzinfo=BERLIN)
+    fri = (datetime.now(BERLIN) + timedelta(days=7)).replace(hour=9, minute=0, second=0, microsecond=0)
+    fri += timedelta(days=(4 - fri.weekday()) % 7)
     app.reminders.create("owner", "Standup", fri, "weekdays")
     app.reminders.due(fri + timedelta(minutes=1))
     nxt = [r for r in app.reminders.list("owner") if r["text"] == "Standup"][0]
-    assert nxt["wann"].startswith("Mo 21.12. 09:00")
+    assert nxt["wann"].startswith(f"Mo {fri + timedelta(days=3):%d.%m.} 09:00")
     assert "Standup" in app.agent.handle(conv, "/erinnerungen").text
     assert app.executor.run("reminder.cancel", {"id": nxt["id"]}, role="runtime").ok
     assert app.reminders.list("owner") == []
@@ -306,8 +307,10 @@ def test_research_background_task_creates_document(app):
     docs = [m for m in app.documents.list("owner") if "recherche" in m.get("original_filename", m.get("title", "")).lower()
             or "Recherche" in (m.get("title") or "")]
     assert docs, app.documents.list("owner")
-    # gleiches Thema am selben Tag wird nicht doppelt gestartet
+    # fertig: auf Wunsch noch einmal, aber nie zweimal gleichzeitig
+    assert "Hintergrund" in app.agent.handle(owner_conv(app), "/recherche Wärmepumpen Förderung 2027").text
     assert "bereits" in app.agent.handle(owner_conv(app), "/recherche Wärmepumpen Förderung 2027").text
+    assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='research'")["n"] == 2
 
 
 def test_research_refuses_personal_terms(app):

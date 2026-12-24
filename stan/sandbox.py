@@ -30,11 +30,18 @@ class FakeGoogle:
         self.messages, self.drafts, self.events = {}, {}, {}
         self.sent, self.trashed = [], []
         self.files: dict[str, bytes] = {}
+        self.threads: dict[str, str | None] = {}  # Entwurf -> Verlauf
+        self.labels: list[dict] = [{"id": "INBOX", "name": "INBOX", "type": "system"}]
 
-    def add_mail(self, mid: str, frm: str, subject: str, body: str, files: dict[str, bytes] | None = None, bulk=False, rich: str = ""):
+    def add_mail(self, mid: str, frm: str, subject: str, body: str, files: dict[str, bytes] | None = None, bulk=False, rich: str = "",
+                 reply_to: str = "", sent_to: str = ""):
         headers = [{"name": "From", "value": frm}, {"name": "To", "value": "ich@example.org"},
                    {"name": "Subject", "value": subject}, {"name": "Date", "value": "Mon, 21 Dec 2026 09:00:00 +0100"},
                    {"name": "Message-ID", "value": f"<{mid}@mail.example>"}]
+        if sent_to:  # selbst geschrieben
+            headers[1]["value"] = sent_to
+        if reply_to:
+            headers.append({"name": "Reply-To", "value": reply_to})
         if bulk:
             headers.append({"name": "List-Unsubscribe", "value": "<mailto:x@y>"})
         parts = [{"mimeType": "text/plain", "body": {"data": b64(body)}}]
@@ -44,7 +51,8 @@ class FakeGoogle:
             self.files[f"{mid}a{n}"] = data
             parts.append({"mimeType": "application/octet-stream", "filename": name,
                           "body": {"attachmentId": f"{mid}a{n}", "size": len(data)}})
-        self.messages[mid] = {"id": mid, "threadId": f"t{mid}", "labelIds": ["INBOX", "UNREAD"], "snippet": body[:80],
+        self.messages[mid] = {"id": mid, "threadId": f"t{mid}", "labelIds": ["SENT"] if sent_to else ["INBOX", "UNREAD"],
+                              "internalDate": str(int(datetime.now().timestamp() * 1000) + len(self.messages)), "snippet": body[:80],
                               "payload": {"mimeType": "multipart/mixed", "headers": headers, "parts": parts}}
 
     def add_event(self, eid: str, title: str, start: datetime, minutes: int = 60):
@@ -71,16 +79,29 @@ class FakeGoogle:
             q = req.url.params.get("q", "")
             return ok({"messages": [{"id": k} for k, m in self.messages.items() if self._match(m, q)]})
         if path.endswith("/messages/batchModify"):
-            self.trashed += body["ids"]
+            if "TRASH" in body["addLabelIds"]:
+                self.trashed += body["ids"]
+            for i in body["ids"]:
+                have = self.messages[i]["labelIds"]
+                self.messages[i]["labelIds"] = [x for x in have if x not in body["removeLabelIds"]] + [x for x in body["addLabelIds"] if x not in have]
             return ok({})
+        if path.endswith("/labels"):
+            if req.method == "POST":
+                self.labels.append({"id": f"L{len(self.labels)}", "type": "user", **body})
+                return ok(self.labels[-1])
+            return ok({"labels": self.labels})
+        if m := re.search(r"/threads/(\w+)$", path):
+            return ok({"messages": [{k: x[k] for k in ("id", "labelIds", "internalDate")} for x in self.messages.values() if x["threadId"] == m.group(1)]})
         if m := re.search(r"/messages/(\w+)/attachments/(\w+)$", path):
             return ok({"data": b64(self.files[m.group(2)])})
         if m := re.search(r"/messages/(\w+)$", path):
             return ok(self.messages[m.group(1)])
         if path.endswith("/drafts") and req.method == "POST":
             did = f"d{len(self.drafts) + len(self.sent) + 1}"
-            self.drafts[did] = body["message"]["raw"]
+            self.drafts[did], self.threads[did] = body["message"]["raw"], body["message"].get("threadId")
             return ok({"id": did})
+        if path.endswith("/drafts"):
+            return ok({"drafts": [{"id": k} for k in reversed(self.drafts)]})
         if path.endswith("/drafts/send"):
             self.sent.append(self.mail(body["id"]))
             self.drafts.pop(body["id"])
@@ -89,9 +110,13 @@ class FakeGoogle:
             self.drafts.pop(m.group(1))
             return httpx.Response(204)
         if m := re.search(r"/drafts/(\w+)$", path):
+            if m.group(1) not in self.drafts:
+                return httpx.Response(404, json={"error": {"message": "Requested entity was not found."}})
             if req.method == "PUT":
-                self.drafts[m.group(1)] = body["message"]["raw"]
+                self.drafts[m.group(1)], self.threads[m.group(1)] = body["message"]["raw"], body["message"].get("threadId")
                 return ok({"id": m.group(1)})
+            if req.url.params.get("format") == "raw":
+                return ok({"id": m.group(1), "message": {"id": "x", "raw": self.drafts[m.group(1)], "threadId": self.threads.get(m.group(1))}})
             msg = self.mail(m.group(1))
             parts = [{"mimeType": "text/plain", "body": {"data": b64(msg.get_body(("plain",)).get_content())}}] + [
                 {"mimeType": a.get_content_type(), "filename": a.get_filename(), "body": {"attachmentId": "x", "size": 1}}

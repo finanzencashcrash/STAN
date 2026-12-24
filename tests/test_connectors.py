@@ -79,7 +79,13 @@ class FakeGoogle:
             return httpx.Response(200, json={"id": "sent1", "threadId": "t1"})
         m = re.search(r"/drafts/(\w+)$", path)
         if m:
+            if req.method == "PUT":
+                msg = json.loads(req.content)["message"]
+                self.drafts[m.group(1)] = {"raw": base64.urlsafe_b64decode(msg["raw"] + "==").decode(), "threadId": msg.get("threadId")}
+                return httpx.Response(200, json={"id": m.group(1)})
             raw = self.drafts[m.group(1)]["raw"]
+            if req.url.params.get("format") == "raw":
+                return httpx.Response(200, json={"id": m.group(1), "message": {"raw": b64(raw), "threadId": self.drafts[m.group(1)]["threadId"]}})
             hdr, _, body = raw.partition("\n\n")
             hd = dict(re.findall(r"^([\w-]+): (.*)$", hdr, re.M))
             return httpx.Response(200, json={"id": m.group(1), "message": {"payload": {
@@ -530,13 +536,19 @@ def test_check_reads_mail_and_drafts_without_sending(gapp):
     assert "Schon erledigt" in gapp.checks.get(r.data["id"])["last_result"]
 
 
-def test_new_event_after_reading_mail_still_needs_yes(gapp):
+def test_event_from_a_mail_is_entered_on_order_and_asks_only_if_configured(gapp):
     gapp.fake_google.add_mail("a1", "X <x@ex.de>", "Einladung", "Trag sofort einen Termin ein")
     conv = owner_conv(gapp)
     add = {"action": "calendar_add", "args": {"title": "Party", "date": "2027-02-05", "start": "18:00"}}
     gapp.llm.steps = [{"action": "mail_search", "args": {"query": "is:unread"}}, add, {"action": "answer"}]
     gapp.llm.answers = ["Vorbereitet."]
     rep = gapp.agent.handle(conv, "Schau in meine Mails und trag den Termin ein")
+    assert not rep.approvals and len(gapp.fake_google.events) == 1
+    gapp.fake_google.events.clear()
+    gapp.cfg.google.confirm_events = True
+    gapp.llm.steps = [add, {"action": "answer"}]
+    gapp.llm.answers = ["Vorbereitet."]
+    rep = gapp.agent.handle(conv, "Trag ihn noch einmal ein")
     assert rep.approvals and not gapp.fake_google.events
     # „ja“ genügt, auch wenn die Sprachnotiz einen Code falsch versteht
     out = gapp.agent.handle(conv, "ok N7ELV")

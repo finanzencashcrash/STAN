@@ -3,7 +3,7 @@
 Stufen (google.stage): read_only < drafts < confirmed_writes.
 - mail.draft            ab „drafts“, ohne Freigabe (Entwurf liegt nur im eigenen Postfach)
 - mail.send             ab „confirmed_writes“, IMMER mit Freigabe, Vorschau zeigt Empfänger + vollständigen Inhalt
-- calendar.create/update/delete  ab „confirmed_writes“, IMMER mit Freigabe, Vorschau mit Europe/Berlin-Zeit
+- calendar.create/update/delete  ab „confirmed_writes“, ohne Freigabe, wenn der Owner es beauftragt hat (google.confirm_events: true fragt immer)
 - mail.import_attachment lokal (Quarantäne-Pipeline), ohne Freigabe
 - web.search            Freigabe nur, wenn die Suchanfrage persönliche Begriffe enthält (Blueprint §17)
 """
@@ -11,27 +11,20 @@ Stufen (google.stage): read_only < drafts < confirmed_writes.
 from __future__ import annotations
 
 import re
-from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 
 import httpx
 
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
 from ..util import BERLIN, payload_hash
 from .google import GoogleError, build_times, fmt_when
-
-# True nur während eines Auftrags, den der Owner selbst erteilt hat, solange keine fremden Inhalte gelesen wurden: dann läuft alles außer Senden
-# und Mails löschen ohne Freigabe. Mailwächter und Prüfaufgaben setzen das nie – dort bleibt die Freigabe.
-DIRECT_EVENT: ContextVar[bool] = ContextVar("stan_direct_event", default=False)
-
-
-def _untrusted(app, a, scope, role):
-    return role != "owner" and not DIRECT_EVENT.get()
+from .web import WebError
 
 
 def _event_approval(app, a, scope, role):
-    """Direkt vom Owner beauftragt und nichts Fremdes gelesen: sofort. Sonst könnte es aus einer eingeschleusten Anweisung stammen."""
-    return app.cfg.google.confirm_events or role != "owner" and not DIRECT_EVENT.get()
+    """Vom Owner beauftragt: sofort, auch nach dem Lesen einer Mail („trag den Termin aus der Mail ein“). Gelöschte Termine liegen 30 Tage im Papierkorb."""
+    return app.cfg.google.confirm_events or below(ORDERED)(app, a, scope, role)
 
 
 STAGES = ["disconnected", "read_only", "drafts", "confirmed_writes"]
@@ -74,24 +67,22 @@ def _draft(app, a, scope):
     bad = draft_problem(a["body"]) if a.get("body") else ""
     if bad:
         raise OperationError(f"Entwurf {bad}. Schreibe nur die fertige Mail; offene Fragen an den Owner im Chat stellen.")
-    old = {}
-    if a.get("draft"):  # vorhandenen Entwurf ändern: was nicht genannt ist, bleibt
-        _, old = _call(app.google.resolve, a["draft"], "draft")
-        cur = _call(app.google.draft_get, a["draft"])  # der Owner kann ihn in Gmail geändert haben
-        old = {**old, "to": cur["to"], "cc": cur["cc"], "subject": cur["subject"], "body": cur["body"]}
-        if cur["attachments"] and not old.get("files") and "attachments" not in a:
-            raise OperationError("Dieser Entwurf hat Anhänge, die nicht von mir stammen. Bitte in Gmail ändern oder neu anlegen.")
-    ids = a.get("attachments", old.get("files") or [])
+    ids = list(dict.fromkeys(a.get("attachments") or []))
     files = []
-    for d in dict.fromkeys(ids):
+    for d in ids:
         try:
             files.append(app.documents.original(scope, d))
         except (ValueError, OSError) as exc:
             raise OperationError(f"Anhang {d}: {exc}") from exc
-    info = _call(app.google.draft_create, a.get("to") or old.get("to", ""), a.get("subject") or old.get("subject", ""), a.get("body") or old["body"],
-                 a.get("reply_to") or old.get("reply_to"), a.get("cc") or old.get("cc"), files, a.get("draft"), list(ids))
+    if a.get("draft"):  # vorhandenen Entwurf ändern: was nicht genannt ist, bleibt, auch was der Owner in Gmail daran geändert hat
+        info = _call(app.google.draft_update, a["draft"], to=a.get("to") or None, cc=a.get("cc"), subject=a.get("subject") or None, body=a.get("body") or None,
+                     files=files if "attachments" in a else None, file_ids=ids, reply_handle=a.get("reply_to"))
+    else:
+        info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a["body"], a.get("reply_to"), a.get("cc"), files, ids)
+    names = info.get("alle_anhänge", [n for n, _ in files])
     return OpResult({"entwurf": info["handle"], "an": info["to"] or "(noch leer – Adresse in Gmail eintragen oder mir nennen)",
-                     "betreff": info["subject"], **({"anhänge": [n for n, _ in files]} if files else {})},
+                     **({"cc": info["cc"]} if info.get("cc") else {}), "betreff": info["subject"], **({"anhänge": names} if names else {}),
+                     **({"abgehängt": info["entfernt"]} if info.get("entfernt") else {})},
                     target_ref=f"gmail:draft:{info['handle']}")
 
 
@@ -145,6 +136,28 @@ def _trash(app, a, scope):
     return OpResult({"im_papierkorb": len(done), "fehler": failed}, target_ref="gmail:trash")
 
 
+def _mark(app, a, scope):
+    _need(app, "drafts")
+    add, remove = [], []
+    for key, label, yes in (("gelesen", "UNREAD", False), ("posteingang", "INBOX", True), ("stern", "STARRED", True)):
+        if a.get(key) is not None:
+            (add if a[key] is yes else remove).append(label)
+    if a.get("label"):
+        add.append(_call(app.google.label_id, a["label"], True))
+    if a.get("label_weg"):
+        remove.append(_call(app.google.label_id, a["label_weg"]))
+    if not add and not remove:
+        raise OperationError("Es fehlt, was geändert werden soll (gelesen, posteingang, stern, label, label_weg)")
+    n = _call(app.google.mail_mark, a["mails"], add, remove)
+    return OpResult({"geändert": n}, target_ref="gmail:labels")
+
+
+def _mark_describe(app, a, scope):
+    what = {"gelesen": ("als gelesen markieren", "als ungelesen markieren"), "posteingang": ("in den Posteingang zurück", "archivieren"), "stern": ("mit Stern", "Stern entfernen")}
+    do = [w[0] if a[k] else w[1] for k, w in what.items() if a.get(k) is not None] + [f"Label „{a[k]}“ {w}" for k, w in (("label", "dazu"), ("label_weg", "weg")) if a.get(k)]
+    return f"{len(a['mails'])} Mail(s): {', '.join(do)}", ", ".join(a["mails"])
+
+
 def _draft_delete_describe(app, a, scope):
     d = _call(app.google.draft_get, a["draft"])
     return f"Entwurf {a['draft']} löschen", f"An: {d['to'] or '-'}\nBetreff: {d['subject'] or '-'}\n\n{d['body'][:600]}\n\nEntwürfe löscht Gmail endgültig."
@@ -190,7 +203,7 @@ def _import_att(app, a, scope):
     info = _call(app.google.mail_get, a["mail"])
     att = next((x for x in info["attachments"] if x["filename"] == a["filename"]), None)
     if not att:
-        raise OperationError(f"Anhang {a['filename']} nicht in {a['mail']}")
+        raise OperationError(f"Anhang {a['filename']} nicht in {a['mail']}. Dort liegen: {', '.join(x['filename'] for x in info['attachments']) or 'keine Anhänge'}")
     if att["size"] > app.cfg.whatsapp.max_media_mb * 1024 * 1024:
         raise OperationError("Anhang zu groß")
     data = _call(app.google.attachment, a["mail"], att)
@@ -325,6 +338,8 @@ def _update_describe(app, a, scope):
     for k in ("title", "location", "description"):
         if k in changes:
             lines.append(f"{ {'title': 'Titel', 'location': 'Ort', 'description': 'Notiz'}[k]}: {changes[k]}")
+    if a.get("reminder_min") is not None:
+        lines.append(f"Erinnerung: {a['reminder_min']} Minuten vorher")
     return f"Termin ändern: {cur['title']}", "\n".join(lines)
 
 
@@ -342,6 +357,8 @@ def _update(app, a, scope):
         body["location"] = a["location"]
     if "description" in a:
         body["description"] = a["description"]
+    if a.get("reminder_min") is not None:
+        body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": a["reminder_min"]}]}
     if times:
         try:
             b, _ = _event_body({"title": cur["title"], **times})
@@ -373,7 +390,7 @@ def _delete(app, a, scope):
 
 # ---------------- Websuche ----------------
 def _search_needs_approval(app, a, scope, role):
-    return bool(app.web.personal_terms(a["query"])) and not DIRECT_EVENT.get()
+    return bool(app.web.personal_terms(a["query"])) and LEVEL.get() < DIRECT
 
 
 def _search_describe(app, a, scope):
@@ -386,6 +403,8 @@ def _search_describe(app, a, scope):
 def _search(app, a, scope):
     try:
         return OpResult({"treffer": app.web.search(a["query"], a.get("max", 6), a.get("seite", 1))})
+    except WebError as exc:
+        raise OperationError(str(exc)) from exc
     except httpx.HTTPError as exc:
         raise OperationError(f"Websuche nicht erreichbar: {exc}") from exc
 
@@ -415,7 +434,7 @@ def register(ex) -> None:
         "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
                        "reply_to": HANDLE, "draft": HANDLE,
-                       "attachments": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
+                       "attachments": {"type": "array", "maxItems": 15, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
         _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe,
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
@@ -424,8 +443,14 @@ def register(ex) -> None:
         target_state=_send_state, side_effects=["externe E-Mail"]))
     ex.register(Operation("mail.draft_delete", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
-        _draft_delete, roles={"owner", "runtime"}, approval=_untrusted, external=True, describe=_draft_delete_describe,
+        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, describe=_draft_delete_describe,
         side_effects=["Gmail-Entwurf löschen"]))
+    ex.register(Operation("mail.mark", {
+        "type": "object", "additionalProperties": False, "required": ["mails"],
+        "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}},
+                       **{k: {"type": "boolean"} for k in ("gelesen", "posteingang", "stern")},
+                       **{k: {"type": "string", "minLength": 1, "maxLength": 80} for k in ("label", "label_weg")}}},
+        _mark, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, describe=_mark_describe, side_effects=["Labels im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
@@ -452,7 +477,7 @@ def register(ex) -> None:
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: v for k, v in ev.items()
-                                                                                         if k not in ("repeat", "repeat_until", "reminder_min")}, "serie": {"type": "boolean"}}},
+                                                                                         if k not in ("repeat", "repeat_until")}, "serie": {"type": "boolean"}}},
                           _update, roles={"owner", "runtime"}, approval=_event_approval, external=True,
                           describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
     ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],

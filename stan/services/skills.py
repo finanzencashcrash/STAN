@@ -23,7 +23,8 @@ import jsonschema
 
 from ..agent.numbers import unsupported
 from ..llm.client import LLMBusy, LLMUnavailable
-from ..util import BERLIN, atomic_write_text, clip, iso
+from ..ops.trust import OWN, below
+from ..util import BERLIN, atomic_write_text, clip, iso, new_id
 
 log = logging.getLogger("stan.skills")
 
@@ -33,7 +34,7 @@ SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search
                "mail_send", "calendar_list", "calendar_add", "add_task", "set_reminder", "calc", "github_search",
                "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
                "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
-               "mail_attachment", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news"]
+               "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
 NOT_A_STEP = {
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
@@ -41,7 +42,7 @@ NOT_A_STEP = {
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
                      "keep_working", "work_list", "background_tasks", "research", "make_cards", "quiz_start", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
     **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter"),
-    **dict.fromkeys(["task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats"],
+    **dict.fromkeys(["task_done", "mail_mark", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats"],
                     "ändert oder zeigt einen bestimmten Eintrag, den eine feste Kette nicht kennt")}
 REF_RE = r"^(eingabe|schritt[1-9]|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“
@@ -274,13 +275,21 @@ def _doc_text(app, scope: str, doc_id: str, limit: int) -> str:
     return f"{m.get('title')}\n{r['text']}" + ("\n…[gekürzt]" if r.get("truncated") else "")
 
 
+def _name_of(app, scope: str, ref: str, sk: dict) -> str:
+    if ref.startswith("D"):
+        return f"{(app.documents.manifest(scope, ref) or {}).get('title') or 'Dokument'} ({ref})"
+    return "die Eingabe" if ref == "eingabe" else f"Ergebnis von Schritt {ref[7:]} ({sk['steps'][int(ref[7:]) - 1]['title']})"
+
+
 def _resolve_input(app, scope: str, text: str, documents: list[str], limit: int) -> str:
     parts = [text.strip()] if text and text.strip() else []
     for d in documents or []:
         parts.append(f"<dokument {d}>\n{_doc_text(app, scope, d, limit)}\n</dokument>")
     read = 0
-    urls = re.findall(r"https?://\S+", text or "")[:2]
-    for url in urls:
+    urls = list(dict.fromkeys(re.findall(r"https?://\S+", text or "")))
+    if len(urls) > 5:
+        parts.append(f"(Gelesen sind nur die ersten 5 von {len(urls)} Links)")
+    for url in urls[:5]:
         try:
             p = app.web.page_text(url.rstrip(").,>"), max_chars=limit)
             if len(p.get("text", "").strip()) < 200:
@@ -308,7 +317,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     if sk.get("kind") == "anleitung":
         raise SkillError(f"{name} ist eine Anleitung, kein Ablauf")
     n_ctx = app.cfg.llm.context_tokens
-    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False, separate=True)
+    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False, separate=True, ordered=scope == "owner")
     st_, save = state if state is not None else {}, save or (lambda: None)
     if "eingabe" not in st_:
         st_.update(eingabe=_resolve_input(app, scope, user_input, documents or [], cfg.doc_chars), outputs=[], actions=[], approvals=[], zweifel=[], laeuft=0)
@@ -330,7 +339,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     for i, st in enumerate(sk["steps"], 1):
         if i <= len(outputs):
             continue
-        if st_["laeuft"] == i:  # mitten in einem Werkzeugschritt neu gestartet: Ein zweiter Versuch könnte etwas doppelt anlegen
+        again = st_.get("schritt") if st_["laeuft"] == i else None  # Neustart mitten im Werkzeug: denselben Schritt zu Ende bringen, er wirkt nur einmal
+        if st_["laeuft"] == i and not again:
             error = f"Schritt {i} ({st['title']}): durch einen Neustart unterbrochen. Sieh nach, ob das Ergebnis schon da ist"
             break
         uses = st.get("uses") or (["eingabe"] + ([f"schritt{i - 1}"] if i > 1 else []))
@@ -350,7 +360,9 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
         for ref in vals:
             val, share = vals[ref], shares[ref]
             if len(val) > share:
-                val, share = val[:max(0, share - 12)] + "\n…[gekürzt]", share
+                val = val[:max(0, share - 12)] + "\n…[gekürzt]"
+                if ref not in st_.setdefault("kurz", []):
+                    st_["kurz"].append(ref)
             label = {"eingabe": "Eingabe des Nutzers"}.get(ref, ref)
             blocks.append(f"<daten name=\"{label}\">\n{val}\n</daten>")
         prompt = (f"Ablauf: {sk['title']}\nZiel: {sk['goal']}\n\nSchritt {i} von {n}: {st['title']}\n"
@@ -367,12 +379,12 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                     schema.get("properties", {}).pop(k, None)
                     if k in schema.get("required", []):
                         schema["required"] = [r for r in schema["required"] if r != k]
-                args = {}
-                if schema.get("properties"):
+                args = again["args"] if again else {}
+                if schema.get("properties") and not again:
                     messages.append({"role": "user", "content": TOOL_STEP.format(tool=st["tool"])})
                     args = app.llm.json(messages, schema, max_tokens=max(700, cfg.step_tokens // 2),
                                         priority="background", wait_s=WAIT_S)
-                for k, ref in bind.items():
+                for k, ref in ({} if again else bind).items():
                     if ref.startswith("="):
                         args[k] = ref[1:]
                     elif k in ("attachments", "documents"):
@@ -383,7 +395,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                         args[k] = values.get(ref, "")
                     if k == "filename":  # aus einem Schritt, etwa dem Betreff: eine Zeile, keine Sonderzeichen
                         args[k] = re.sub(r"[*#\"/\\:]+", " ", args[k].strip().split("\n")[0]).strip()[:80] or "Dokument"
-                st_["laeuft"] = i
+                ctx.call = again["call"] if again else new_id("schritt")
+                st_["laeuft"], st_["schritt"] = i, {"args": args, "call": ctx.call}
                 save()
                 out = run_tool(ctx, st["tool"], args)
                 try:
@@ -418,7 +431,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
             break
         values[f"schritt{i}"] = out
         outputs.append({"n": i, "title": st["title"], "tool": st.get("tool"), "text": out})
-        st_.update(laeuft=0, actions=[{k: v for k, v in a.items() if isinstance(v, (str, int, float, bool))} for a in ctx.actions or []],
+        st_.update(laeuft=0, schritt=None, actions=[{k: v for k, v in a.items() if isinstance(v, (str, int, float, bool))} for a in ctx.actions or []],
                    approvals=list(dict.fromkeys([*st_["approvals"], *(a.approval_id for a in ctx.pending_approvals or [])])))
         save()
         if heartbeat:
@@ -430,7 +443,10 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     return {"skill": name, "title": sk["title"], "final": final, "outputs": outputs, "error": error,
             "files": _made(app, scope, outputs, ctx.files or []), "actions": ctx.actions or [], "document_id": doc_id,
             "approvals": [a for i in dict.fromkeys([*st_["approvals"], *(a.approval_id for a in ctx.pending_approvals or [])]) if (a := app.approvals.get(i)) and a.decision == "pending"],
-            "steps_total": n, "doubt": doubt}
+            "steps_total": n, "doubt": doubt, "short": [_name_of(app, scope, r, sk) for r in st_.get("kurz", [])]}
+
+
+FILE_TOOLS = ("create_file", "edit_document", "edit_table")
 
 
 def _made(app, scope: str, outputs: list[dict], files: list) -> list:
@@ -438,8 +454,8 @@ def _made(app, scope: str, outputs: list[dict], files: list) -> list:
     from ..documents.make import mime_of
     out = {f[0]: f for f in files}
     for o in outputs:
-        if o["tool"] == "create_file" and (m := re.search(r'"document_id":\s*"(D\d+)"', o["text"])):
-            name, data = app.documents.original(scope, m.group(1))
+        if o["tool"] in FILE_TOOLS and (m := re.search(r'"document_id":\s*"(D\d+)"', o["text"])):
+            name, data = app.documents.original(scope, (_latest(app, scope, m.group(1)) or {}).get("document_id") or m.group(1))
             out.setdefault(name, (name, data, mime_of(name)))
     return list(out.values())
 
@@ -468,16 +484,16 @@ def report(res: dict) -> str:
     head = f"Ablauf „{res['title']}“ " + ("abgebrochen." if res["error"] else "fertig.")
     parts = [head]
     if res["final"]:
-        parts.append(res["final"][:3500])
+        parts.append(clip(res["final"], 9000, f"gekürzt, ganz in {res['document_id']}" if res["document_id"] else "gekürzt"))
     done = []
     for o in res["outputs"]:
         try:
-            d = json.loads(o["text"]) if o["tool"] in ("create_file", "mail_draft") else {}
+            d = json.loads(o["text"]) if o["tool"] in (*FILE_TOOLS, "mail_draft") else {}
         except ValueError:
             d = {}
         r = d.get("ergebnis") if isinstance(d.get("ergebnis"), dict) else d
-        if o["tool"] == "create_file" and r.get("document_id"):
-            done.append(f"• Datei erstellt: {r.get('datei') or r.get('title') or ''} [{r['document_id']}]".replace("  ", " "))
+        if o["tool"] in FILE_TOOLS and r.get("document_id"):
+            done.append(f"• Datei {'erstellt' if o['tool'] == 'create_file' else 'geändert'}: {r.get('datei') or r.get('title') or ''} [{r['document_id']}]".replace("  ", " "))
         elif o["tool"] == "mail_draft" and r.get("entwurf"):
             files = ", ".join(r.get("anhänge") or [])
             to = f"an {r['an']}" if "@" in str(r.get("an")) else "Empfänger fehlt noch (in der Vorlage stand keine Mailadresse)"
@@ -485,7 +501,7 @@ def report(res: dict) -> str:
     if done:
         parts.append("Erledigt\n" + "\n".join(done))
     writes = [a for a in res["actions"] if a.get("status") != "gelesen"
-              and not (a.get("status") == "erledigt" and done and a.get("op") in ("create_file", "mail_draft"))]
+              and not (a.get("status") == "erledigt" and done and a.get("op") in (*FILE_TOOLS, "mail_draft"))]
     if writes:
         parts.append("Aktionen: " + action_line(writes))
     if res.get("doubt"):
@@ -493,9 +509,13 @@ def report(res: dict) -> str:
     if res["error"]:
         parts.append(f"Fehler in {res['error']}. Erledigt bis dahin: {len(res['outputs'])} von {res['steps_total']} "
                      "Schritten. „verbessere den Skill“ oder Eingabe prüfen.")
-    for a in res["approvals"]:
-        parts.append(f"Freigabe nötig [{a.short_code}]: {a.summary}\n{clip(a.preview, 6000)}\n"
-                     f"'ok {a.short_code}' oder 'nein {a.short_code}' (gültig bis {a.until()})")
+    if res.get("short"):
+        parts.append("Zu lang für einen Schritt, nur der Anfang wurde berücksichtigt: " + ", ".join(res["short"]))
+    if res["approvals"]:
+        from ..agent.loop import ALL_AT_ONCE, approval_text
+        parts += map(approval_text, res["approvals"])
+        if len(res["approvals"]) > 1:
+            parts.append(f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(res['approvals'])}, einzeln geht es mit dem Code.")
     if res["document_id"]:
         parts.append(f"Alle Schritte als {res['document_id']} abgelegt.")
     return "\n\n".join(parts)
@@ -545,8 +565,7 @@ def register(ex) -> None:
         return f"Skill „{g['name']}“ " + (f"von {src['repo']} lernen" if src else "speichern"), "\n".join(lines)
 
     def _guide_approval(app, a, scope, role):
-        from ..memory.ops import _untrusted
-        return bool((a.get("guide") or {}).get("source")) or _untrusted(app, a, scope, role)
+        return bool((a.get("guide") or {}).get("source")) or below(OWN)(app, a, scope, role)
 
     def _delete(app, a, scope):
         try:
@@ -555,14 +574,13 @@ def register(ex) -> None:
             raise OperationError(str(exc)) from exc
         return OpResult({"skill": sk["name"], "status": "gelöscht (Kopie in skills/.history)"}, target_ref=f"skills/{sk['name']}.json")
 
-    from ..memory.ops import _untrusted as _del_approval
     ex.register(Operation("skill.save_guide", {"type": "object", "additionalProperties": False, "required": ["guide"],
                                                "properties": {"guide": {"type": "object"}}},
                           _save_guide, roles={"owner", "runtime"}, approval=_guide_approval, describe=_guide_describe,
                           side_effects=["Skill-Datei (versioniert)"]))
     ex.register(Operation("skill.delete", {"type": "object", "additionalProperties": False, "required": ["name"],
                                            "properties": {"name": {"type": "string", "pattern": NAME_RE}}},
-                          _delete, roles={"owner", "runtime"}, approval=_del_approval, side_effects=["Skill-Datei ins Archiv"]))
+                          _delete, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["Skill-Datei ins Archiv"]))
     ex.register(Operation("skill.save", {"type": "object", "additionalProperties": False, "required": ["skill"],
                                          "properties": {"skill": {"type": "object"}}},
                           _save, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))

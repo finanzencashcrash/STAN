@@ -226,9 +226,12 @@ def test_attachments_of_a_draft_are_swapped_without_touching_the_text(e):
 
 
 def test_same_name_is_said_to_replace_the_older_one(e):
-    a = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben", "format": "pdf", "content": "Text für die Hafen AG"}))["ergebnis"]["document_id"]
-    r = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben", "format": "pdf", "content": "Text für Nordwind"}))
+    a = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben", "format": "pdf", "content": "Hiermit bewerbe ich mich bei der Hafen AG als Werkstudent."}))["ergebnis"]["document_id"]
+    r = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben", "format": "pdf", "content": "Hiermit bewerbe ich mich bei der Hafen AG als Praktikant."}))
     assert r["ergebnis"]["ersetzt"] == a and "verschiedenen Namen" in r["hinweis"]
+    # inhaltlich etwas anderes: steht daneben, statt das erste zu verdecken
+    r = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben", "format": "pdf", "content": "Lieber Vermieter, die Heizung tropft seit gestern."}))
+    assert "ersetzt" not in r["ergebnis"] and not e.app.documents.manifest("owner", a)["superseded_by"] == r["ergebnis"]["document_id"]
 
 
 def test_a_draft_still_needs_a_text(e):

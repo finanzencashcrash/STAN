@@ -1,21 +1,21 @@
 """Tabellen-Bearbeitungsworkflow (Blueprint §15) als Executor-Operation.
 
-1. Aufgabe wird als Freigabe mit vollständigem Delta (alt -> neu je Zelle) angefragt.
-2. Nach Freigabe: Originalhash erneut prüfen (target_state), Snapshot anlegen und unverändert behalten,
-   separate Arbeitskopie bearbeiten, prüfen.
-3. Ergebnis wird als NEUE Dokumentversion importiert (Original bleibt byteidentisch archiviert).
-openpyxl berechnet keine Formeln neu – Formelzellen werden im Delta markiert.
+1. Originalhash prüfen, Snapshot anlegen und unverändert behalten.
+2. Nur die genannten Zellen in der Datei ändern (documents/ooxml.py): Gestaltung, Diagramme und Bilder bleiben. Formeln rechnet LibreOffice neu durch.
+3. Ergebnis prüfen und als NEUE Dokumentversion importieren (Original bleibt byteidentisch archiviert).
 """
 
 from __future__ import annotations
 
 import io
+import logging
 
-from ..memory.ops import _untrusted
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.trust import ORDERED, below
 from ..paths import safe_read_bytes, safe_write_bytes
 from ..util import new_id, sha256_bytes
 
+log = logging.getLogger("stan.tables")
 CELL_RE = r"^[A-Z]{1,3}[1-9]\d{0,6}$"
 
 
@@ -61,26 +61,44 @@ def _target(app, args, scope):
 def _edit(app, args, scope):
     """Delta auf Arbeitskopie anwenden und als neue Dokumentversion importieren."""
     import openpyxl
+    from ..documents import ooxml
     m, data = _load_original(app, scope, args["document_id"])
+    before = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+    if args["sheet"] not in before.sheetnames:
+        raise OperationError(f"Blatt {args['sheet']!r} nicht vorhanden ({', '.join(before.sheetnames)})")
+    ws = before[args["sheet"]]
+    edits, lost = [], []
+    for e in args["edits"]:
+        c = ws[e["cell"]]
+        near = c if c.value is not None else next((x for r in range(c.row - 1, max(1, c.row - 4), -1) if (x := ws.cell(r, c.column)).value is not None), c)
+        like = 0 if isinstance(near.value, str) and near.value.startswith("=") else near.value  # leere Zelle: so wie die darüber
+        edits.append({"cell": e["cell"], "value": ooxml.plain_value(like, bool(getattr(near, "is_date", False)), e["value"])})
+        if isinstance(c.value, str) and c.value.startswith("="):
+            lost.append(f"{e['cell']} ({c.value})")
     task_ref = new_id("edit")
     snap_rel = f"documents/snapshots/{task_ref}/{m['filename']}"
     safe_write_bytes(app.layout.scope_root(scope), snap_rel, data, exclusive=True, mode=0o440)
-    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False, keep_vba=False)
-    ws = wb[args["sheet"]]
-    for e in args["edits"]:
-        ws[e["cell"]].value = e["value"]
-    out = io.BytesIO()
-    wb.save(out)
-    new_bytes = out.getvalue()
+    try:
+        new_bytes = ooxml.edit_cells(data, args["sheet"], edits)
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    note = {"überschriebene_formeln": lost} if lost else {}
+    try:
+        new_bytes, unknown = ooxml.recalc(new_bytes)
+        if unknown:
+            note["nicht_neu_gerechnet"] = f"{', '.join(unknown[:10])}: rechnet Excel beim Öffnen"
+    except (OSError, KeyError, ValueError) as exc:
+        log.warning("Formeln nicht neu gerechnet: %s", exc)
+        note["nicht_neu_gerechnet"] = "Formeln zeigen hier noch die alten Ergebnisse, Excel rechnet sie beim Öffnen neu"
     # Prüfung: Arbeitskopie enthält die gewünschten Werte
     check = openpyxl.load_workbook(io.BytesIO(new_bytes), data_only=False)[args["sheet"]]
-    for e in args["edits"]:
-        if check[e["cell"]].value != e["value"]:
+    for e in edits:
+        if check[e["cell"]].value != (None if e["value"] == "" else e["value"]):
             raise OperationError(f"Prüfung fehlgeschlagen bei {e['cell']}")
     qref = app.documents.receive(scope, m["filename"], new_bytes,
                                  {"kind": "table_edit", "derived_from": m["document_id"], "snapshot": snap_rel})
-    r = app.documents.process(scope, qref, aliases=m.get("aliases"))
-    return OpResult({"new_document_id": r.document_id, "snapshot": snap_rel, "dataset_ids": r.dataset_ids},
+    r = app.documents.process(scope, qref, title=m["title"], aliases=m.get("aliases"), replaces=m["document_id"])
+    return OpResult({"document_id": r.document_id, "ersetzt": m["document_id"], "tabellen": r.dataset_ids, "snapshot": snap_rel, "geändert": [f"{e['cell']}: {e['value']}" for e in edits][:20], **note},
                     target_ref=f"documents/manifests/{r.document_id}.yaml", after_hash=sha256_bytes(new_bytes))
 
 
@@ -95,6 +113,6 @@ def register(ex) -> None:
                 "type": "object", "required": ["cell", "value"], "additionalProperties": False,
                 "properties": {"cell": {"type": "string", "pattern": CELL_RE},
                                "value": {"type": ["string", "number", "null", "boolean"]}}}}}},
-        _edit, roles={"owner", "runtime"}, approval=_untrusted, describe=_describe, target_state=_target,
-        side_effects=["documents/snapshots", "neue Dokumentversion"]))
+        _edit, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_describe, target_state=_target,
+        repeatable=True, side_effects=["documents/snapshots", "neue Dokumentversion"]))
 

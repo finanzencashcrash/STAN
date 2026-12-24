@@ -352,6 +352,12 @@ def parse_xlsx(data: bytes, filename: str) -> Parsed:
     except Exception as exc:
         raise ParseError(f"Excel nicht lesbar: {exc}") from exc
     p = Parsed("xlsx", "openpyxl", openpyxl.__version__)
+    try:  # von einem Programm geschrieben, nie in Excel geöffnet: Formeln ohne Ergebnis. Dann hier rechnen statt leere Spalten zeigen
+        from .ooxml import formula_cells, recalc
+        if formula_cells(data, empty_only=True):
+            wb_v = openpyxl.load_workbook(io.BytesIO(recalc(data)[0]), data_only=True, read_only=True)
+    except Exception as exc:
+        p.warnings.append(f"Ergebnisse einiger Formeln fehlen in der Datei: {exc}")
     for ws in wb_v.worksheets:
         rows = []
         for i, r in enumerate(ws.iter_rows(values_only=True)):

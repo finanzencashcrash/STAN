@@ -10,7 +10,7 @@ import json
 import logging
 from datetime import datetime, timedelta
 
-from ..util import BERLIN
+from ..util import BERLIN, first
 
 log = logging.getLogger("stan.weekly")
 
@@ -42,13 +42,13 @@ def week_sections(app, days: int = 7) -> list[tuple[str, list[str]]]:
     except Exception as exc:
         log.warning("reminders: %s", exc)
     try:
-        rows = app.db.query("SELECT handle, data FROM ext_refs WHERE kind='mail' ORDER BY created_at DESC LIMIT 60")
+        rows = app.db.query("SELECT handle, data FROM ext_refs WHERE kind='mail' ORDER BY created_at DESC LIMIT 200")
         need = []
         for r in rows:
             d = json.loads(r["data"])
-            if d.get("antwort_noetig"):
+            if d.get("antwort_noetig") and app.google.waiting_for_reply(r["handle"]):
                 need.append(f"{r['handle']} {d.get('from', '')[:40]}: {d.get('subject', '')[:70]}")
-        out.append(("Mails mit Antwortbedarf", need[:8]))
+        out.append(("Mails mit Antwortbedarf", need))
     except Exception:
         pass
     try:
@@ -66,7 +66,7 @@ def build_week(app, with_priorities: bool = True) -> str:
     secs = week_sections(app)
     if not secs:
         return head + "\nNichts eingetragen. Entweder eine ruhige Woche oder ein sehr optimistischer Kalender."
-    body = "\n".join(f"\n{t}\n" + "\n".join(f"• {x}" for x in items[:12]) for t, items in secs)
+    body = "\n".join(f"\n{t}\n" + "\n".join(f"• {x}" for x in first(items, 15)) for t, items in secs)
     prio = ""
     if with_priorities:
         try:

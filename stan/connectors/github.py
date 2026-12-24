@@ -105,7 +105,7 @@ class GitHub:
     def _listing(items) -> list[str]:
         if not isinstance(items, list):
             return []
-        return [(i.get("path") or i.get("name", "")) + ("/" if i.get("type") == "dir" else "") for i in items[:80]]
+        return [(i.get("path") or i.get("name", "")) + ("/" if i.get("type") == "dir" else "") for i in items[:80]] + ([f"… und {len(items) - 80} weitere"] if len(items) > 80 else [])
 
     @staticmethod
     def _decode(item: dict, limit: int) -> str:

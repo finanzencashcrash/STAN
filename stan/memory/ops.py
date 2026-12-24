@@ -6,6 +6,7 @@ import difflib
 
 from .. import schemas
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
 from ..util import dump_yaml, iso, read_yaml, sha256_bytes, split_frontmatter
 from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
@@ -260,12 +261,6 @@ def _fact_remove(app, args, scope):
     return OpResult({"id": gone["id"], "text": gone["text"], "status": "gestrichen"}, target_ref="memory/merkliste.md", after_hash=h)
 
 
-def _untrusted(app, args, scope, role):
-    """Nach dem Lesen fremder Inhalte könnte der Auftrag aus einer eingeschleusten Anweisung stammen -> „ja“ nötig."""
-    from ..connectors.ops import DIRECT_EVENT
-    return role != "owner" and not DIRECT_EVENT.get()
-
-
 def _active_replace(app, args, scope):
     """active_context.md komplett ersetzen (Owner-Bestätigung)."""
     h = _write(app, app.layout.active_context, args["content"])
@@ -297,12 +292,19 @@ def _project_write(app, args, scope):
     if not args["content"].strip():  # auflösen: aus der Liste, aber nicht verloren
         if not p.exists():
             raise OperationError("Projekt nicht gefunden")
-        old = p.parent / "archiv" / f"{iso()[:19].replace(':', '')}-{p.name}"
-        old.parent.mkdir(exist_ok=True)
-        p.rename(old)
+        old = _archive(app, p)
+        p.unlink()
         return OpResult({"ok": True, "archiviert": args["project_id"]}, target_ref=str(_rel(app, old)))
+    if p.exists() and p.read_text(encoding="utf-8").strip() not in ("", args["content"].strip()):  # die alte Fassung bleibt im Archiv
+        _archive(app, p)
     h = _write(app, p, args["content"])
     return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
+
+
+def _archive(app, p):
+    old = p.parent / "archiv" / f"{iso()[:19].replace(':', '')}-{p.name}"
+    _write(app, old, p.read_text(encoding="utf-8"))
+    return old
 
 
 def _project_target(app, args, scope):
@@ -322,7 +324,14 @@ def _contact_upsert(app, args, scope):
         raise OperationError("ungültige contact_id")
     p = app.layout.contacts / f"{args['contact_id']}.yaml"
     doc = read_yaml(p, {}) or {}
+    if args.get("entfernen"):
+        if not doc:
+            raise OperationError("Diesen Kontakt gibt es nicht")
+        old = _archive(app, p)
+        p.unlink()
+        return OpResult({"entfernt": doc.get("name") or args["contact_id"]}, target_ref=str(_rel(app, old)))
     doc.update(args["data"])
+    doc = {k: v for k, v in doc.items() if v != ""}
     doc["contact_id"] = args["contact_id"]
     doc["updated_at"] = iso()
     h = _write(app, p, dump_yaml(doc))
@@ -388,7 +397,7 @@ def register(ex) -> None:
     ex.register(Operation("event.amend", {
         "type": "object", "required": ["event_id", "changes"], "additionalProperties": False,
         "properties": {"event_id": STR, "changes": {"type": "object", "minProperties": 1}}},
-        _event_amend, roles={"owner", "runtime"}, approval=_untrusted, describe=_event_amend_describe,
+        _event_amend, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_event_amend_describe,
         target_state=_event_target, side_effects=["events/<year>.yaml change"]))
     ex.register(Operation("decision.create", {
         "type": "object", "required": ["date", "domain", "title"], "additionalProperties": False,
@@ -400,7 +409,7 @@ def register(ex) -> None:
     ex.register(Operation("decision.update", {
         "type": "object", "required": ["decision_id", "changes"], "additionalProperties": False,
         "properties": {"decision_id": STR, "changes": {"type": "object", "minProperties": 1}}},
-        _decision_update, roles={"owner", "runtime"}, approval=not_owner, target_state=_decision_target,
+        _decision_update, roles={"owner", "runtime"}, approval=below(ORDERED), target_state=_decision_target,
         side_effects=["decisions/<id>.yaml change"]))
     ex.register(Operation("identity.set", {
         "type": "object", "required": ["key", "value"], "additionalProperties": False,
@@ -432,12 +441,12 @@ def register(ex) -> None:
         "type": "object", "required": ["text"], "additionalProperties": False,
         "properties": {"text": {"type": "string", "minLength": 3, "maxLength": 400},
                        "replace": {"type": "string", "pattern": r"^N\d+$"}}},
-        _fact_add, roles={"owner", "runtime"}, approval=_untrusted,
+        _fact_add, roles={"owner", "runtime"}, approval=below(OWN),
         describe=lambda app, a, s: (f"Dauerhaft merken: {a['text'][:80]}", a["text"]), side_effects=["memory/merkliste.md"]))
     ex.register(Operation("fact.remove", {
         "type": "object", "required": ["id"], "additionalProperties": False,
         "properties": {"id": {"type": "string", "pattern": r"^N\d+$"}}},
-        _fact_remove, roles={"owner", "runtime"}, approval=_untrusted, side_effects=["memory/merkliste.md"]))
+        _fact_remove, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["memory/merkliste.md"]))
     ex.register(Operation("active.replace", {
         "type": "object", "required": ["content"], "additionalProperties": False, "properties": {"content": STR}},
         _active_replace, roles={"owner", "runtime"}, approval=not_owner, describe=_active_describe,
@@ -449,12 +458,12 @@ def register(ex) -> None:
     ex.register(Operation("project.write", {
         "type": "object", "required": ["project_id", "content"], "additionalProperties": False,
         "properties": {"project_id": STR, "content": {"type": "string", "maxLength": 50000}}},
-        _project_write, roles={"owner", "runtime"}, approval=_untrusted, describe=_project_describe,
-        target_state=_project_target, side_effects=["projects/<id>.md replace"]))
+        _project_write, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_project_describe,
+        target_state=_project_target, repeatable=True, side_effects=["projects/<id>.md replace"]))
     ex.register(Operation("contact.upsert", {
         "type": "object", "required": ["contact_id", "data"], "additionalProperties": False,
-        "properties": {"contact_id": STR, "data": {"type": "object"}}},
-        _contact_upsert, roles={"owner", "runtime"}, approval=_untrusted, side_effects=["contacts/<id>.yaml"]))
+        "properties": {"contact_id": STR, "data": {"type": "object"}, "entfernen": {"type": "boolean"}}},
+        _contact_upsert, roles={"owner", "runtime"}, approval=below(ORDERED), repeatable=True, side_effects=["contacts/<id>.yaml"]))
     ex.register(Operation("knowledge.publish", {
         "type": "object", "required": ["meta", "sections"], "additionalProperties": False,
         "properties": {"meta": {"type": "object", "required": ["knowledge_id", "title", "domain"]},

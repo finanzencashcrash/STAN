@@ -23,7 +23,8 @@ from .parsers import ParseError, parse, sniff_kind
 
 MAX_BYTES = 200 * 1024 * 1024
 # von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
-OWN_CHANNELS = {"skill", "erstellt"}
+OWN_CHANNELS = {"skill", "erstellt", "bearbeitet"}
+OWNER_CHANNELS = {"whatsapp", "web", "cli", "inbox", "pc"}  # vom Owner selbst geschickt oder abgelegt
 ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
 
 
@@ -100,6 +101,11 @@ class DocumentService:
         return qref
 
     # ---------- Katalog ----------
+    @staticmethod
+    def is_log(m: dict) -> bool:
+        """Protokoll eines Ablaufs, das STAN selbst abgelegt hat: bleibt auffindbar, drängt sich aber nirgends auf."""
+        return all((p.get("source") or {}).get("channel") == "skill" for p in m.get("provenance") or [{}])
+
     def manifest_path(self, scope: str, document_id: str) -> Path:
         if not re.fullmatch(r"D\d{1,7}", document_id):
             raise ValueError("ungültige document_id")
@@ -174,11 +180,21 @@ class DocumentService:
         filename = meta["filename"]
         sha = sha256_bytes(data)
 
-        dup = self._find_by_hash(scope, sha)
+        source = meta.get("source") or {}
+        own = source.get("channel") in OWN_CHANNELS or source.get("kind") == "table_edit"
+        dup, note = self._find_by_hash(scope, sha), []
+        if dup and (own and safe_filename(dup["filename"]) != filename or dup.get("superseded_by") and (own or source.get("channel") in OWNER_CHANNELS)):
+            dup = None  # zurück zum alten Stand (oder derselbe Inhalt unter anderem Namen) ist eine neue Fassung, sonst bliebe die überholte gültig
+        elif dup and dup.get("superseded_by"):
+            now = dup
+            while now.get("superseded_by") and (nxt := self.manifest(scope, now["superseded_by"])):
+                now = nxt
+            note = [f"Das ist eine ältere Fassung, aktuell ist {now['document_id']}"]
         if dup and self.unread(dup):  # damals nicht lesbar (z. B. ohne OCR): jetzt noch einmal versuchen
             dup = self.reparse(scope, dup["document_id"])
         if dup:
-            dup.pop("hidden", None)
+            if dup.pop("hidden", None) and not dup.get("superseded_by"):  # entfernt und neu geschickt: auch in der Suche wieder da
+                self.app.search(scope).set_document_status(dup["document_id"], "active")
             prov = dup.setdefault("provenance", [])
             prov.append({"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]})
             if aliases:
@@ -186,7 +202,7 @@ class DocumentService:
             self._write_manifest(scope, dup)
             self._cleanup_quarantine(qdir, qref)
             return IngestResult(dup["document_id"], dup["status"], True, dup["title"], dup["source_kind"],
-                                dup.get("dataset_ids", []), [], dup.get("supersedes"))
+                                dup.get("dataset_ids", []), note, dup.get("supersedes"))
 
         kind = sniff_kind(data, filename)
         if kind not in ALLOWED_KINDS:
@@ -242,7 +258,7 @@ class DocumentService:
         m["status"] = "needs_review" if parsed.needs_review and not parsed.segments and not m["dataset_ids"] else "parsed"
 
         # Versionserkennung: gleiche Datei (normalisierter Name) => neue Version ersetzt alte im Katalog
-        prev = self._previous_version(scope, filename, doc_id, kind) if replaces is None else self.manifest(scope, replaces) if replaces else None
+        prev = self._previous_version(scope, filename, doc_id, kind, m["dataset_ids"]) if replaces is None else self.manifest(scope, replaces) if replaces else None
         if prev:
             m["supersedes"] = prev["document_id"]
             prev["superseded_by"] = doc_id
@@ -252,7 +268,7 @@ class DocumentService:
         self._write_manifest(scope, m)
         if prev:
             from ..services.radar import record_document_change
-            record_document_change(self.app, scope, prev, m)
+            record_document_change(self.app, scope, prev, m, ordered=own)
             self.app.learning.mark_stale(scope, prev["document_id"], doc_id)
 
         # Suchindex über Outbox (idempotent, Indexfehler zerstört nichts)
@@ -271,7 +287,6 @@ class DocumentService:
             self.app.outbox.process()
         self._write_manifest(scope, m)
         # Knowledge-Kompilierung im Hintergrund (LLM, sequenziell)
-        own = (meta.get("source") or {}).get("channel") in OWN_CHANNELS
         if parsed.segments and kind not in ("csv",) and not own:
             self.app.ledger.add("compile_document", {"document_id": doc_id}, scope=scope, priority=7,
                                 dedupe_key=f"compile:{scope}:{doc_id}:{PIPELINE_VERSION}")
@@ -363,13 +378,45 @@ class DocumentService:
         r = self.app.executor.run("knowledge.publish", {"meta": meta, "sections": sections}, scope=scope, role="system")
         return kid if r.ok else None
 
-    def _previous_version(self, scope: str, filename: str, doc_id: str, kind: str) -> dict | None:
+    def _previous_version(self, scope: str, filename: str, doc_id: str, kind: str, datasets: list[str] = ()) -> dict | None:
         nn = norm_name(filename)
         if len(nn) < 4:
             return None
         cands = [x for x in self.list(scope) if x["document_id"] != doc_id and x.get("source_kind") == kind
-                 and norm_name(x.get("filename", "")) == nn]
+                 and norm_name(x.get("filename", "")) == nn and self._same_thing(scope, x, doc_id, filename, datasets)]
         return max(cands, key=lambda x: int(x["document_id"][1:])) if cands else None
+
+    def _same_thing(self, scope: str, old: dict, doc_id: str, filename: str, datasets: list[str]) -> bool:
+        """Neue Fassung oder etwas anderes mit gleichem Namen? „Rechnung.pdf“ von zwei Firmen und Kontoauszüge zweier Monate heißen fast gleich,
+        eine verdeckte die andere. Im Zweifel nebeneinander stehen lassen: Doppelt ist harmlos, verschwunden nicht."""
+        dated = Path(old.get("filename", "")).stem.lower() != Path(filename).stem.lower()
+
+        def words(d: str) -> tuple[set, set]:
+            t = {w.strip(".,:/-") for w in re.findall(r"[\w.,:/-]+", "\n".join(s["text"] for s in self.segments(scope, d)).lower())}
+            return {w for w in t if len(w) > 2 and not re.search(r"\d", w)}, {w for w in t if re.search(r"\d", w)}  # „120,50“ und „01.02.2026“ am Stück
+
+        def share(a: set, b: set) -> float:  # wie viel vom Alten im Neuen wieder vorkommt
+            return len(a & b) / len(a) if a else 1.0
+        (w1, n1), (w2, n2) = words(old["document_id"]), words(doc_id)
+        if old.get("dataset_ids") and datasets:
+            t1, t2 = ([self.app.tables.get(scope, d) for d in ids] for ids in (old["dataset_ids"], datasets))
+            cols = [{str(c["label"]).lower() for t in ts if t for c in t.columns} for ts in (t1, t2)]
+            if share(*cols) < 0.6:
+                return False
+            if not dated:
+                return True
+            rows = []
+            for ts in (t1, t2):
+                got = set()
+                for t in ts:
+                    if t:
+                        got |= {tuple(str(v) for k, v in r.items() if k != "_row") for r in
+                                self.app.tables.query(scope, [t.dataset_id], f'SELECT * FROM "{t.sql_table}" LIMIT 500')["rows"]}
+                rows.append(got)
+            return share(*rows) >= 0.5  # fortgeschriebene Liste, kein neuer Monat
+        if not w1 or not w2:
+            return False
+        return share(w1, w2) >= (0.8 if dated else 0.5) and (len(n1) < 5 or share(n1, n2) >= (0.8 if dated else 0.5))
 
     @staticmethod
     def _cleanup_quarantine(qdir: Path, qref: str) -> None:

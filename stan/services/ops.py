@@ -92,19 +92,20 @@ def _reminder_cancel(app, a, scope):
 
 
 def register_reminders(ex) -> None:
+    from .reminders import RECUR
     ex.register(Operation("reminder.create", {
         "type": "object", "additionalProperties": False, "required": ["text"],
         "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 500},
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
                        "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
-                       "recur": {"enum": ["daily", "weekdays", "weekly", "monthly"]}}},
+                       "recur": {"enum": RECUR}}},
         _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"]))
     ex.register(Operation("reminder.change", {
         "type": "object", "additionalProperties": False, "required": ["id"], "minProperties": 2,
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
-                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", "daily", "weekdays", "weekly", "monthly"]}}},
+                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", *RECUR]}}},
         _reminder_change, roles={"owner", "runtime"}, side_effects=["Erinnerung ändern"]))
     ex.register(Operation("reminder.cancel", {
         "type": "object", "additionalProperties": False, "required": ["id"],
