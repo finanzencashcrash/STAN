@@ -50,6 +50,22 @@ def background_slot(slots: int) -> int:
     return max(0, slots - 1)
 
 
+def cut_at_quote(text: str) -> bool:
+    """„Zitat" mit geradem Anführungszeichen beendet einen JSON-Text vorzeitig: Nach dem letzten „ kommt kein Schlusszeichen = abgeschnitten."""
+    i = text.rfind("„")
+    return i >= 0 and not re.search("[“”\"«»]", text[i:])
+
+
+def _cut_texts(d) -> list[str]:
+    if isinstance(d, str):
+        return [d] if cut_at_quote(d) else []
+    return [x for v in (d.values() if isinstance(d, dict) else d if isinstance(d, list) else ()) for x in _cut_texts(v)]
+
+
+CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein gerades Anführungszeichen beendet den Text. Gib alles noch einmal vollständig aus "
+       "und schließ jedes „ mit “.")
+
+
 class LLMBadOutput(LLMError):
     """Das Modell hat geantwortet, aber unbrauchbar (abgeschnitten, kein JSON): Ein zweiter, kürzerer Versuch lohnt sich."""
 
@@ -296,7 +312,19 @@ class LLMClient:
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
              priority: str = "interactive", wait_s: float | None = None) -> dict:
-        """Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten)."""
+        """Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten).
+        Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
+        before = None
+        for n in range(3):
+            d = self._json(messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}], schema, slot=slot,
+                           max_tokens=max_tokens, priority=priority, wait_s=wait_s)
+            cut = _cut_texts(d)
+            if not cut or cut == before:  # zweimal genau so geschrieben: dann ist es so gemeint
+                break
+            before = cut
+        return d
+
+    def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None) -> dict:
         comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority,
                          wait_s=wait_s)
         text = comp.text.strip()

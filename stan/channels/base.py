@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cached_property
 
+from ..util import phone
+
 log = logging.getLogger("stan.channels")
 
 # Befehle und Freigabecodes werden nie mit anderen Nachrichten zusammengefasst
@@ -142,6 +144,11 @@ class ChannelHub:
                 log.info("%d wartende Sendungen gehen jetzt in den Chat, aus dem der Owner schreibt", n)
         except Exception as exc:  # die Nachricht selbst geht vor
             log.warning("Chat des Owners nicht gemerkt: %s", exc)
+
+    def is_owner(self, number: str) -> bool:
+        cfg, wa = self.app.cfg.whatsapp, self.get("whatsapp")
+        own = [*cfg.owner_numbers, wa.self_phone() if cfg.self_chat and hasattr(wa, "self_phone") else "", (self.owner_address() or "").split("@")[0].split(":")[0]]
+        return phone(number) in {phone(x) for x in own if x}
 
     def owner_address(self) -> str | None:
         cfg, wa = self.app.cfg.whatsapp, self.get("whatsapp")

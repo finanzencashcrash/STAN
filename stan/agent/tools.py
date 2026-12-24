@@ -20,7 +20,7 @@ from ..services.learn import SOURCES as SKILL_SOURCES
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
-from ..util import clip, first
+from ..util import MAIL, clip, first, mail_in, phone, phone_in
 
 
 @dataclass
@@ -48,6 +48,10 @@ class TurnContext:
     ordered: bool = False
     # Gespräch und bisherige Ergebnisse: Belegstelle für Angaben, die das Modell macht
     seen: str = ""
+    # Davon nur, was wirklich gelesen wurde oder vom Owner kommt. Eigene Eingaben, Notizen und Fehlermeldungen belegen keine Adresse
+    proof: str = ""
+    # Adressen, die das Modell nannte, ohne dass sie irgendwo stehen
+    unproven: list[str] = field(default_factory=list)
     # Kann in diesem Ablauf mit read_more weitergelesen werden?
     can_continue: bool = True
     # Ohne Gespräch (Prüfung, Liste) sind nur Ergebnisse dieses Laufs lesbar: Privates aus dem Chat soll nicht in einen Lauf mit Webzugriff geraten
@@ -415,9 +419,14 @@ def t_doc_meta(ctx, a):
 
 
 def t_send(ctx, a):
-    if ctx.seen and a["to"][-8:] not in re.sub(r"[\s/()+.-]", "", ctx.seen):
-        return _fmt({"status": "nicht ausgeführt", "grund": f"Die Nummer {a['to']} steht nirgends. Den Owner nach der Nummer fragen."})
-    return _exec(ctx, "message.send", {"channel": "whatsapp", "to": a["to"], "text": a["text"]})
+    from ..channels.ops import contact_of
+    to = phone(a["to"])
+    if ctx.app.channels.is_owner(to):
+        return _fmt({"status": "nicht ausgeführt", "grund": "Das ist der Owner selbst. Was er wissen soll, gehört in deine Antwort oder den Bericht, das kommt von allein bei ihm an."})
+    if not (contact_of(ctx.app, to) or phone_in(ctx.proof or ctx.seen, to)):
+        return _fmt({"status": "nicht ausgeführt", "grund": f"Die Nummer mit …{to[-4:]} steht nirgends. In den Kontakten nachsehen (memory contacts) oder den Owner fragen. "
+                     "Geht die Nachricht an den Owner selbst: nicht senden, sie gehört in deine Antwort oder den Bericht."})
+    return _exec(ctx, "message.send", {"channel": "whatsapp", "to": to, "text": a["text"]})
 
 
 def t_identity(ctx, a):
@@ -483,8 +492,26 @@ def t_mail_read(ctx, a):
 
 def _unseen_addresses(ctx, value: str) -> list[str]:
     """Adressen, die weder im Gespräch noch in Ergebnissen oder auf der Merkliste vorkommen – also erfunden sind."""
-    seen = ctx.seen.lower()
-    return [x for x in re.findall(r"[\w.+-]+@[\w.-]+\w", value.lower()) if x not in seen] if seen else []
+    seen = ctx.proof or ctx.seen
+    new = [x for x in dict.fromkeys(MAIL.findall(value.lower())) if not mail_in(seen, x)] if seen else []
+    ctx.unproven += [x for x in new if x not in ctx.unproven]
+    return new
+
+
+NUMBER = re.compile(r"(?<!\d)(?:(?:\+|00)[1-9]|01[567]\d)[\d \t/().-]{6,}\d(?!\d)|(?<![\d.,/-])\d{10,14}(?!\d)")
+
+
+def masked(addresses: list[str]) -> str:
+    """Erkennbar, aber nicht vollständig: Eine Ablehnung darf nicht selbst zur Belegstelle werden."""
+    return ", ".join(f"{x[:2]}…{x[x.index('@'):]}" for x in addresses)
+
+
+def invented(ctx, text: str) -> str:
+    """Hinweis, wenn das Modell einem Ablauf eine Adresse mitgibt, die nirgends steht."""
+    new = masked(_unseen_addresses(ctx, text or ""))
+    if seen := ctx.proof or ctx.seen:
+        new = ", ".join([*filter(None, [new]), *(f"Nummer …{phone(x)[-4:]}" for x in dict.fromkeys(NUMBER.findall(text or "")) if not phone_in(seen, x))])
+    return f"Diese Adresse steht nirgends: {new}. Ohne sie noch einmal, oder erst nachsehen (Anzeige, Impressum, mail_search)." if new else ""
 
 
 def t_mail_draft(ctx, a):
@@ -501,7 +528,7 @@ def t_mail_draft(ctx, a):
             notes.append(f"„{a.pop(k)}“ ist keine Mailadresse. In den Kontakten/Mails nachsehen (mail_search) oder den Owner fragen.")
         elif a.get(k) and (new := _unseen_addresses(ctx, a[k])):  # geratene Adresse: Post ginge an Fremde
             a.pop(k)
-            notes.append(f"{', '.join(new)} steht nirgends, {'Empfänger' if k == 'to' else 'Cc'} deshalb nicht eingetragen. Adresse suchen (mail_search) oder den Owner fragen.")
+            notes.append(f"{masked(new)} steht nirgends, {'Empfänger' if k == 'to' else 'Cc'} deshalb nicht eingetragen. Adresse suchen (mail_search) oder den Owner fragen.")
     note = " ".join(notes)
     r = json.loads(_exec(ctx, "mail.draft", a))
     if r.get("status") == "erledigt":
@@ -731,6 +758,10 @@ def t_project_write(ctx, a):
 def t_save_contact(ctx, a):
     if a.pop("entfernen", False):
         return _exec(ctx, "contact.upsert", {"contact_id": _slug(a["name"]), "data": {}, "entfernen": True})
+    if new := _unseen_addresses(ctx, str(a.get("email") or "")):
+        return _fmt({"status": "nicht ausgeführt", "grund": f"{masked(new)} steht nirgends. Nur Angaben speichern, die der Owner nennt oder die du gelesen hast."})
+    if (nr := str(a.get("telefon") or "")) and (ctx.proof or ctx.seen) and len(phone(nr)) >= 6 and not phone_in(ctx.proof or ctx.seen, nr):
+        return _fmt({"status": "nicht ausgeführt", "grund": f"Die Nummer mit …{phone(nr)[-4:]} steht nirgends. Nur Angaben speichern, die der Owner nennt oder die du gelesen hast."})
     return _exec(ctx, "contact.upsert", {"contact_id": _slug(a["name"]), "data": {k: "" if v == NOTHING else v for k, v in a.items() if v}})
 
 
@@ -833,6 +864,8 @@ def t_skill_run(ctx, a):
     if sk.get("kind") == "anleitung":  # keine Schrittkette: das Modell arbeitet selbst danach
         return _guide(ctx, sk, a)
     given = (a.get("input") or "").strip()
+    if why := invented(ctx, given):
+        return _fmt({"fehler": why})
     if len(given) < 200 and "http" not in given:
         long_text = ctx.message if len(ctx.message or "") > 300 or "http" in (ctx.message or "") else _last_long(ctx)
         if long_text:
@@ -1003,7 +1036,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "alias": {"type": "string", "minLength": 2},
              "title": {"type": "string", "minLength": 2}}}, t_doc_meta),
-    Tool("send_message", "WhatsApp an eine dritte Person senden (braucht Owner-Freigabe).",
+    Tool("send_message", "WhatsApp an eine andere Person senden (braucht Owner-Freigabe). Nie an den Owner: Deine Antwort oder der Bericht kommt von allein bei ihm an.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["to", "text"], "properties": {
              "to": {"type": "string", "pattern": r"^\d{6,16}$"}, "text": S}}, t_send, owner_only=True),
     Tool("propose_identity", "Änderung am Profil vorschlagen (braucht Owner-Freigabe).",
@@ -1614,7 +1647,7 @@ def t_keep_working(ctx, a):
         ctx.record("keep_working", "erledigt", text=f"ergänzt: {a['auftrag']}")
         return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab dem nächsten Schritt."})
     said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
-    job.start(app, said, ctx.conv, kept=sorted(ctx.kept), private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
+    job.start(app, said, ctx.conv, kept=sorted(ctx.kept), words=ctx.message, proof=ctx.proof, private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
               foreign=not direct(ctx))
     ctx.record("keep_working", "gestartet", text=a["auftrag"])
     return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})

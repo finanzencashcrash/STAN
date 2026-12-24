@@ -308,6 +308,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
               conv=None, heartbeat=None, state: dict | None = None, save=None) -> dict:
     """Skill Schritt für Schritt ausführen. Liefert Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern.
     state + save: Stand nach jedem Schritt festhalten. Mit demselben state geht es nach einem Neustart oder belegtem Modell dort weiter."""
+    from ..agent.loop import proves
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.skills
@@ -329,7 +330,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     system = SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {now.day}. {MONTHS[now.month - 1]} {now.year}"
     from ..agent.broker import facts_block, profile_block
     facts = facts_block(app) if scope == "owner" else ""
-    if scope == "owner" and (who := profile_block(app.memory.identity())):
+    who = profile_block(app.memory.identity()) if scope == "owner" else ""
+    if who:
         system += f"\n\n{who}"
     if facts:  # Vorlieben und Korrekturen gelten auch hier
         system += f"\n\n{facts}\nBeachte davon, was diesen Schritt betrifft."
@@ -398,7 +400,9 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                 ctx.call = again["call"] if again else new_id("schritt")
                 st_["laeuft"], st_["schritt"] = i, {"args": args, "call": ctx.call}
                 save()
+                ctx.proof = "\n".join([facts, who, st_["eingabe"], *(v for k, v in values.items() if k.startswith("D")), *(o["text"] for o in outputs if o["tool"] and proves(o["tool"], o["text"]))])
                 out = run_tool(ctx, st["tool"], args)
+                doubt += [x for x in ctx.unproven if x not in doubt]
                 try:
                     parsed = json.loads(out) if out.startswith("{") else {}
                 except ValueError:  # gekürztes Ergebnis: Inhalt trotzdem weiterreichen

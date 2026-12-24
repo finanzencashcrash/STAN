@@ -313,6 +313,10 @@ In **Word-Dateien von dir** ersetzt und ergänzt er einzelne Stellen, die Gestal
 Zellen; Formeln, Diagramme und Formate bleiben, und LibreOffice rechnet neu. PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
 Dateien, die er nicht selbst lesen kann (ZIP, Video, Programme), wirft er nicht weg: Sie liegen unter `~/Downloads/STAN`, und er arbeitet dort mit Befehlen weiter.
 
+**Empfänger**: Mailadressen und Nummern übernimmt STAN nur, wenn du sie genannt hast, sie in den Kontakten stehen oder er sie wirklich gelesen hat (Mail,
+Anzeige, Webseite, Dokument). Eigene Notizen und Vermutungen zählen nicht; dann bleibt der Empfänger leer und er sagt es. Die Freigabefrage nennt den Kontakt
+oder weist darauf hin, dass die Nummer zu keinem gehört. Dir selbst schreibt er nie über eine Freigabe, Antworten und Berichte kommen von allein.
+
 **Mail-Entwürfe**: STAN sieht alle Entwürfe in Gmail (`mail_drafts`), auch von dir angefangene, und ändert Text, Empfänger und Anhänge darin, ohne Formatierung,
 Verlauf oder deine eigenen Anhänge zu verlieren. `mail_mark` setzt gelesen, Stern, Labels und Archiv.
 

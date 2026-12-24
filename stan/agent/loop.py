@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Callable
 
-from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable
+from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote
 from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
 from ..ops.ledger import KINDS
@@ -755,6 +755,7 @@ class Agent:
                         result = json.dumps({"status": "nicht ausgeführt", "grund": NUMBERS_HINT.format(", ".join(odd[:8]))}, ensure_ascii=False)
                     else:
                         ctx.seen = f"{known}\n{seen_text(messages[1:])}"
+                        ctx.proof = f"{known}\n{broker.profile_block(app.memory.identity()) if conv.role == 'owner' else ''}\n{proof_text(messages[1:])}"
                         result = run_tool(ctx, action, args)
                     steps.append({"tool": action, "args": args, "result": result[:300]})
                     if ctx.final:  # fertiger Text (Fragebogen, Abfrage) geht unverändert raus
@@ -859,7 +860,7 @@ class Agent:
             log.info("Übergabe ohne eigene Notizen: %s", exc)
         done = broker.action_line([a for a in ctx.actions or []])
         job.start(self.app, (f"{goal}\n\n" if goal else "") + f"Wörtlich vom Owner: „{clip(r.text, 1500)}“", conv,
-                  notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {done}".strip(), kept=sorted(ctx.kept),
+                  notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {done}".strip(), kept=sorted(ctx.kept), words=r.text, proof=ctx.proof,
                   private=any(s.get("tool") in PRIVATE | {"read_more"} for s in steps), foreign=not direct(ctx))
         ctx.record("keep_working", "gestartet", text=goal or r.text)
         reply = self._finish(conv, r, ctx, ws, steps, "Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter und schicke dir das Ergebnis, "
@@ -981,6 +982,24 @@ def seen_text(messages: list[dict]) -> str:
     return "\n".join(m["content"] for m in messages if m["role"] != "assistant" or not m["content"].startswith("{"))
 
 
+def proves(name: str, out: str) -> bool:
+    """Belegt dieses Ergebnis eine Adresse? Nur was gelesen wurde, nicht was STAN selbst geschrieben hat und kein Fehler, der seine Eingabe wiederholt."""
+    return (name in READS or name in ("pc_shell", "research", "mail_attachment")) and '"fehler"' not in out[:200]
+
+
+def proof_text(messages: list[dict]) -> str:
+    """Wie seen_text, aber ohne alles, was nur wiederholt, was das Modell selbst geschrieben hat."""
+    out = []
+    for m in messages:
+        t = m["content"]
+        if m["role"] == "assistant" and t.startswith("{") or t.startswith(("Ungültiger Schritt", "Genau das hast du")):
+            continue
+        if t.startswith(RESULT_PREFIX) and not proves(t[len(RESULT_PREFIX):].split(" ", 1)[0], t.split("\n", 1)[-1]):
+            continue
+        out.append(t)
+    return "\n".join(out)
+
+
 def unwrap_answer(text: str) -> str:
     """Schreibt das Modell statt Text den Datensatz {"action":"answer","text":…}, nur den Text zeigen."""
     t = (text or "").strip()
@@ -997,8 +1016,7 @@ def unwrap_answer(text: str) -> str:
 
 
 def _cut_at_quote(text: str | None) -> bool:
-    """„Zitat" mit geradem Anführungszeichen beendet den JSON-Text vorzeitig: offenes „ = abgeschnitten."""
-    return bool(text) and text.count("„") > text.count("“") + text.count("”") + text.count('"')
+    return bool(text) and cut_at_quote(text)
 
 
 def fit_messages(messages: list[dict], budget_tokens: int) -> bool:

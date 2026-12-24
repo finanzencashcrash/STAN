@@ -17,6 +17,7 @@ from stan.documents import office, ooxml
 from stan.documents.make import make
 from stan.sandbox import add_document, b64
 from stan.services import job
+from stan.services.skills import run_skill
 from stan.services.worker import Worker
 
 needs_office = pytest.mark.skipif(not office.find(), reason="LibreOffice fehlt")
@@ -612,3 +613,80 @@ def test_a_whole_batch_of_letters_is_turned_into_pdfs_and_swapped_in(e):
         assert names == [f"Anschreiben Firma {n}.pdf", "Lebenslauf.docx"], names
         assert m["To"] == f"hr{n}@firma.example" and f"Unterlagen {n}" in str(m)
     assert len(e.wa.files) == 9  # alle fertigen PDFs kommen mit dem Bericht
+
+
+# ---------------- Empfänger: nur, was wirklich irgendwo steht ----------------
+def test_numbers_and_addresses_are_compared_as_a_whole():
+    from stan.util import mail_in, phone, phone_in
+    assert phone("0151 1234567") == phone("+49 (0)151 1234567") == phone("0049151/1234567") == "491511234567"
+    for text in ("Tel. 0151 123 45 67", "+49 151 1234567", "49151-1234567", "24114 Kiel, 0151/1234567, Fax 2"):
+        assert phone_in(text, "491511234567"), text
+    for text in ("0151 12345678", "4711 0151123456", "Nr. 1234567", "151 1234567 8", ""):
+        assert not phone_in(text, "491511234567"), text
+    assert mail_in("Bewerbung an job(at)firma.de", "job@firma.de") and mail_in("<Job@Firma.de>", "job@firma.de")
+    assert not mail_in("nicht-job@firma.de", "job@firma.de") and not mail_in("job@firma.de.example", "job@firma.de")
+
+
+def in_job(e, goal, *steps, **more):
+    e.app.llm.steps = [*steps, *[{"action": "fertig", "text": "Bericht: alles erledigt.", "offen": []}] * 2]
+    job.start(e.app, goal, None, **more)
+    for _ in range(4):
+        if got := e.app.ledger.acquire("t", kinds=["job"], lease_s=600):
+            Worker(e.app).run_task(*got)
+    return str(e.app.llm.calls[-1][1])
+
+
+def test_an_invented_number_stays_invented_however_often_it_is_tried(e):
+    def send(text, to="942844700014"):
+        return {"action": "send_message", "args": {"to": to, "text": text}}
+    said = in_job(e, "Überarbeite die Entwürfe und schick mir am Ende eine Übersicht", send("Fertig."), send("Alles fertig."), send("Alle fünf sind fertig."),
+                  {"action": "weiter", "ergebnisse": "Übersicht geht an 942844700014", "offen": "senden"}, send("Übersicht"))
+    assert not e.app.approvals.pending() and said.count("steht nirgends") >= 1 and "Bericht: alles erledigt." in e.wa.texts[-1]
+    # auch nicht, wenn das Modell die Nummer selbst in den Auftrag schreibt oder als Kontakt anlegt
+    in_job(e, "Schick die Übersicht an 942844700014", {"action": "save_contact", "args": {"name": "Ich", "telefon": "942844700014"}}, send("x"), words="Schick mir eine Übersicht")
+    assert not e.app.approvals.pending() and "942844700014" not in run_tool(ctx(e), "memory", {"what": "contacts"})
+    # der Owner selbst bekommt den Bericht von allein
+    assert "Owner selbst" in run_tool(ctx(e, seen="0170 0000001"), "send_message", {"to": "491700000001", "text": "Hallo"})
+    # echte Nummern gehen, und die Frage sagt, wer es ist
+    in_job(e, "Schreib 0151 1234567, dass ich später komme", send("Ich komme später", "01511234567"))
+    a = e.app.approvals.pending()[0]
+    assert "+491511234567 (keiner deiner Kontakte" in a.preview
+    e.app.approvals.decide(a.approval_id, approve=False, actor_id="o", channel="whatsapp_owner")
+    run_tool(ctx(e, seen="0151 1234567"), "save_contact", {"name": "Anna Berg", "telefon": "0151 1234567"})
+    call(ctx(e, seen="Sag Anna Bescheid"), "send_message", to="491511234567", text="Hi")
+    assert e.app.approvals.pending()[0].summary == "WhatsApp an Anna Berg senden"
+
+
+def test_an_invented_mail_address_never_becomes_a_recipient(e):
+    def draft(n, to):
+        return {"action": "mail_draft", "args": {"to": to, "subject": f"Bewerbung {n}", "body": f"Guten Tag, anbei meine Unterlagen {n}."}}
+    in_job(e, "Leg Entwürfe an", draft(1, "job-kiel@firma.example"), draft(2, "job-kiel@firma.example"))
+    assert len(e.g.drafts) == 2 and not any(e.g.mail(d)["To"] for d in e.g.drafts)
+    # in einer Datei gelesen, eine Runde später benutzt: gilt weiter
+    d = add_document(e.app, "Anzeige.txt", "Bewerbung bitte an karriere(at)firma.example".encode(), "whatsapp")
+    in_job(e, "Leg einen Entwurf an", {"action": "read_document", "args": {"document_id": d}}, {"action": "weiter", "ergebnisse": "Anzeige gelesen", "offen": "Entwurf"},
+           draft(3, "karriere@firma.example"))
+    assert e.g.mail(list(e.g.drafts)[-1])["To"] == "karriere@firma.example"
+
+
+def test_a_workflow_checks_recipients_too(e):
+    e.app.skills.save({"name": "bewerben", "title": "Bewerben", "goal": "Entwurf anlegen", "input": "Anzeige", "steps": [
+        {"title": "Entwurf", "instruction": "Leg den Entwurf an.", "tool": "mail_draft", "uses": ["eingabe"]}]})
+    for text, to in (("Stelle in Kiel, Bewerbung online", None), ("Stelle in Kiel, Bewerbung an hr@firma.example", "hr@firma.example")):
+        e.app.llm.steps = [{"to": "hr@firma.example", "subject": f"Bewerbung {to}", "body": "Guten Tag, anbei meine Unterlagen."}]
+        res = run_skill(e.app, "owner", "bewerben", text)
+        assert not res["error"] and e.g.mail(list(e.g.drafts)[-1])["To"] == to
+        assert ("hr@firma.example" in res["doubt"]) == (to is None)
+
+
+def test_text_cut_off_at_a_straight_quote_is_written_again(monkeypatch):
+    from stan.config import LLMConfig
+    from stan.llm.client import Completion, LLMClient
+    c, seen = LLMClient(LLMConfig()), []
+    outs = ['{"text": "Betreff von „Prozessmanager", "n": 1}', '{"text": "Betreff von „Prozessmanager“ gekürzt.", "n": 1}']
+    monkeypatch.setattr(c, "chat", lambda m, **k: seen.append(m) or Completion(text=outs[min(len(seen), len(outs)) - 1]))
+    assert c.json([{"role": "user", "content": "x"}], {})["text"].endswith("gekürzt.") and "„Prozessmanager" in seen[1][-1]["content"]
+    seen.clear(); outs[:] = ['{"text": "Er sagte „so"}'] * 3
+    assert c.json([{"role": "user", "content": "x"}], {})["text"] == "Er sagte „so" and len(seen) == 2  # zweimal gleich: so gemeint
+    seen.clear(); outs[:] = ['{"text": "Er sagte „so“ und „so\\" fertig"}']
+    assert c.json([{"role": "user", "content": "x"}], {}) and len(seen) == 1

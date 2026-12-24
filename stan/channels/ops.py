@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..util import phone, read_yaml
+
+
+def contact_of(app, number: str) -> str | None:
+    """Name des gespeicherten Kontakts mit genau dieser Nummer."""
+    for p in sorted(app.layout.contacts.glob("*.yaml")):
+        d = read_yaml(p, {}) or {}
+        if d.get("telefon") and phone(d["telefon"]) == phone(number):
+            return d.get("name") or p.stem
+    return None
 
 
 def _describe(app, args, scope):
-    return (f"WhatsApp an {args['to']} senden",
-            f"Empfänger: +{args['to']}\nInhalt:\n{args['text']}")
+    who = contact_of(app, args["to"])
+    return (f"WhatsApp an {who or '+' + args['to']} senden",
+            f"Empfänger: {who + ', ' if who else ''}+{args['to']}{'' if who else ' (keiner deiner Kontakte, bitte die Nummer prüfen)'}\nInhalt:\n{args['text']}")
 
 
 def _send(app, args, scope):

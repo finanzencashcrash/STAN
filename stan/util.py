@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 import unicodedata
@@ -131,6 +132,39 @@ def clip(text: str, limit: int, note: str = "Auszug, nur hier gekürzt; das Orig
     """Kürzen, aber nie still: Sonst hält das Modell (oder der Owner) den Anfang für das Ganze."""
     text = text or ""
     return text if len(text) <= limit else f"{text[:limit]} …" + (f"[{note}]" if note else "")
+
+
+def phone(nr: str) -> str:
+    """Telefonnummer in einer Schreibweise: nur Ziffern mit Landesvorwahl (0157… und +49 (0)157… werden 49157…)."""
+    d = re.sub(r"\D", "", re.sub(r"\(0\)", "", str(nr or "")))
+    d = d[2:] if d.startswith("00") else "49" + d[1:] if d.startswith("0") else d
+    return "49" + d[3:] if d.startswith("490") else d
+
+
+def phone_in(text: str, nr: str) -> bool:
+    """Steht genau diese Nummer im Text, in irgendeiner üblichen Schreibweise? Teile oder aneinandergereihte andere Zahlen zählen nicht."""
+    n = phone(nr)
+    if len(n) < 6:
+        return False
+    forms = [n, "00" + n] + (["0" + n[2:], "490" + n[2:]] if n.startswith("49") else [])
+    return any(re.search(r"(?<!\d)" + r"[ \t\u00a0/().-]{0,3}".join(f) + r"(?!\d)", text or "") for f in forms)
+
+
+MAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE = re.compile(r"\+?\(?\d[\d \t\u00a0/().-]{5,}\d")
+WRITTEN_AT = re.compile(r"[\w.+-]+\s*[\[({]\s*(?:at|ät)\s*[\])}]\s*[\w.-]+(?:\s*[\[({]\s*(?:dot|punkt)\s*[\])}]\s*\w+)*", re.I)
+
+
+def addresses(text: str) -> list[str]:
+    """Mailadressen und Nummern aus einem Text, in der Schreibweise, in der sie dort stehen."""
+    return list(dict.fromkeys([*MAIL.findall(text or ""), *WRITTEN_AT.findall(text or ""), *PHONE.findall(text or "")]))
+
+
+def mail_in(text: str, address: str) -> bool:
+    """Steht genau diese Adresse im Text? Auch in der Schreibweise name(at)firma.de."""
+    t = re.sub(r"\s*[\[({]\s*(?:at|ät)\s*[\])}]\s*", "@", (text or "").lower())
+    t = re.sub(r"\s*[\[({]\s*(?:dot|punkt)\s*[\])}]\s*", ".", t)
+    return bool(re.search(r"(?<![\w.+-])" + re.escape(address.lower()) + r"(?![\w-]|\.\w)", t))
 
 
 def compact_ids(ids: list[str], keep: int = 4) -> str:
