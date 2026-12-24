@@ -1147,3 +1147,12 @@ def test_blocked_link_is_read_from_another_page(e):
     said = "\n".join(e.wa.texts)
     assert "Du planst Budgets" in seen[0] and len(seen) == 1
     assert "stattdessen: https://firma.example/stelle" in said and "1 von 2 erledigt" in said and "ließ sich nicht lesen" in said
+
+
+def test_short_ad_is_completed_from_the_employers_page(e):
+    e.net.jobs["10000-7-S"] = ("Trainee", "Hafen AG", "Kiel", "Kurzfassung.", "https://hafen.example/jobs/7")
+    e.net.pages["https://hafen.example/jobs/7"] = "<title>Trainee</title><p>" + "Du durchläufst Einkauf, Vertrieb und Controlling. " * 9 + "</p>"
+    link = "https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-7-S"
+    assert "Einkauf, Vertrieb" in e.app.web.page_text(link)["text"]
+    del e.net.pages["https://hafen.example/jobs/7"]
+    assert "Nur Kurzfassung" in e.app.web.page_text(link)["text"]

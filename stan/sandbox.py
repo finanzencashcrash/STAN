@@ -157,12 +157,13 @@ class FakeNet:
         """Stellen: refnr -> (Titel, Firma, Ort, Text)."""
         if "/jobdetails/" in path:
             j = self.jobs.get(base64.b64decode(path.rsplit("/", 1)[1]).decode())
-            return httpx.Response(200, json={"stellenangebotsTitel": j[0], "firma": j[1], "stellenangebotsBeschreibung": j[3],
+            return httpx.Response(200, json={"stellenangebotsTitel": j[0], "firma": j[1], "stellenangebotsBeschreibung": j[3], "externeURL": j[4] if len(j) > 4 else None,
                                              "stellenlokationen": [{"adresse": {"plz": "24114", "ort": j[2]}}]}) if j else httpx.Response(404)
         words = req.url.params.get("was", "").lower().split()
         hits = [(r, j) for r, j in self.jobs.items() if any(w in j[0].lower() for w in words)]
-        return httpx.Response(200, json={"maxErgebnisse": len(hits), "stellenangebote": [
-            {"refnr": r, "titel": j[0], "arbeitgeber": j[1], "arbeitsort": {"plz": "24114", "ort": j[2]}, "aktuelleVeroeffentlichungsdatum": "2026-12-20"}
+        return httpx.Response(200, json={"maxErgebnisse": len(hits), "ergebnisliste": [
+            {"referenznummer": r, "stellenangebotsTitel": j[0], "firma": j[1], "datumErsteVeroeffentlichung": "2026-12-20",
+             "stellenlokationen": [{"adresse": {"plz": "24114", "ort": j[2]}}]}
             for r, j in hits]})
 
     def _github(self, path: str, req) -> httpx.Response:

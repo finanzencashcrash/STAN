@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 
+import httpx
+
 from ..util import BERLIN, iso, utcnow
 
 NEWS_SCHEMA = """CREATE TABLE IF NOT EXISTS news_items (
@@ -181,13 +183,20 @@ class Web:
             p = p.get("adresse") or p
             places.append(" ".join(str(x) for x in (_pick(p, "strasse", "strasseHausnummer"), _pick(p, "plz"), _pick(p, "ort")) if x))
         extern = _pick(d, "externeUrl", "externeURL", "allianzpartnerUrl")
-        extern = None if "arbeitsagentur.de" in str(extern) else extern
+        extern = None if not extern or "arbeitsagentur.de" in extern else extern if "://" in extern else f"https://{extern}"
+        start = _pick(d, "eintrittsdatum") or (_pick(d, "eintrittszeitraum") or {}).get("von")
+        body = re.sub(r"<[^>]+>", " ", html.unescape(str(_pick(d, "stellenangebotsBeschreibung", "stellenbeschreibung") or ""))).strip()
+        if len(body) < 800 and extern and urllib.parse.urlsplit(extern).path.strip("/"):  # hier steht nur eine Kurzfassung
+            try:
+                full = self.page_text(extern, max_chars=200_000)["text"].strip()
+                body = f"{body}\n\nGanze Anzeige beim Anbieter:\n{full}" if len(full) > max(len(body), 200) else body
+            except (WebError, httpx.HTTPError):
+                body += "\n(Nur Kurzfassung, die Seite des Anbieters ließ sich nicht lesen.)"
         rows = [title, f"Firma: {_pick(d, 'firma', 'arbeitgeber') or 'nicht genannt'}", "Ort: " + "; ".join(dict.fromkeys(places)) if places else "",
-                f"Eintritt: {_pick(d, 'eintrittsdatum')}" if _pick(d, "eintrittsdatum") else "",
+                f"Eintritt: {start}" if start else "",
                 f"Vergütung: {_pick(d, 'verguetung')}" if _pick(d, "verguetung") else "",
                 f"Anzeige beim Anbieter: {extern}" if extern else "",
-                re.sub(r"<[^>]+>", " ", html.unescape(str(_pick(d, "stellenangebotsBeschreibung", "stellenbeschreibung") or ""))).strip()
-                or "(Die Bundesagentur hat hier keinen Anzeigentext, er steht nur beim Anbieter.)"]
+                body or "(Die Bundesagentur hat hier keinen Anzeigentext, er steht nur beim Anbieter.)"]
         return {"url": url, "titel": title[:200], "text": "\n".join(x for x in rows if x), "links": [{"text": "Anbieter", "url": extern}] if extern else []}
 
     # ---------------- Seiten lesen ----------------
