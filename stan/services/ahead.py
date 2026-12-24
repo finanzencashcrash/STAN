@@ -65,14 +65,17 @@ def judge_schema(parts: list[str], quotes: int) -> dict:
 def worth_it(app, talk: str, quotes: list[str], text: str) -> bool:
     """Zweiter, strenger Blick. Auch „ist schon geklärt“ braucht eine Fundstelle, sonst schweigt STAN aus Versehen."""
     from ..agent.broker import facts_block
+    from ..agent.numbers import new_words
     from .checks import _words, literal
     parts = pieces(text)
     if not parts:
         return False
     facts = facts_block(app)
+    odd = new_words(" ".join(parts), "\n".join(quotes))
+    check = f"\n\nDiese Wörter des Hinweises stehen in keinem Zitat, sieh dort genau hin: {', '.join(odd)}" if odd else ""
     material = "\n".join(f"<{k}>\n{v}\n</{k}>" for k, v in (("gespraech", talk), ("zitate", "\n".join(f"{i}. {q}" for i, q in enumerate(quotes, 1))), ("hinweis", text)))
     d = app.llm.json([{"role": "system", "content": JUDGE.format(owner=app.cfg.owner_name)},
-                      {"role": "user", "content": f"{facts}\n\n{material}"}],
+                      {"role": "user", "content": f"{facts}\n\n{material}{check}"}],
                      judge_schema(parts, len(quotes)), slot=max(0, app.cfg.llm.slots - 1), max_tokens=700, priority="background", wait_s=900)
     settled = literal(d["geklaert_durch"], _words(f"{facts}\n{talk}"))
     if settled or not all(p["zitate"] for p in d["stuecke"].values()) or d["nutzen"] in ("keiner", "gering"):
@@ -81,9 +84,16 @@ def worth_it(app, talk: str, quotes: list[str], text: str) -> bool:
     return True
 
 
-def recent_talk(app, limit: int = 30, chars: int = 6000) -> str:
-    newest = app.sessions.tail("owner", "owner", limit)
-    return "\n".join(f"{'Owner' if r['role'] == 'user' else 'STAN'}: {r['content'].strip()[:500]}" for r in newest)[-chars:]
+def recent_talk(app, limit: int = 30, chars: int = 6000) -> list[tuple[str, str]]:
+    """Die letzten Nachrichten als (Wer, Text), je eine Zeile."""
+    out: list[tuple[str, str]] = []
+    for r in reversed(app.sessions.tail("owner", "owner", limit)):
+        text = " ".join(r["content"].split())[:500]
+        if chars < len(text):
+            break
+        chars -= len(text)
+        out.insert(0, ("Owner" if r["role"] == "user" else "STAN", text))
+    return out
 
 
 def overview(app) -> str:
@@ -103,11 +113,14 @@ def think(app, heartbeat=None) -> str | None:
     """Ein Durchgang. Gibt die Nachricht an den Owner zurück oder None."""
     from ..agent.numbers import unsupported
     from .checks import run_check
-    talk = recent_talk(app)
+    lines = recent_talk(app)
+    talk = "\n".join(f"{who}: {text}" for who, text in lines)
+    base = overview(app)
     row = app.db.one("SELECT value FROM meta WHERE key='ahead_last'")
     last = json.loads(row["value"]) if row else {}
     res = run_check(app, {"title": "Mitdenken", "instruction": TASK, "last_ts": last.get("ts"), "last_result": last.get("text")},
-                    heartbeat=heartbeat, guide=f"{overview(app)}\n\n<gespraech>\n{talk}\n</gespraech>", tools=TOOLS, quotes=True)
+                    heartbeat=heartbeat, guide=f"{base}\n\n<gespraech>\n{talk}\n</gespraech>", tools=TOOLS, quotes=True,
+                    evidence="\n".join([base, *(text for who, text in lines if who == "Owner")]))
     if res["error"] or not res["relevant"] or not res["text"]:
         return None
     if len(res["quotes"]) < 2:  # verbinden heißt: mindestens zwei echte Fundstellen

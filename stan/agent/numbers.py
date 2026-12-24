@@ -34,3 +34,24 @@ def unsupported(text: str, seen: str, long_ints: bool = False) -> list[str]:
         if not any(abs(k * f - v) <= 0.5 * 10 ** -d + 1e-9 for v, d in _values(tok) for k in known for f in (1, 100)):
             out.append(tok)
     return out
+
+
+FORMAL = re.compile(r"[\wäöüß,;)–-][ \t]+(?:Sie|Ihnen|Ihr|Ihre[mnrs]?)\b")
+FORMAL_HINT = ("Darin steht „Sie/Ihnen/Ihr“. Ist damit der Owner gemeint, schreib ihn mit „du“ an und gib die ganze Antwort noch einmal, sonst "
+               "unverändert. Ist es ein Text an andere, bleibt die Anrede dort, wie sie ist: dann dieselbe Antwort noch einmal.")
+
+
+def formal(text: str) -> bool:
+    """Großes „Sie“ mitten im Satz, außerhalb von Zitaten: Anrede. Am Satzanfang ist es mehrdeutig und zählt nicht."""
+    return bool(FORMAL.search(re.sub(r"„[^“”\"]*[“”\"]", " ", text or "")))
+
+
+def new_words(text: str, known: str) -> list[str]:
+    """Hauptwörter und Namen aus text, für die es in known kein verwandtes Wort gibt (Klausur, wo nur von einem Treffen die Rede ist)."""
+    have = set(re.findall(r"[a-zäöüß]{4,}", known.lower()))
+    out = []
+    for m in re.finditer(r"(?<![.!?] )(?<!^)\b[A-ZÄÖÜ][a-zäöüß]{4,}", text):
+        w = m[0].lower()
+        if not any(w[:5] == h[:5] or w in h or (len(h) > 4 and h in w) for h in have):
+            out.append(m[0])
+    return list(dict.fromkeys(out))

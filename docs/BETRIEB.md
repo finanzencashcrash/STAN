@@ -615,6 +615,7 @@ wird ignoriert, falls sie noch in `stan.yaml` steht).
 Ruht das Gespräch zehn Minuten, liest STAN das Neue noch einmal durch und merkt sich, was dauerhaft gilt: Fakten,
 Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast. Veraltetes wird ersetzt.
 
+- Das Modell nimmt sich jede deiner Nachrichten einzeln vor und entscheidet, was davon bleibt. So geht in langen Gesprächen nichts unter.
 - Gelernt wird nur aus deinen eigenen Nachrichten. Zu jedem Eintrag muss das Modell ein wörtliches Zitat von dir
   liefern, das der Code nachprüft. Mails, Webseiten, Dokumente, lange eingefügte Texte und geteilte Kontakte zählen nicht.
 - Unter der nächsten Antwort steht einmal, was neu gemerkt wurde. Alles Gemerkte steht in `/aufgaben`; „vergiss N3“ löscht.
@@ -628,7 +629,8 @@ letzten Gespräch und sucht nach etwas, das dir sonst entgeht: ein Konflikt, ein
 einem Termin noch fehlt. Ein zweiter, strenger Blick entscheidet, ob es eine Nachricht wert ist. Meist kommt keine.
 
 - Der Lauf liest nur. Er sendet, löscht und ändert nichts, nutzt kein Web und bietet höchstens etwas an („ja“ genügt dann).
-- Jeder Hinweis braucht mindestens zwei Zitate aus Kalender, Mails oder Gespräch. Der Code prüft, dass es sie wirklich gibt. Kairos-Daten bleiben außen vor.
+- Jeder Hinweis braucht mindestens zwei Zitate aus Kalender, Mails oder Gespräch. Der Code prüft, dass es sie wirklich gibt.
+  Was STAN selbst einmal gesagt hat, zählt nicht als Beleg. Kairos-Daten bleiben außen vor.
 - Stört dich eine Art Hinweis, sag es ihm. Er merkt sich das. Zeit ändern oder abschalten:
   `agent: {think_ahead_hour: 18}` bzw. `agent: {think_ahead: false}`.
 

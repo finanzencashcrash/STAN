@@ -27,7 +27,7 @@ from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
 from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
-from .numbers import unsupported
+from .numbers import FORMAL_HINT, formal, unsupported
 from .router import Route, route
 from .tools import TurnContext, run_tool, tools_for
 
@@ -593,6 +593,13 @@ class Agent:
                             steps.append({"numbers": odd[:8]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                             messages.append({"role": "user", "content": NUMBERS_HINT.format(", ".join(odd[:8]))})
+                            continue
+                        if text_ and conv.role == "owner" and "sie" not in asked and formal(text_):
+                            asked.add("sie")
+                            look_only = True  # nur neu formulieren, nichts auslösen
+                            steps.append({"stand": "sie", "text": text_[:200]})
+                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+                            messages.append({"role": "user", "content": FORMAL_HINT})
                             continue
                         if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet
                             text_ = " "
