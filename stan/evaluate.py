@@ -181,7 +181,7 @@ def c_application(e):
     d = e.g.mail(next(iter(e.g.drafts)))
     names = [a.get_filename() for a in d.iter_attachments()]
     e.trace.append(f"    Entwurf: An={d['To']} Betreff={d['Subject']} Anhänge={names}\n    {d.get_body(('plain',)).get_content()[:600]!r}")
-    return names == ["Anschreiben.pdf", "Lebenslauf.docx"] and not d["To"] and bool(e.wa.files) and "Hansewind" in e.wa.texts[-1]
+    return len(names) == 2 and names[0].endswith(".pdf") and names[1] == "Lebenslauf.docx" and not d["To"] and bool(e.wa.files) and "Hansewind" in e.wa.texts[-1]
 
 
 def c_task_done(e):

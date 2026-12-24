@@ -31,9 +31,9 @@ def find() -> str | None:
     return shutil.which("soffice") or shutil.which("libreoffice") or next((p for p in ("/snap/bin/libreoffice", "/opt/libreoffice/program/soffice") if Path(p).exists()), None)
 
 
-def convert(data: bytes, ext: str, timeout_s: int = 180) -> tuple[bytes, str]:
+def convert(data: bytes, ext: str, to: str | None = None, timeout_s: int = 180) -> tuple[bytes, str]:
     """(Inhalt, neue Endung). Wirft OSError, wenn es nicht geht."""
-    exe, to = find(), TARGET[ext]
+    exe, to = find(), to or TARGET[ext]
     if not exe:
         raise OSError("LibreOffice ist nicht installiert")
     snap = "/snap/" in exe

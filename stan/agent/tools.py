@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from ..calc import finance
 from ..services.learn import SOURCES as SKILL_SOURCES
-from ..services.skills import SKILL_TOOLS
+from ..services.skills import BIND_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
 from ..util import clip
 
@@ -50,6 +50,8 @@ class TurnContext:
     kept: set[str] = field(default_factory=set)
     # Kann hier jemand eine Freigabe erteilen? Wiederkehrende Prüfungen sehen nur nach
     can_ask: bool = True
+    # Jede hier erstellte Datei ist etwas Eigenes, auch bei gleichem Namen (Ablauf für mehrere Einträge)
+    separate: bool = False
     # Gesprochen statt getippt: Auch ein langer Text ist dann von ihm selbst und nicht eingefügt
     spoken: bool = False
 
@@ -269,12 +271,21 @@ def _attach(ctx, document_id: str) -> str:
     return name
 
 
+def _old_copies(ctx, r: dict) -> str:
+    """Entwürfe, an denen noch die alte Fassung hängt."""
+    old = r["ergebnis"].get("ersetzt")
+    drafts = ctx.app.google.drafts_with(old) if old else []
+    return f" An {', '.join(drafts)} hängt noch die alte Fassung {old}: mail_draft mit draft und attachments tauscht sie aus." if drafts else ""
+
+
 def t_create_file(ctx, a):
-    out = _exec(ctx, "document.create", {k: a[k] for k in ("filename", "format", "content")})
+    out = _exec(ctx, "document.create", {k: a[k] for k in ("filename", "format", "content", "aus", "vorlage", "aussehen") if a.get(k) not in (None, "", "D0")} | ({"eigenes": True} if ctx.separate else {}))
     r = json.loads(out)
     if r.get("status") == "erledigt":
         name = _attach(ctx, r["ergebnis"]["document_id"])
         r["hinweis"] = f"{name} geht automatisch mit deiner Antwort an den Owner. Damit ist die Datei fertig zugestellt."
+        if old := r["ergebnis"].get("ersetzt"):
+            r["hinweis"] += f" Gleicher Name wie {old} und gilt deshalb als neue Fassung davon. Ist es etwas Eigenes: beide mit verschiedenen Namen anlegen." + _old_copies(ctx, r)
     return _fmt(r)
 
 
@@ -287,7 +298,7 @@ def t_edit_document(ctx, a):
         name = _attach(ctx, new)
         if name in old:  # in derselben Antwort mehrfach geändert: nur den letzten Stand schicken
             ctx.files = [f for f in ctx.files[:-1] if f[0] != name] + ctx.files[-1:]
-        r["hinweis"] = f"Geändert, der neue Stand hat die Kennung {new} (vorher {a['document_id']}) und geht automatisch an den Owner."
+        r["hinweis"] = f"Geändert, der neue Stand hat die Kennung {new} (vorher {a['document_id']}) und geht automatisch an den Owner." + _old_copies(ctx, r)
     return _fmt(r)
 
 
@@ -449,7 +460,9 @@ def t_mail_draft(ctx, a):
     r = json.loads(_exec(ctx, "mail.draft", a))
     if r.get("status") == "erledigt":
         d = r["ergebnis"]
-        ctx.drafts = {**(ctx.drafts or {}), d["entwurf"]: (d["an"], d["betreff"], a["body"])}
+        ctx.drafts = {**(ctx.drafts or {}), d["entwurf"]: (d["an"], d["betreff"], a.get("body") or "(Text unverändert)")}
+        if raw := [n for n in d.get("anhänge") or [] if n.lower().endswith(".md")]:
+            note += f" Achtung: {', '.join(raw)} ist eine Rohfassung (md), Empfänger können sie meist nicht öffnen. Als pdf anlegen (create_file mit aus) und den Anhang tauschen (mail_draft mit draft={d['entwurf']} und attachments)."
         r["hinweis"] = f"{note} Der Entwurf steht automatisch unter deiner Antwort; den Text nicht wiederholen.".strip()
     return _fmt(r)
 
@@ -877,11 +890,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": _fact_ids(c)}}}, t_forget, owner_only=True),
     Tool("create_file", "Datei erstellen und dem Owner schicken: Brief, Bericht, Liste, Tabelle. content = Markdown "
-         "(# Überschrift, **fett**, Listen, | Tabelle |); pdf, wenn er es nur lesen soll (am Handy geht md nicht auf), docx zum Bearbeiten; xlsx/csv brauchen eine Tabelle. Summen und Schnitte vorher mit calc oder table_query rechnen.",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format", "content"], "properties": {
+         "(# Überschrift, **fett**, Listen, | Tabelle |). format: pdf für alles, was jemand liest oder bekommt (Brief, Bewerbung, Bericht), docx zum Bearbeiten, xlsx/csv für Tabellen, md/txt nur auf Wunsch. "
+         "aus = D… statt content: vorhandenes Dokument umwandeln, ohne den Text abzuschreiben. vorlage = D…, dessen Gestaltung gelten soll; aussehen = eigene Gestaltung als CSS "
+         "(@page margin, body, p, h1, .erster = Block ganz oben, .datum, .betreff). Summen und Schnitte vorher mit calc oder table_query rechnen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"enum": ["pdf", "docx", "xlsx", "csv", "md", "txt"]},
-             "content": {"type": "string", "minLength": 1, "maxLength": 12000}}}, t_create_file, owner_only=True, arg_tokens=2600),
+             "content": {"type": "string", "minLength": 1, "maxLength": 12000}, "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
+             "aussehen": {"type": "string", "maxLength": 1500}}}, t_create_file, owner_only=True, arg_tokens=2600),
     Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, und jede Textdatei (md, txt, csv). ersetzen = Textstellen wörtlich (alt) durch neue, "
          "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
@@ -947,8 +963,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "mit_verlauf": {"type": "boolean"}, "links": {"type": "boolean"}}}, t_mail_read, owner_only=True),
     Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet; ein Text nur für den Chat braucht keinen). Antwort: reply_to=M…, neue Mail: to+subject. "
-         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen vorhandenen Entwurf (body komplett neu).",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["body"], "properties": {
+         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen vorhandenen Entwurf: nur angeben, was sich ändert (body dann komplett, attachments ersetzt alle).",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "reply_to": {"enum": _handles(c, "mail")}, "to": {"type": "string"}, "cc": {"type": "string"},
              "subject": {"type": "string"}, "body": {"type": "string", "minLength": 1}, "draft": {"enum": _handles(c, "draft")},
              "attachments": {"type": "array", "maxItems": 6, "items": {"enum": _doc_ids(c)}}}}, t_mail_draft, owner_only=True),
@@ -1081,7 +1097,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
                        "eingabe/schrittN (z. B. body=schritt3, attachments=schritt6,D3). show=true: Ergebnis dem Owner zeigen. Lange Vorlagen (Workflow, Humanizer, Lebenslauf) NICHT "
                        "abschreiben, sondern als Dokument in documents + uses angeben.",
          _skill_def_schema, t_skill_save, owner_only=True, arg_tokens=2600),
-    Tool("skill_edit_step", "Einen Schritt eines Skills ändern, einfügen (action=insert) oder löschen (action=delete).",
+    Tool("skill_edit_step", "Einen Schritt eines Ablaufs ändern, einfügen (action=insert) oder löschen (action=delete); vorher mit skill_show ansehen. uses/bind wie bei skill_save, "
+         "bind auch fest (format \"=pdf\") oder auf ein Dokument (vorlage \"D9\"). Nicht Genanntes bleibt.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name", "step"], "properties": {
              "name": {"enum": _skill_names(c)}, "step": {"type": "integer", "minimum": 1, "maximum": 9},
              "action": {"enum": ["replace", "insert", "delete"]}, "title": {"type": "string", "maxLength": 80},
@@ -1089,8 +1106,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "tool": {"enum": SKILL_TOOLS + [""]},
              "uses": {"type": "array", "maxItems": 6, "items": {"type": "string",
                                                                 "pattern": r"^(eingabe|schritt[1-9]|D\d{1,6})$"}},
-             "bind": {"type": "object", "additionalProperties": {"type": "string",
-                                                                 "pattern": r"^(eingabe|schritt[1-9])$"}}}},
+             "show": {"type": "boolean"}, "bind": {"type": "object", "additionalProperties": {"type": "string", "pattern": BIND_RE}}}},
          t_skill_edit_step, owner_only=True, arg_tokens=1200),
     Tool("skill_run", "Ablauf im Hintergrund ausführen, wenn der Owner genau dessen Ergebnis will (nicht bei Fragen dazu). input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
          "documents = mitgeschickte Dateien.",
@@ -1507,7 +1523,7 @@ def t_keep_working(ctx, a):
     if a.get("zu") in running:
         job.add_remark(app, running[a["zu"]].task_id, a["auftrag"])
         ctx.record("keep_working", "erledigt", text=f"ergänzt: {a['auftrag']}")
-        return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab der nächsten Runde."})
+        return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab dem nächsten Schritt."})
     said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
     job.start(app, said, ctx.conv, kept=sorted(ctx.kept), private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
               foreign=not direct(ctx))

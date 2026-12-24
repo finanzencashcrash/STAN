@@ -292,10 +292,19 @@ läuft im Hintergrund in Runden weiter, bis es fertig ist. Jede Runde beginnt mi
 der bisherigen Runden und eine Liste der schon erledigten Aufrufe. Du bekommst eine Nachricht am Ende, mit Datei und Push, keine
 Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit, Schritten oder Platz scheitert oder er nach echter Arbeit nur noch
 ankündigt. Abschalten: `agent.finish_jobs: false`.
-- „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab der nächsten Runde.
+- „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab dem nächsten Schritt.
 - Grenzen: höchstens 40 Runden oder 5 Stunden; zwei Runden ohne neuen Schritt beenden den Auftrag. Fehlt etwas, steht es unter „Offen geblieben“.
+- Gespeicherte Abläufe und Anleitungen nutzt er auch dabei: Für jede Stelle läuft zum Beispiel der Bewerbungsablauf mit, so wie du ihn eingerichtet hast.
+  Wird er mittendrin unterbrochen, geht es im selben Schritt weiter.
 - Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht, fragt er mit dem Bericht an und macht nach dem „ja“ weiter (siehe „Freigaben und Sicherheit“). Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
   Links aus Ergebnissen und Seiten von Portalen, die du im Auftrag nennst.
+
+**Dateien erstellen** (`create_file`): Was jemand liest oder bekommt, wird ein PDF, zum Bearbeiten Word, Tabellen als Excel; md nur auf Wunsch.
+- „Mach daraus ein PDF“ wandelt ein vorhandenes Dokument um, ohne den Text neu zu schreiben.
+- „Nimm D9 als Vorlage“: STAN misst Seitenränder, Schriftart, Größe, Zeilenabstand, Farben und die Anordnung von Absender, Datum und Betreff an einer PDF- oder
+  Word-Datei und wendet sie an. Übernommen wird die Art der Schrift (mit oder ohne Serifen), nicht die genaue; Logos, Bilder und mehrere Spalten gehen nicht.
+  Steht die Gestaltung nur beschrieben in einem Text, setzt er sie selbst um. Beim späteren Ändern bleibt sie erhalten.
+- Gleicher Name heißt neue Fassung. Hängt die alte noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen.
 
 **Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
 neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen. Word- und
@@ -406,6 +415,7 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
   in den 16k-Slot. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
 - „optimiere/ergänze die fehlenden Schritte“, „nimm den Humanizer auch in Schritt 2“: STAN ändert den Skill direkt.
   Jede Fassung wird unter `ROOT/skills/.history/` gesichert.
+- Feste Vorgaben je Schritt gehen auch: „als PDF“, „mit D9 als Vorlage“, „Lebenslauf D5 immer anhängen“.
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
   Ein Lauf wird nie automatisch wiederholt, damit keine doppelten Entwürfe entstehen.

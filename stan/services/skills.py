@@ -31,7 +31,18 @@ NAME_RE = r"^[a-z][a-z0-9_-]{1,39}$"
 # Werkzeuge, die ein Skill-Schritt nutzen darf (nur über den Executor bzw. lesend)
 SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search", "mail_read", "mail_draft",
                "mail_send", "calendar_list", "calendar_add", "add_task", "set_reminder", "calc", "github_search",
-               "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan"]
+               "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
+               "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
+               "mail_attachment", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news"]
+# Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
+NOT_A_STEP = {
+    **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
+                    "Löschen gehört nicht in eine feste Kette"),
+    **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
+                     "keep_working", "work_list", "background_tasks", "research", "make_cards", "quiz_start", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
+    **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter"),
+    **dict.fromkeys(["task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats"],
+                    "ändert oder zeigt einen bestimmten Eintrag, den eine feste Kette nicht kennt")}
 REF_RE = r"^(eingabe|schritt[1-9]|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“
 BIND_RE = r"^((eingabe|schritt[1-9]|D\d{1,6})(,(schritt[1-9]|D\d{1,6})){0,5}|=.{1,80})$"
@@ -82,6 +93,8 @@ def check(skill: dict, app=None, max_steps: int = 8) -> dict:
         where = "/".join(str(x) for x in exc.absolute_path)
         raise SkillError(f"Skill ungültig: {exc.message}" + (f" (bei {where})" if where else "")) from exc
     docs = [d.upper() for d in skill.get("documents") or []]
+    for st in skill["steps"]:  # in einem Schritt genannte Dokumente gehören dazu, ohne sie noch einmal aufzuzählen
+        docs += [x.upper() for v in [*(st.get("uses") or []), *(st.get("bind") or {}).values()] if not v.startswith("=") for x in v.split(",") if re.fullmatch(r"D\d+", x) and x.upper() not in docs]
     if app is not None:
         missing = [d for d in docs if not app.documents.manifest("owner", d)]
         if missing:
@@ -92,11 +105,9 @@ def check(skill: dict, app=None, max_steps: int = 8) -> dict:
             m = re.match(r"schritt(\d)", ref)
             if m and int(m.group(1)) >= i:
                 raise SkillError(f"Schritt {i} nutzt {ref} – nur frühere Schritte möglich")
-            if ref.startswith("D") and ref.upper() not in docs:
-                raise SkillError(f"Schritt {i} nutzt {ref}, das steht nicht in documents")
         if st.get("bind") and not st.get("tool"):
             raise SkillError(f"Schritt {i}: bind nur zusammen mit tool")
-    skill = dict(skill)
+    skill = {k: v for k, v in skill.items()}
     skill["documents"] = docs
     skill["trigger"] = [t.lower().strip() for t in skill.get("trigger") or []]
     return skill
@@ -124,6 +135,8 @@ def render(skill: dict) -> str:
             extra.append("nutzt " + ", ".join(st["uses"]))
         if st.get("bind"):
             extra.append("fest: " + ", ".join(f"{k}={v}" for k, v in st["bind"].items()))
+        if st.get("show"):
+            extra.append("wird gezeigt")
         lines.append(f"{i}. {st['title']}" + (f" ({'; '.join(extra)})" if extra else ""))
         lines.append(f"   {st['instruction'][:400]}")
     return "\n".join(lines)
@@ -295,7 +308,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     if sk.get("kind") == "anleitung":
         raise SkillError(f"{name} ist eine Anleitung, kein Ablauf")
     n_ctx = app.cfg.llm.context_tokens
-    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False)
+    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False, separate=True)
     st_, save = state if state is not None else {}, save or (lambda: None)
     if "eingabe" not in st_:
         st_.update(eingabe=_resolve_input(app, scope, user_input, documents or [], cfg.doc_chars), outputs=[], actions=[], approvals=[], zweifel=[], laeuft=0)
@@ -305,8 +318,10 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     ctx.actions, ctx.foreign = [*st_["actions"]], "<seite " in st_["eingabe"]
     now = datetime.now(BERLIN)
     system = SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {now.day}. {MONTHS[now.month - 1]} {now.year}"
-    from ..agent.broker import facts_block
+    from ..agent.broker import facts_block, profile_block
     facts = facts_block(app) if scope == "owner" else ""
+    if scope == "owner" and (who := profile_block(app.memory.identity())):
+        system += f"\n\n{who}"
     if facts:  # Vorlieben und Korrekturen gelten auch hier
         system += f"\n\n{facts}\nBeachte davon, was diesen Schritt betrifft."
     error = None
@@ -346,7 +361,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                 tool = TOOLS[st["tool"]]
                 schema = json.loads(json.dumps(tool.schema(ctx)))
                 bind = st.get("bind") or {}
-                drop = list(bind) + (["reply_to", "draft"] if st["tool"] == "mail_draft" and "subject" in bind else [])
+                drop = list(bind) + (["reply_to", "draft"] if st["tool"] == "mail_draft" and "subject" in bind else []) \
+                    + (["aus", "vorlage", "aussehen"] if st["tool"] == "create_file" else [])  # nur, was der Ablauf ausdrücklich festlegt
                 for k in drop:
                     schema.get("properties", {}).pop(k, None)
                     if k in schema.get("required", []):
@@ -361,8 +377,12 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                         args[k] = ref[1:]
                     elif k in ("attachments", "documents"):
                         args[k] = _doc_ids(app, scope, ref, values)
+                    elif k in ("vorlage", "aus", "document_id") and re.fullmatch(r"(schritt[1-9]|D\d+)", ref):
+                        args[k] = _doc_ids(app, scope, ref, values)[0]
                     else:
                         args[k] = values.get(ref, "")
+                    if k == "filename":  # aus einem Schritt, etwa dem Betreff: eine Zeile, keine Sonderzeichen
+                        args[k] = re.sub(r"[*#\"/\\:]+", " ", args[k].strip().split("\n")[0]).strip()[:80] or "Dokument"
                 st_["laeuft"] = i
                 save()
                 out = run_tool(ctx, st["tool"], args)
@@ -494,7 +514,7 @@ def register(ex) -> None:
                         target_ref=f"skills/{sk['name']}.json")
 
     def _edit(app, a, scope):
-        fields = {k: a.get(k) for k in ("title", "instruction", "tool", "uses", "bind") if k in a}
+        fields = {k: a.get(k) for k in ("title", "instruction", "tool", "uses", "bind", "show") if k in a}
         try:
             sk = app.skills.edit_step(a["name"], a["step"], a.get("action", "replace"), fields)
         except SkillError as exc:
@@ -552,5 +572,5 @@ def register(ex) -> None:
         "properties": {"name": {"type": "string", "pattern": NAME_RE}, "step": {"type": "integer", "minimum": 1, "maximum": 9},
                        "action": {"enum": ["replace", "insert", "delete"]},
                        "title": {"type": "string", "maxLength": 80}, "instruction": {"type": "string", "maxLength": 2500},
-                       "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"]}},
+                       "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"]}},
         _edit, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))

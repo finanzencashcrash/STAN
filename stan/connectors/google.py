@@ -553,6 +553,14 @@ class Google:
         return {"attachments": [a["filename"] for a in atts], "handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
                 "subject": hd.get("subject", ""), "body": self._text(texts, m.get("id"))}
 
+    def drafts_with(self, document_id: str) -> list[str]:
+        """Entwürfe, denen dieses Dokument als Anhang beiliegt. Der Anhang ist eine Kopie und ändert sich nicht mit."""
+        out = []
+        for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='draft'"):
+            if document_id in (json.loads(r["data"] or "{}").get("files") or []):
+                out.append(r["handle"])
+        return out
+
     def draft_delete(self, handle: str) -> None:
         did, _ = self.resolve(handle, "draft")
         self._req("DELETE", f"{GMAIL}/drafts/{did}")

@@ -206,12 +206,12 @@ def test_application_after_rating_uses_the_ad_from_before(e):
     assert "Hansewind" in e.app.db.one("SELECT payload FROM tasks WHERE kind='skill_run'")["payload"]
     assert "läuft schon" in run_tool(ctx(e), "skill_run", {"name": "bewerbung"})  # zweimal angestoßen = ein Lauf
     run_application(e)
-    assert "Datei erstellt: Anschreiben.pdf" in e.wa.texts[-1] and "Empfänger fehlt" in e.wa.texts[-1]
-    assert "Anhang: Anschreiben.pdf, Lebenslauf.docx" in e.wa.texts[-1] and "create_file" not in e.wa.texts[-1]
+    assert "Datei erstellt: Bewerbung als Werkstudent.pdf" in e.wa.texts[-1] and "Empfänger fehlt" in e.wa.texts[-1]
+    assert "Anhang: Bewerbung als Werkstudent.pdf, Lebenslauf.docx" in e.wa.texts[-1] and "create_file" not in e.wa.texts[-1]
     d = e.g.mail(next(iter(e.g.drafts)))
-    assert [a.get_filename() for a in d.iter_attachments()] == ["Anschreiben.pdf", "Lebenslauf.docx"]
+    assert [a.get_filename() for a in d.iter_attachments()] == ["Bewerbung als Werkstudent.pdf", "Lebenslauf.docx"]
     assert "anbei meine Unterlagen" in d.get_body(("plain",)).get_content() and not d["To"]
-    assert e.wa.files[0][0] == "Anschreiben.pdf" and "im Controlling" in e.wa.texts[-1] and "abgebrochen" not in e.wa.texts[-1]
+    assert e.wa.files[0][0] == "Bewerbung als Werkstudent.pdf" and "im Controlling" in e.wa.texts[-1] and "abgebrochen" not in e.wa.texts[-1]
     assert e.app.sessions.history(e.conv().conv_id)[-1]["content"] == e.wa.texts[-1]
 
 

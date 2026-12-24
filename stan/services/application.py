@@ -29,6 +29,10 @@ OLD_TEXTS = {
     "vorliegen. Gib nur das fertige Anschreiben aus.": FINAL}
 
 
+OLD_PDF_BIND = {"content": "schritt5", "format": "=pdf", "filename": "=Anschreiben"}
+PDF_BIND = {**OLD_PDF_BIND, "filename": "schritt3"}  # Betreff als Name: Bei mehreren Bewerbungen hießen sonst alle Dateien gleich
+
+
 def find_documents(app, scope: str = "owner") -> dict:
     found: dict[str, str] = {}
     for m in app.documents.list(scope):
@@ -43,7 +47,7 @@ def _delivery(cv: str) -> list[dict]:
     """Anschreiben als PDF, kurze Begleitmail, Gmail-Entwurf mit PDF und Lebenslauf im Anhang."""
     return [
         {"title": "PDF", "tool": "create_file", "uses": ["schritt1"],
-         "bind": {"content": "schritt5", "format": "=pdf", "filename": "=Anschreiben"},
+         "bind": PDF_BIND,
          "instruction": "Anschreiben als PDF ablegen."},
         {"title": "Begleitmail", "uses": ["schritt1", "schritt5"],
          "instruction": "Schreibe die kurze Begleitmail zur Bewerbung (3–4 Sätze, Sie-Form, gleiche Anrede und gleicher Name wie im "
@@ -58,8 +62,14 @@ def _delivery(cv: str) -> list[dict]:
 def upgrade(app) -> bool:
     """Früher angelegten Ablauf (ohne PDF und Anhänge) ergänzen. Eigene Änderungen an den ersten fünf Schritten bleiben."""
     sk = app.skills.get(NAME) if app.cfg.skills.enabled else None
-    if not sk or sk.get("kind") == "anleitung" or [s["title"] for s in sk["steps"]] != OLD_TITLES:
+    if not sk or sk.get("kind") == "anleitung":
         return False
+    if [s["title"] for s in sk["steps"]] != OLD_TITLES:
+        pdf = [s for s in sk["steps"] if s.get("tool") == "create_file" and s.get("bind") == OLD_PDF_BIND]
+        if not pdf or len(sk["steps"]) < 3 or sk["steps"][2]["title"] != "Betreff":
+            return False
+        pdf[0]["bind"] = PDF_BIND
+        return app.executor.run("skill.save", {"skill": {k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}}, role="owner").ok
     docs = find_documents(app)
     cv = docs.get("lebenslauf")
     if not cv or (sk["steps"][5].get("bind") or {}) != {"subject": "schritt3", "body": "schritt5"}:

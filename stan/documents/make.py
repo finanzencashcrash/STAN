@@ -74,28 +74,35 @@ def _plain(s: str) -> str:
     return re.sub(r"\*\*|__|(?<!\w)\*|\*(?!\w)", "", s)
 
 
-def to_pdf(text: str) -> bytes:
+def _whole_bold(s: str) -> bool:
+    return bool(re.fullmatch(r"\s*(\*\*|__)((?!\1).)+\1\s*", s, re.S))
+
+
+def to_pdf(text: str, css: str = "") -> bytes:
     import pymupdf
+    from .look import classes, page_margins
     body = []
-    for kind, val in blocks(text):
+    for n, (kind, val) in enumerate(blocks(text), 1):
+        cls = f' class="{" ".join(classes(n, _plain(val), kind[0] == "h" or _whole_bold(val)))}"' if isinstance(val, str) else ""
         if kind[0] == "h":
-            body.append(f"<{kind}>{_inline(val)}</{kind}>")
+            body.append(f"<{kind}{cls}>{_inline(val)}</{kind}>")
         elif kind == "p":
-            body.append(f"<p>{_inline(val)}</p>")
+            body.append(f"<p{cls}>{_inline(val)}</p>")
         elif kind in ("ul", "ol"):
             body.append(f"<{kind}>" + "".join(f"<li>{_inline(x)}</li>" for x in val) + f"</{kind}>")
         else:
             rows = "".join("<tr>" + "".join(f"<td>{'<b>' if r == 0 else ''}{_inline(c)}{'</b>' if r == 0 else ''}</td>"
                                             for c in row) + "</tr>" for r, row in enumerate(val))
             body.append(f"<table>{rows}</table>")
-    css = ("* {font-family: sans-serif;} body {font-size: 10.5pt; line-height: 1.35;} p {margin: 0 0 9pt 0;} "
+    top, right, bottom, left = page_margins(css)
+    css = ("body {margin: 0; font-family: sans-serif; font-size: 10.5pt; line-height: 1.35;} p {margin: 0 0 9pt 0;} "
            "h1 {font-size: 16pt; margin: 0 0 10pt 0;} h2 {font-size: 13pt; margin: 10pt 0 6pt 0;} "
-           "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}")
+           "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}\n" + re.sub(r"@page\s*\{[^}]*\}", "", css))
     story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css)
     buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(buf)
     page = pymupdf.paper_rect("a4")
-    where = page + (68, 62, -62, -62)
+    where = page + (left, top, -right, -bottom)
     more = 1
     for _ in range(3000):
         dev = writer.begin_page(page)
@@ -113,28 +120,54 @@ def to_pdf(text: str) -> bytes:
     return doc.tobytes(garbage=3, deflate=True)
 
 
-def to_docx(text: str) -> bytes:
+def to_docx(text: str, css: str = "") -> bytes:
+    from .look import UNITS, classes, page_margins, rules
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
-    def run(s: str) -> str:
+    look = rules(css)
+    base = look.get("body", {})
+
+    def points(v: str | None, default: float) -> float:
+        m = re.match(r"([\d.]+)(pt|mm|cm|in|px)?$", v or "")
+        return min(72.0, max(5.0, float(m.group(1)) * UNITS[m.group(2) or ""])) if m else default
+
+    def color(v: str | None) -> str:
+        return f'<w:color w:val="{v[1:].upper()}"/>' if re.fullmatch(r"#[0-9a-fA-F]{6}", v or "") else ""
+
+    size = points(base.get("font-size"), 11)
+    family = (base.get("font-family") or "").split(",")[0].strip(" '\"")
+    font = html.escape({"sans-serif": "Arial" if css else "Calibri", "serif": "Times New Roman", "monospace": "Courier New", "": "Calibri"}.get(family, family))
+    # CSS zählt den Zeilenabstand in Schriftgrößen, Word in eigenen Zeilenhöhen (etwa 1,15 Schriftgrößen)
+    space = max(0.8, float(base["line-height"]) / 1.15) if re.fullmatch(r"\d+(\.\d+)?", base.get("line-height", "")) else 1.1
+    top, right, bottom, left = (round(x * 20) for x in (page_margins(css) if css else (65, 65, 65, 65)))
+
+    def run(s: str, props: dict | None = None) -> str:
         out = []
+        own = (color((props or {}).get("color")) + (f'<w:sz w:val="{round(points(props["font-size"], size) * 2)}"/>' if (props or {}).get("font-size") else ""))
         for n, part in enumerate(re.split(r"\*\*(.+?)\*\*", s)):
             for j, line in enumerate(_plain(part).split("\n")):
                 br = "<w:br/>" if j else ""
-                bold = "<w:rPr><w:b/></w:rPr>" if n % 2 else ""
+                heavy = n % 2 or (props or {}).get("font-weight") == "bold"
+                bold = f"<w:rPr>{'<w:b/>' if heavy else ''}{own}</w:rPr>" if heavy or own else ""
                 if line or br:
                     out.append(f'<w:r>{bold}{br}<w:t xml:space="preserve">{html.escape(line)}</w:t></w:r>')
         return "".join(out)
 
-    def par(s: str, style: str = "") -> str:
-        return f"<w:p>{f'<w:pPr><w:pStyle w:val={chr(34)}{style}{chr(34)}/></w:pPr>' if style else ''}{run(s)}</w:p>"
+    def par(s: str, style: str = "", props: dict | None = None) -> str:
+        align = {"right": "right", "center": "center", "justify": "both"}.get((props or {}).get("text-align", ""))
+        head = (f'<w:pStyle w:val="{style}"/>' if style else "") + (f'<w:jc w:val="{align}"/>' if align else "")
+        return f"<w:p>{f'<w:pPr>{head}</w:pPr>' if head else ''}{run(s, props)}</w:p>"
 
     body = []
-    for kind, val in blocks(text):
+    for no, (kind, val) in enumerate(blocks(text), 1):
+        props: dict = {}
+        if isinstance(val, str):
+            for c in (kind, *classes(no, _plain(val), kind[0] == "h" or _whole_bold(val))):
+                props.update(look.get(c, {}))
         if kind[0] == "h":
-            body.append(par(val, f"Heading{kind[1]}"))
+            body.append(par(val, f"Heading{kind[1]}", props))
         elif kind == "p":
-            body.append(par(val))
+            body.append(par(val, "", props))
         elif kind in ("ul", "ol"):
             body += [par(f"{'•' if kind == 'ul' else f'{n}.'} {x}") for n, x in enumerate(val, 1)]
         else:
@@ -147,11 +180,12 @@ def to_docx(text: str) -> bytes:
                     f'<w:spacing w:before="200" w:after="80"/></w:pPr><w:rPr><w:b/><w:sz w:val="{sz}"/></w:rPr></w:style>'
                     for n, sz in ((1, 32), (2, 26), (3, 23), (4, 22)))
     styles = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{w}"><w:docDefaults><w:rPrDefault>'
-              '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>'
-              '<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
+              f'<w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>{color(base.get("color"))}<w:sz w:val="{round(size * 2)}"/></w:rPr></w:rPrDefault>'
+              f'<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="{round(space * 240)}" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
               f'</w:docDefaults>{heads}</w:styles>')
     doc = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{w}"><w:body>{"".join(body)}'
-           '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1300" w:right="1300" w:bottom="1300" w:left="1300" '
+           '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+           f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}" '
            'w:header="700" w:footer="700" w:gutter="0"/></w:sectPr></w:body></w:document>')
     ct = "application/vnd.openxmlformats-officedocument.wordprocessingml"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -227,9 +261,12 @@ def to_csv(text: str) -> bytes:
     return b.getvalue().encode("utf-8-sig")
 
 
-def make(fmt: str, text: str) -> bytes:
+def make(fmt: str, text: str, css: str = "") -> bytes:
+    """css: Aussehen für PDF und Word (look.py)."""
     if fmt not in FORMATS:
         raise ValueError(f"Format {fmt} nicht möglich ({', '.join(FORMATS)})")
     if fmt in ("md", "txt"):
         return ((text if fmt == "md" else _plain(re.sub(r"(?m)^#{1,4}\s+", "", text))).strip() + "\n").encode()
-    return {"pdf": to_pdf, "docx": to_docx, "xlsx": to_xlsx, "csv": to_csv}[fmt](text)
+    if fmt in ("pdf", "docx"):
+        return (to_pdf if fmt == "pdf" else to_docx)(text, css)
+    return {"xlsx": to_xlsx, "csv": to_csv}[fmt](text)

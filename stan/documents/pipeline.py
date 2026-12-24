@@ -165,7 +165,8 @@ class DocumentService:
         safe_write_bytes(self.L.root, p.relative_to(self.L.root), dump_yaml(m).encode())
 
     # ---------- Verarbeitung (wird von der Operation document.ingest aufgerufen) ----------
-    def process(self, scope: str, qref: str, *, title: str | None = None, aliases: list[str] | None = None) -> IngestResult:
+    def process(self, scope: str, qref: str, *, title: str | None = None, aliases: list[str] | None = None, replaces: str | None = None) -> IngestResult:
+        """replaces: ältere Fassung, die dieses Dokument ablöst. None = am gleichen Dateinamen erkennen, "" = eigenständig, auch bei gleichem Namen."""
         check_scope(scope)
         qdir = self.L.quarantine_dir(scope)
         meta = json.loads(safe_read_bytes(qdir, f"{qref}.json"))
@@ -241,7 +242,7 @@ class DocumentService:
         m["status"] = "needs_review" if parsed.needs_review and not parsed.segments and not m["dataset_ids"] else "parsed"
 
         # Versionserkennung: gleiche Datei (normalisierter Name) => neue Version ersetzt alte im Katalog
-        prev = self._previous_version(scope, filename, doc_id, kind)
+        prev = self._previous_version(scope, filename, doc_id, kind) if replaces is None else self.manifest(scope, replaces) if replaces else None
         if prev:
             m["supersedes"] = prev["document_id"]
             prev["superseded_by"] = doc_id
@@ -380,9 +381,17 @@ class DocumentService:
                 pass
 
     # ---------- Lesen ----------
-    def keep_source(self, scope: str, document_id: str, text: str) -> None:
+    def source_look(self, scope: str, document_id: str) -> str:
+        try:
+            return safe_read_bytes(self.L.scope_root(scope), Path("documents") / "derived" / document_id / "look.css").decode()
+        except FileNotFoundError:
+            return ""
+
+    def keep_source(self, scope: str, document_id: str, text: str, look: str = "") -> None:
         """Ursprungstext eines selbst erstellten Dokuments: Aus PDF oder Word ließe er sich nicht verlustfrei zurückholen."""
         safe_write_bytes(self.L.scope_root(scope), Path("documents") / "derived" / document_id / "source.md", text.encode())
+        if look.strip():
+            safe_write_bytes(self.L.scope_root(scope), Path("documents") / "derived" / document_id / "look.css", look.encode())
 
     def source(self, scope: str, document_id: str) -> str:
         try:

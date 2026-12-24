@@ -30,6 +30,16 @@ def _set_meta(app, args, scope):
     return OpResult({"document_id": m["document_id"]}, target_ref=f"documents/manifests/{m['document_id']}.yaml")
 
 
+def _current(app, scope: str, document_id: str) -> dict:
+    """Die neueste Fassung eines Dokuments."""
+    m = app.documents.manifest(scope, document_id)
+    while m and m.get("superseded_by"):
+        m = app.documents.manifest(scope, m["superseded_by"])
+    if not m:
+        raise OperationError(f"Dokument {document_id} nicht gefunden")
+    return m
+
+
 def _create(app, args, scope):
     """Datei erzeugen (PDF, Word, Excel, CSV, Text) und als Dokument ablegen."""
     from .make import make
@@ -37,26 +47,39 @@ def _create(app, args, scope):
     fmt = args["format"]
     stem = safe_filename(args["filename"])
     stem = stem.rsplit(".", 1)[0] if stem.lower().endswith((".pdf", ".docx", ".xlsx", ".csv", ".md", ".txt")) else stem
+    if args.get("aus"):  # vorhandenes Dokument in ein anderes Format bringen, ohne dass das Modell den Text abschreibt
+        content = app.documents.source(scope, _current(app, scope, args["aus"])["document_id"])
+    else:
+        content = args.get("content") or ""
+    if not content.strip():
+        raise OperationError("Es fehlt der Inhalt: content oder aus (vorhandenes Dokument)")
+    look = args.get("aussehen") or ""
     try:
-        data = make(fmt, args["content"])
+        if args.get("vorlage") and fmt in ("pdf", "docx"):
+            from .look import read
+            model = _current(app, scope, args["vorlage"])["document_id"]
+            kept = app.documents.source_look(scope, model)  # selbst erstellt: das genaue Aussehen ist bekannt
+            look = (kept or read(*reversed(app.documents.original(scope, model)))) + "\n" + look
+        data = make(fmt, content, look)
     except ValueError as exc:
         raise OperationError(str(exc)) from exc
     q = app.documents.receive(scope, f"{stem}.{fmt}", data, {"channel": "erstellt"})
     try:
-        r = app.documents.process(scope, q, title=stem.replace("_", " "))
+        r = app.documents.process(scope, q, title=stem.replace("_", " "), replaces=args.get("ersetzt", "" if args.get("eigenes") else None))
     except ParseError as exc:
         raise OperationError(str(exc)) from exc
-    app.documents.keep_source(scope, r.document_id, args["content"])
-    return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}"}, target_ref=f"documents/manifests/{r.document_id}.yaml")
+    app.documents.keep_source(scope, r.document_id, content, look)
+    new = app.documents.manifest(scope, r.document_id) or {}
+    pages = {}
+    if fmt == "pdf":  # ein Brief, der gerade so auf die zweite Seite läuft, fällt sonst erst dem Owner auf
+        import pymupdf
+        pages = {"seiten": pymupdf.open("pdf", data).page_count}
+    return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}", **pages, **({"ersetzt": new["supersedes"]} if new.get("supersedes") else {})}, target_ref=f"documents/manifests/{r.document_id}.yaml")
 
 
 def _edit(app, args, scope):
     """Dokument ändern: neue Version, die alte bleibt im Archiv. Textdateien immer, Word/PDF nur eigene: Bei fremden ginge die Gestaltung verloren."""
-    m = app.documents.manifest(scope, args["document_id"])
-    while m and m.get("superseded_by"):
-        m = app.documents.manifest(scope, m["superseded_by"])
-    if not m:
-        raise OperationError("Dokument nicht gefunden")
+    m = _current(app, scope, args["document_id"])
     fmt = m["filename"].rsplit(".", 1)[-1].lower()
     from .make import FORMATS
     own = any((p.get("source") or {}).get("channel") in ("erstellt", "skill") for p in m.get("provenance") or [])
@@ -67,7 +90,7 @@ def _edit(app, args, scope):
     text = apply_edits(args.get("neuer_inhalt") or old, args)
     if text.strip() == old.strip():
         raise OperationError("Keine Änderung angegeben")
-    return _create(app, {"filename": m["filename"], "format": fmt, "content": text}, scope)
+    return _create(app, {"filename": m["filename"], "format": fmt, "content": text, "aussehen": app.documents.source_look(scope, m["document_id"]), "ersetzt": m["document_id"]}, scope)
 
 
 def apply_edits(text: str, args: dict, gap: str = "\n\n") -> str:
@@ -103,9 +126,10 @@ def register(ex) -> None:
     from ..memory.ops import _untrusted
     from .make import FORMATS
     ex.register(Operation("document.create", {
-        "type": "object", "required": ["filename", "format", "content"], "additionalProperties": False,
+        "type": "object", "required": ["filename", "format"], "additionalProperties": False,
         "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"enum": FORMATS},
-                       "content": {"type": "string", "minLength": 1, "maxLength": 60000}}},
+                       "content": {"type": "string", "minLength": 1, "maxLength": 60000}, "aus": {"type": "string", "pattern": r"^D\d+$"},
+                       "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
         _create, roles={"owner", "runtime", "system"}, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.edit", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,

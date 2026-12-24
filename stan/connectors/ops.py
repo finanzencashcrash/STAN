@@ -69,14 +69,16 @@ def draft_problem(body: str) -> str | None:
 # ---------------- Mail ----------------
 def _draft(app, a, scope):
     _need(app, "drafts")
-    bad = draft_problem(a.get("body", ""))
+    if not a.get("draft") and not a.get("body"):
+        raise OperationError("Es fehlt der Text (body)")
+    bad = draft_problem(a["body"]) if a.get("body") else ""
     if bad:
         raise OperationError(f"Entwurf {bad}. Schreibe nur die fertige Mail; offene Fragen an den Owner im Chat stellen.")
     old = {}
     if a.get("draft"):  # vorhandenen Entwurf ändern: was nicht genannt ist, bleibt
         _, old = _call(app.google.resolve, a["draft"], "draft")
         cur = _call(app.google.draft_get, a["draft"])  # der Owner kann ihn in Gmail geändert haben
-        old = {**old, "to": cur["to"], "cc": cur["cc"], "subject": cur["subject"]}
+        old = {**old, "to": cur["to"], "cc": cur["cc"], "subject": cur["subject"], "body": cur["body"]}
         if cur["attachments"] and not old.get("files") and "attachments" not in a:
             raise OperationError("Dieser Entwurf hat Anhänge, die nicht von mir stammen. Bitte in Gmail ändern oder neu anlegen.")
     ids = a.get("attachments", old.get("files") or [])
@@ -86,7 +88,7 @@ def _draft(app, a, scope):
             files.append(app.documents.original(scope, d))
         except (ValueError, OSError) as exc:
             raise OperationError(f"Anhang {d}: {exc}") from exc
-    info = _call(app.google.draft_create, a.get("to") or old.get("to", ""), a.get("subject") or old.get("subject", ""), a["body"],
+    info = _call(app.google.draft_create, a.get("to") or old.get("to", ""), a.get("subject") or old.get("subject", ""), a.get("body") or old["body"],
                  a.get("reply_to") or old.get("reply_to"), a.get("cc") or old.get("cc"), files, a.get("draft"), list(ids))
     return OpResult({"entwurf": info["handle"], "an": info["to"] or "(noch leer – Adresse in Gmail eintragen oder mir nennen)",
                      "betreff": info["subject"], **({"anhänge": [n for n, _ in files]} if files else {})},
@@ -95,7 +97,7 @@ def _draft(app, a, scope):
 
 def _draft_describe(app, a, scope):
     tgt = a.get("to") or (f"Antwort auf {a['reply_to']}" if a.get("reply_to") else "?")
-    return f"Gmail-Entwurf an {tgt}", f"An: {tgt}\nBetreff: {a.get('subject', '')}\n\n{a['body']}"
+    return f"Gmail-Entwurf an {tgt}", f"An: {tgt}\nBetreff: {a.get('subject', '')}\n\n{a.get('body') or '(Text bleibt)'}"
 
 
 def _send_describe(app, a, scope):
@@ -409,7 +411,7 @@ def register(ex) -> None:
                           _gh_search, roles={"owner", "runtime", "system"}, approval=_search_needs_approval,
                           describe=_gh_describe, side_effects=["Suchanfrage an api.github.com"]))
     ex.register(Operation("mail.draft", {
-        "type": "object", "additionalProperties": False, "required": ["body"],
+        "type": "object", "additionalProperties": False,
         "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
                        "reply_to": HANDLE, "draft": HANDLE,
