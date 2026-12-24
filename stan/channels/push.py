@@ -8,6 +8,7 @@ angemeldeten Freigabeseite. Topic und Token liegen in secrets.env (STAN_NTFY_TOP
 from __future__ import annotations
 
 import logging
+import re
 
 log = logging.getLogger("stan.push")
 
@@ -28,7 +29,7 @@ class Push:
         headers = {"Title": title.encode("utf-8").decode("latin-1", "replace"), "Priority": str(priority)}
         if tags:
             headers["Tags"] = tags
-        if click:
+        if click and not re.match(r"https?://(127\.|localhost)", click):  # am Handy führte das ins Leere
             headers["Click"] = click
         tok = self.app.cfg.secrets.get("STAN_NTFY_TOKEN")
         if tok:

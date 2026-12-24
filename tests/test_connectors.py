@@ -478,7 +478,10 @@ def test_ntfy_push_is_opaque(wapp):
     assert wapp.push.approval(r.approval)
     req = [x for x in wapp.weblog if "ntfy" in str(x.url)][-1]
     assert b"Geheimer" not in req.content and r.approval.short_code.encode() not in req.content
-    assert req.headers["click"].endswith("#appr")
+    assert "click" not in req.headers  # 127.0.0.1 wäre am Handy das Handy selbst
+    wapp.cfg.notify.review_url = "https://stan.tailnet.example/#appr"
+    assert wapp.push.approval(r.approval)
+    assert [x for x in wapp.weblog if "ntfy" in str(x.url)][-1].headers["click"].endswith("#appr")
 
 
 def test_google_oauth_loopback_login(app, monkeypatch):

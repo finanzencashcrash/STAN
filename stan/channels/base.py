@@ -7,6 +7,7 @@ import queue
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
@@ -132,6 +133,7 @@ class ChannelHub:
     def _process(self, msg: Inbound, ident: tuple[str, str], reply_fn) -> None:
         scope, role = ident
         ch = self.get(msg.channel)
+        started = time.monotonic()
         timer = None
         after = self.app.cfg.whatsapp.progress_after_s if msg.channel == "whatsapp" else 0
         if after > 0 and msg.reply_to and hasattr(ch, "progress"):
@@ -152,6 +154,9 @@ class ChannelHub:
                 timer.cancel()
             reply_fn(f"Verstanden: „{text}“\n\n{reply.text}" if spoken else reply.text)
             self._send_files(ch, msg, reply)
+            n = self.app.cfg.notify  # für eigene Nachrichten (Chat mit dir selbst) meldet WhatsApp am Handy nichts
+            if role == "owner" and msg.channel == "whatsapp" and n.answers and time.monotonic() - started >= n.answers_after_s:
+                self.app.push.send("STAN: Fertig", "Die Antwort steht in WhatsApp.")
             if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:
                     ch.send_voice(msg.reply_to or msg.peer, self.app.voice.synthesize(reply.text))

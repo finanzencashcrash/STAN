@@ -446,18 +446,19 @@ Wiederholt STAN trotzdem eine Ankündigung, einmal `/neu` senden: Das leert den 
 
 ## Handy-Push (ntfy)
 
-1. App **ntfy** installieren (Android/iOS).
-2. In der App das Topic aus `~/.config/stan/secrets.env` abonnieren (`STAN_NTFY_TOPIC=stan-…`; `stan init` hat es zufällig erzeugt). Server: `https://ntfy.sh` oder ein eigener.
-3. In `stan.yaml`:
+WhatsApp meldet am Handy nichts, wenn du im Chat mit dir selbst schreibst. Dafür gibt es Push über die App **ntfy** (Android/iOS):
 
-```yaml
-notify:
-  ntfy_url: https://ntfy.sh
-  review_url: http://127.0.0.1:8770/#appr
+```bash
+~/.local/share/stan/venv/bin/stan push
+systemctl --user restart stan
 ```
 
-Auf dem Sperrbildschirm erscheint nur „Freigabe erforderlich“, „Neue wichtige Mail“ oder „Termin in
-Kürze“, ohne Inhalt. Ist WhatsApp gerade getrennt, kommt der Hinweis trotzdem per Push.
+Der erste Befehl schaltet Push ein, zeigt den Kanal zum Abonnieren und schickt eine Probenachricht. Der Kanalname ist wie ein
+Passwort, nicht weitergeben. Statt `https://ntfy.sh` geht in `stan.yaml` auch ein eigener Server (`notify: ntfy_url`).
+
+Gemeldet werden: Antworten, die länger als 60 Sekunden gebraucht haben (`answers_after_s`, abschalten mit `answers: false`), fertige
+Listen, Recherchen und Abläufe, Prüfungen, Erinnerungen, wichtige Mails, nahe Termine und Freigaben. Im Push steht nur, dass etwas
+fertig ist, bei Abläufen auch deren Name; der Inhalt bleibt in WhatsApp. Ist WhatsApp gerade getrennt, kommt der Hinweis trotzdem.
 
 ## Freigaben und Sicherheit
 

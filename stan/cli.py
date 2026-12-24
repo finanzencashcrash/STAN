@@ -463,6 +463,32 @@ def _speed(calls: list[dict]) -> dict:
     return {"aufrufe": len(calls), "prompt": prompt, "cache_pct": round(100 * cached / prompt) if prompt else 0}
 
 
+def cmd_push(args) -> int:
+    """Handy-Push einschalten und ausprobieren."""
+    import re
+    cfg = load_config(args.config, args.root)
+    if not cfg.secrets.get("STAN_NTFY_TOPIC"):
+        print("Es fehlt noch ein Kanalname. Einmal `stan init` ausführen, dann erneut `stan push`.")
+        return 1
+    if not cfg.notify.ntfy_url:
+        text = cfg.config_path.read_text(encoding="utf-8")
+        new, n = re.subn(r"(?m)^(\s+ntfy_url:)[ \t]*(null|~|\"\"|'')?(?=[ \t]*(#|$))", r"\1 https://ntfy.sh", text, count=1)
+        if not n:
+            new, n = re.subn(r"(?m)^notify:[ \t]*(#.*)?$", "notify:\n  ntfy_url: https://ntfy.sh", text, count=1)
+        if not n:
+            new = text.rstrip() + "\n\nnotify:\n  ntfy_url: https://ntfy.sh\n"
+        cfg.config_path.write_text(new, encoding="utf-8")
+        cfg = load_config(args.config, args.root)
+        print("Push ist eingeschaltet. Er gilt nach: systemctl --user restart stan\n")
+    print("Am Handy: App „ntfy“ installieren, auf + tippen und diesen Kanal abonnieren (nicht weitergeben, er ist wie ein Passwort):\n\n"
+          f"  {cfg.secrets['STAN_NTFY_TOPIC']}\n\nServer: {cfg.notify.ntfy_url}\n")
+    if sys.stdin.isatty():
+        input("Abonniert? Dann Enter für eine Probenachricht … ")
+    ok = _app(args).push.send("STAN: Probe", "Push funktioniert.")
+    print("Probenachricht verschickt." if ok else "Probenachricht ging nicht raus. Internet und ntfy_url in stan.yaml prüfen.")
+    return 0 if ok else 1
+
+
 def cmd_zeiten(args) -> int:
     """Wofür die Zeit der letzten Antworten draufging – gemessen im echten Betrieb, ohne das Modell zu benutzen."""
     app = _app(args)
@@ -602,6 +628,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max", type=int)
     s.add_argument("--file")
     s.set_defaults(fn=cmd_cards)
+    sub.add_parser("push", help="Benachrichtigungen aufs Handy einschalten und testen").set_defaults(fn=cmd_push)
     s = sub.add_parser("zeiten", help="Wofür die Zeit der letzten Antworten draufging")
     s.add_argument("-n", type=int, default=15)
     s.set_defaults(fn=cmd_zeiten)

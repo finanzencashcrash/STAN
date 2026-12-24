@@ -178,6 +178,8 @@ class NotifyConfig:
     approvals: bool = True
     reminders: bool = True
     mail: bool = True
+    answers: bool = True              # Antwort im Chat hat lange gedauert: Hinweis, dass sie da ist
+    answers_after_s: int = 60
 
 
 @dataclass

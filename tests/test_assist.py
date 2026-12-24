@@ -4,6 +4,8 @@ import base64
 import json
 import threading
 import time
+
+import pytest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -379,3 +381,35 @@ def test_backup_not_scheduled_before_hour_or_when_disabled(app, monkeypatch):
     monkeypatch.setattr(w, "datetime", Early)
     w.Worker(app).schedule()
     assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='backup'")["n"] == 0
+
+
+def test_slow_answers_ring_the_phone(app, tmp_path):
+    import httpx
+    sent = []
+    app.http_transport = httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200))
+    app.cfg.notify.ntfy_url, app.cfg.secrets["STAN_NTFY_TOPIC"] = "https://ntfy.example", "stan-topic"
+    app.channels.register("whatsapp", FakeWA())
+    app.cfg.whatsapp.debounce_s = 0
+    app.cfg.notify.answers_after_s = 0.4
+    app.llm.answers = ["Schnell.", lambda msgs: time.sleep(0.6) or "Geheime Antwort."]
+    collect(app, [Inbound("whatsapp", "491700000001", "Hallo", message_id="q1", reply_to="491700000001")], 0.3)
+    assert not sent
+    collect(app, [Inbound("whatsapp", "491700000001", "Such lange", message_id="q2", reply_to="491700000001")], 1.2)
+    assert len(sent) == 1 and sent[0].headers["title"] == "STAN: Fertig" and b"Geheim" not in sent[0].content
+
+
+@pytest.mark.parametrize("before", ["notify:\n  ntfy_url: null           # z. B. x\n  review_url: http://127.0.0.1:8770/#appr\n",
+                                    "notify:\n  mail: false\n", "owner_name: X\n"])
+def test_push_command_switches_it_on(tmp_path, monkeypatch, capsys, before):
+    from stan import cli
+    from stan.channels.push import Push
+    cfg = tmp_path / "stan.yaml"
+    cfg.write_text(before)
+    (tmp_path / "secrets.env").write_text("STAN_NTFY_TOPIC=stan-abc\n")
+    monkeypatch.setattr(Push, "send", lambda self, *a, **k: self.enabled)
+    monkeypatch.setattr("sys.stdin", type("S", (), {"isatty": lambda s: False})())
+    assert cli.main(["--config", str(cfg), "--root", str(tmp_path / "r"), "push"]) == 0
+    assert "stan-abc" in capsys.readouterr().out
+    from stan.config import load_config
+    n = load_config(cfg, tmp_path / "r").notify
+    assert n.ntfy_url == "https://ntfy.sh" and n.mail is ("mail: false" not in before)
