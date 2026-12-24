@@ -224,7 +224,7 @@ def test_style_prompt_small_and_emoji_free(app):
     from stan.util import approx_tokens
     conv = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
     sp = broker.system_prompt(app, conv)
-    assert approx_tokens(sp) < 640 and "JARVIS" in sp and "No emojis" in sp
+    assert approx_tokens(sp) < 690 and "JARVIS" in sp and "No emojis" in sp
     app.llm.steps = [{"action": "answer", "text": "Guten Abend."}]
     app.agent.handle(conv, "Hallo")
     call = app.llm.calls[-1]  # was sich je Nachricht ändert, bleibt klein; der große Anfang liegt im Cache

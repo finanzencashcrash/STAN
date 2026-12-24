@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -88,7 +89,7 @@ def test_remembered_fact_is_in_every_later_prompt(e):
     e.new_chat()
     e.app.llm.steps = [{"action": "answer", "text": "x"}]
     e.say("Hallo")
-    assert "N1: Allergisch gegen Nüsse" in e.app.llm.calls[-1][1][0]["content"]
+    assert "N1: Allergisch gegen Nüsse" in e.app.llm.calls[-1][1][1]["content"]
     assert "gestrichen" in run_tool(ctx(e), "forget", {"id": "N1"}) and not e.app.memory.facts()
     assert '"N2"' in run_tool(ctx(e), "remember", {"text": "Neuer Fakt"})  # Kennung wird nie wiederverwendet
 
@@ -567,7 +568,7 @@ def test_learns_only_what_the_owner_really_said_and_tells_him(e):
     assert "Ich habe einen Hund" in asked[1][-1]["content"]  # ein falscher Beleg wird einmal zurückgegeben
     e.app.llm.steps = [{"action": "answer", "text": "Klar."}] * 2
     assert "Anja" in e.say("Alles gut bei dir?") and "Anja" not in e.say("Und sonst?")  # genau einmal genannt
-    assert "Anja" in e.app.llm.calls[-1][1][0]["content"]
+    assert "Anja" in e.app.llm.calls[-1][1][1]["content"]
 
 
 def test_learning_replaces_outdated_facts_and_never_rereads(e):
@@ -885,3 +886,87 @@ def test_internal_names_never_reach_the_owner(e):
     assert e.say("Lösch das") == "Das ist kein Termin."
     e.app.llm.steps = [{"action": "answer", "text": "Die Datei heißt noten_ws26.xlsx."}]
     assert "noten_ws26" in e.say("Wie heißt die Datei?")  # Dateinamen sind keine Innereien
+
+
+def step(action, **args):
+    return {"action": action, **args} if action == "answer" else {"action": action, "args": args}
+
+
+def _letter(n: int) -> str:
+    return "Hallo Laura,\n\n" + "\n\n".join(f"{i}. Paragraf {i} verweist auf einen Absatz, den es im Vertrag gar nicht gibt, bitte berichtigen." for i in range(1, n)) \
+        + "\n\nIch freue mich, vom ersten Tag an gut arbeiten zu können.\n\nViele Grüße\nTimo"
+
+
+def test_long_mail_is_read_to_the_end(e):
+    """Regression: STAN las nur den Anfang und behauptete, die Mail sei mitten im Satz abgebrochen verschickt worden."""
+    e.g.add_mail("s1", "Timo <timo@example.org>", "Re: Vertrag", _letter(70))
+    assert len(_letter(70)) > 6000
+    e.app.llm.steps = [step("mail_search", query="in:sent"), lambda m: step("mail_read", mail=re.search(r'"id": "(M\d+)"[^}]*Re: Vertrag', m[-1]["content"]).group(1)),
+                       step("answer", text="Klar und sachlich.")]
+    e.say("Wie findest du meine Antwort an Laura?")
+    got = [m["content"] for m in e.app.llm.calls[-1][1] if "mail_read (Daten" in m["content"]][0]
+    assert "gut arbeiten zu können.\\n\\nViele Grüße\\nTimo" in got and "ganze Mail" in got and "Teil 1" not in got
+
+
+def test_very_long_mail_says_who_cut_it_and_can_be_continued(e):
+    e.g.add_mail("s1", "Timo <timo@example.org>", "Re: Vertrag", _letter(400))
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    handle = next(m["handle"] for m in e.app.google.mail_list("", 10) if "Vertrag" in m["subject"])
+    out = run_tool(ctx, "mail_read", {"mail": handle})
+    key, total = re.search(r"ergebnis=(L\d+)", out).group(1), int(re.search(r"Teil 1 von (\d+)", out).group(1))
+    assert "das Original ist nicht abgeschnitten" in out and total > 2
+    parts = [re.sub(r"^\[Teil.*?\]\n|\n\[Ende von Teil.*\]$", "", run_tool(ctx, "read_more", {"ergebnis": key, "teil": i})) for i in range(1, total + 1)]
+    assert _letter(400) in "".join(parts).replace("\\n", "\n")  # nichts fehlt, nichts doppelt
+    shared = TurnContext(e.app, None, "person_anna", "shared", 3000, touched_docs=[])
+    assert "Liegt nicht mehr vor" in run_tool(shared, "read_more", {"ergebnis": key, "teil": 1})  # bleibt beim Owner
+
+
+def test_mail_with_several_text_parts_and_answers_below_the_quote():
+    from stan.connectors.google import _own_text
+    own, hidden = _own_text("Hi,\nsiehe unten.\n\nAm Mo., 21.12.2026 um 09:00 schrieb Laura:\n> Passt Freitag?\nJa, Freitag passt.\n> Und der Raum?\nIst gebucht.\n\nTimo")
+    assert "Ja, Freitag passt." in own and "Ist gebucht." in own and "Passt Freitag?" not in own and hidden
+    assert _own_text("Alles gut.\n\nTimo") == ("Alles gut.\n\nTimo", 0)
+    assert _own_text("Von: Laura\nGesendet: heute\n\nWeitergeleiteter Inhalt")[0].endswith("Weitergeleiteter Inhalt")
+
+
+def test_mail_parts_are_joined_and_big_parts_fetched(e):
+    from stan.sandbox import b64
+    e.g.add_mail("p1", "Laura <laura@example.org>", "Teile", "Erster Teil.")
+    e.g.files["p1big"] = "Dritter Teil, getrennt geliefert.".encode()
+    e.g.messages["p1"]["payload"]["parts"] += [{"mimeType": "text/plain", "body": {"data": b64("Zweiter Teil.")}},
+                                               {"mimeType": "text/plain", "body": {"attachmentId": "p1big", "size": 40}}]
+    handle = next(m["handle"] for m in e.app.google.mail_list("", 10) if m["subject"] == "Teile")
+    assert all(x in e.app.google.mail_get(handle)["body"] for x in ("Erster", "Zweiter", "Dritter"))
+
+
+def test_approval_shows_the_whole_mail(e):
+    body = _letter(60)
+    e.app.llm.steps = [step("mail_draft", to="laura@example.org", subject="Vertrag", body=body), step("mail_send", draft="ENT1"), step("answer", text="Wartet auf dich.")]
+    out = e.say("Schreib laura@example.org das und schick es ab")
+    assert "Viele Grüße\nTimo" in out and "Vorschau gekürzt" not in out
+
+
+def test_remembering_does_not_reread_the_fixed_prompt(e):
+    e.app.llm.steps = [step("answer", text="Hi.")]
+    e.say("was geht")
+    before = e.app.llm.calls[-1][1][0]["content"]
+    e.app.llm.steps = [step("remember", text="Mag Tee"), step("answer", text="Gemerkt."), step("answer", text="Ruhig.")]
+    e.say("Merk dir, ich mag Tee")
+    e.say("Und sonst?")
+    last = e.app.llm.calls[-1][1]
+    assert last[0]["content"] == before and "Mag Tee" in last[1]["content"]
+    z = e.app.sessions.last_times(1)[0][1]
+    assert set(z) >= {"gesamt", "warten", "lesen", "schreiben"}
+
+
+def test_times_command_shows_where_the_time_went(e, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from stan import cli
+    monkeypatch.setattr(cli, "_app", lambda a: e.app)
+    cli.cmd_zeiten(SimpleNamespace(n=5))
+    assert "Noch keine Messwerte" in capsys.readouterr().out
+    e.app.llm.steps = [step("mail_search", query="in:inbox"), step("answer", text="Drei neue.")]
+    e.say("Was ist neu? geheimes Wort Ananas")
+    cli.cmd_zeiten(SimpleNamespace(n=5))
+    out = capsys.readouterr().out
+    assert "warten" in out and "mail_search" in out and "Ananas" not in out  # nur Zahlen, keine Inhalte

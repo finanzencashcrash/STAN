@@ -121,6 +121,12 @@ def truncate_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
     return text[:limit], True
 
 
+def clip(text: str, limit: int, note: str = "Auszug, nur hier gekürzt; das Original ist länger") -> str:
+    """Kürzen, aber nie still: Sonst hält das Modell (oder der Owner) den Anfang für das Ganze."""
+    text = text or ""
+    return text if len(text) <= limit else f"{text[:limit]} …[{note}]"
+
+
 def compact_ids(ids: list[str], keep: int = 4) -> str:
     """["T3","T4",…,"T39"] -> "T3, T4, T5, T6 … T39 (37)" – lange ID-Listen blähen sonst Prompt und Antworten auf."""
     ids = list(ids)

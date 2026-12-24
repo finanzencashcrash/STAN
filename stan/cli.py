@@ -463,6 +463,20 @@ def _speed(calls: list[dict]) -> dict:
     return {"aufrufe": len(calls), "prompt": prompt, "cache_pct": round(100 * cached / prompt) if prompt else 0}
 
 
+def cmd_zeiten(args) -> int:
+    """Wofür die Zeit der letzten Antworten draufging – gemessen im echten Betrieb, ohne das Modell zu benutzen."""
+    app = _app(args)
+    rows = app.sessions.last_times(args.n)
+    if not rows:
+        print("Noch keine Messwerte. Sie entstehen ab jetzt mit jeder Antwort.")
+        return 0
+    print(f"{'Wann':<12} {'gesamt':>7} {'warten':>7} {'lesen':>7} {'schreiben':>9} {'rest':>6}   neu gelesen / aus dem Cache / geschrieben (Token), Schritte")
+    for when, z in rows:
+        print(f"{when:<12} {z['gesamt']:>6.0f}s {z['warten']:>6.0f}s {z['lesen']:>6.0f}s {z['schreiben']:>8.0f}s {z['rest']:>5.0f}s   "
+              f"{z['gelesen']} / {z['aus_cache']} / {z['geschrieben']}, {z['aufrufe']} Modellaufrufe: {', '.join(z['schritte']) or 'direkt geantwortet'}")
+    return 0
+
+
 def cmd_bench(args) -> int:
     """Benchmark (Blueprint §9.2): kalt (neues Gespräch) und warm (Folgefrage), Median, langsamster Lauf,
     Modellaufrufe pro Antwort, Cache-Anteil, Einlese-/Schreibtempo."""
@@ -588,6 +602,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max", type=int)
     s.add_argument("--file")
     s.set_defaults(fn=cmd_cards)
+    s = sub.add_parser("zeiten", help="Wofür die Zeit der letzten Antworten draufging")
+    s.add_argument("-n", type=int, default=15)
+    s.set_defaults(fn=cmd_zeiten)
     s = sub.add_parser("bench", help="LLM-/Agenten-Benchmark")
     s.add_argument("--runs", type=int, default=3)
     s.set_defaults(fn=cmd_bench)

@@ -31,13 +31,10 @@ def refresh(app) -> bool:
     conv = app.sessions.latest("owner", "owner")
     if not conv or not app.cfg.llm.warmup:
         return False
-    mark = warm_mark(conv, app.agent.static_prompt(conv))
+    mark = warm_mark(conv, app.agent.warm_text(conv))
     if getattr(app, "warm_mark", None) == mark:
         return False
-    messages = app.agent.warm_messages(conv)
-    if messages[-1]["role"] != "user":
-        messages.append({"role": "user", "content": "."})
-    app.llm.chat(messages, slot=conv.slot(app.cfg.llm.slots), max_tokens=1, priority="background", preempt=False)
+    app.llm.chat(app.agent.warm_messages(conv), slot=conv.slot(app.cfg.llm.slots), max_tokens=1, priority="background", preempt=False)
     app.warm_mark = mark
     log.info("Gespräch neu eingelesen: %s", conv.conv_id)
     return True

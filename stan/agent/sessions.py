@@ -14,7 +14,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..util import iso, new_id
+from ..util import BERLIN, clip, iso, new_id, parse_iso
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -126,7 +126,7 @@ class SessionStore:
                 f"JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
                 "ORDER BY m.id DESC LIMIT ?", [*(f"%{w}%" for w in words), *params, limit]).fetchall()
         return [{"wann": r["created_at"][:16].replace("T", " "), "von": "du" if r["role"] == "user" else "STAN",
-                 "kanal": r["channel"], "text": r["content"][:500]} for r in rows]
+                 "kanal": r["channel"], "text": clip(r["content"], 500)} for r in rows]
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
         with self._lock, self.conn:
@@ -182,6 +182,12 @@ class SessionStore:
         rows = self.conn.execute("SELECT m.role, m.content FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
                                  "WHERE c.scope=? AND c.role=? ORDER BY m.id DESC LIMIT ?", (scope, role, limit)).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    def last_times(self, n: int = 15) -> list[tuple[str, dict]]:
+        """Gemessene Zeiten der letzten Antworten, älteste zuerst (ohne Inhalte)."""
+        rows = self.conn.execute("SELECT created_at, meta FROM messages WHERE role='assistant' AND meta LIKE '%\"zeit\"%' "
+                                 "ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+        return [(f"{parse_iso(r['created_at']).astimezone(BERLIN):%d.%m. %H:%M}", json.loads(r["meta"])["zeit"]) for r in reversed(rows)]
 
     def latest(self, scope: str, role: str) -> Conversation | None:
         """Das Gespräch, in dem zuletzt geschrieben wurde."""

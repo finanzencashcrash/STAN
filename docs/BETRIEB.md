@@ -495,7 +495,7 @@ löscht STAN nie selbst (kein `prune`).
 |---|---|
 | „Das Sprachmodell ist gerade nicht erreichbar“ | `systemctl --user status stan-llm`, `journalctl --user -u stan-llm` |
 | Erste Antwort langsam, danach schnell | normal: Der Slot-Cache wird beim ersten Mal gefüllt |
-| Jede Antwort langsam | `/status` → `cache_n` niedrig? Dann stimmt etwas mit dem Slot nicht, oder der Kontext ist voll. `stan doctor` |
+| Jede Antwort langsam | `stan zeiten` zeigt je Antwort, wofür die Zeit draufging (warten, lesen, schreiben), nur Zahlen, keine Inhalte. `/status` → `cache_n` niedrig? Dann stimmt etwas mit dem Slot nicht, oder der Kontext ist voll. `stan doctor` |
 | Self-Chat reagiert nicht | `stan doctor`; im Sidecar-Log nach „WhatsApp verbunden“ suchen; nur der Chat „Nachricht an dich selbst“ zählt |
 | WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
 | Suche findet nichts | `stan reindex` |
@@ -628,6 +628,12 @@ Dokumente aufbereiten, Recherchen oder Lernkarten laufen im Hintergrund. Klappt 
 selbst neu. Erst wenn das nichts hilft, steht es einmal im Briefing, mit Namen und Grund, nicht jeden Morgen wieder. Nach 14 Tagen
 verfällt es. Prüfungen und Abläufe, die etwas doppelt anlegen könnten, wiederholt er nicht von allein.
 Du kannst jederzeit in eigenen Worten fragen, was läuft oder hängt, und es nachholen oder verwerfen lassen, auch einzeln.
+
+## Lange Mails, Dokumente und Seiten
+
+Was nicht auf einmal in den Arbeitsspeicher des Modells passt, teilt STAN in Teile und liest bei Bedarf weiter. Jedes gekürzte
+Ergebnis sagt dem Modell, dass sein Werkzeug gekürzt hat und nicht der Absender. Zitierte ältere Mails unter einer Antwort lässt
+STAN zuerst weg und kann sie nachladen. In der Freigabefrage steht die Mail, wie sie rausgeht (ab 6000 Zeichen mit Hinweis gekürzt).
 
 ## STAN denkt von sich aus mit
 

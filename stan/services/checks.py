@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 import jsonschema
 
 from ..llm.client import LLMBusy
-from ..util import BERLIN, iso, sha256_bytes
+from ..util import BERLIN, clip, iso, sha256_bytes
 
 log = logging.getLogger("stan.checks")
 
@@ -216,7 +216,7 @@ class Checks:
 
 
 # ---------------- Ausführung ----------------
-READ_TOOLS = ["search", "read_document", "list_documents", "table_query", "describe_table", "calc", "chat_search",
+READ_TOOLS = ["read_more", "search", "read_document", "list_documents", "table_query", "describe_table", "calc", "chat_search",
               "list_reminders", "mail_search", "mail_read", "mail_draft", "calendar_list", "web_search", "web_open",
               "weather", "news", "kairos_read", "kairos_capture", "set_reminder"]
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
@@ -274,7 +274,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
     ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[])
     names = [n for n in available_tools(app) if tools is None or n in tools]
     now = datetime.now(BERLIN)
-    last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{check['last_result'][:1200]}" \
+    last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{clip(check['last_result'], 1200)}" \
         if check.get("last_ts") and check.get("last_result") else ""
     messages = [{"role": "system", "content": SYSTEM.format(owner=app.cfg.owner_name)},
                 {"role": "user", "content": f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}\nAuftrag „{check['title']}“:\n"

@@ -12,6 +12,8 @@ import logging
 import re
 import time
 
+from ..util import clip
+
 log = logging.getLogger("stan.ahead")
 TOOLS = ["mail_search", "mail_read", "calendar_list", "search", "read_document", "chat_search", "list_reminders", "weather"]
 TASK = """Denk für den Owner voraus. Unten steht, was in den nächsten zwei Wochen ansteht, was im Posteingang liegt und worüber ihr zuletzt
@@ -88,7 +90,7 @@ def recent_talk(app, limit: int = 30, chars: int = 6000) -> list[tuple[str, str]
     """Die letzten Nachrichten als (Wer, Text), je eine Zeile."""
     out: list[tuple[str, str]] = []
     for r in reversed(app.sessions.tail("owner", "owner", limit)):
-        text = " ".join(r["content"].split())[:500]
+        text = clip(" ".join(r["content"].split()), 500)
         if chars < len(text):
             break
         chars -= len(text)
@@ -101,12 +103,12 @@ def overview(app) -> str:
     from datetime import date, timedelta
     from ..agent.tools import TOOLS as ALL, TurnContext, run_tool
     from .checks import available_tools
-    ctx = TurnContext(app, None, "owner", "runtime", 1800, touched_docs=[])
+    ctx = TurnContext(app, None, "owner", "runtime", 1800, touched_docs=[], can_continue=False)
     today = date.today()
     asks = {"calendar_list": {"from": today.isoformat(), "to": (today + timedelta(days=14)).isoformat()},
             "mail_search": {"query": "in:inbox newer_than:14d", "max": 12}, "list_reminders": {}}
     names = [n for n in asks if n in available_tools(app) and n in ALL]
-    return "\n\n".join(f"<{n}>\n{run_tool(ctx, n, asks[n])[:5000]}\n</{n}>" for n in names)
+    return "\n\n".join(f"<{n}>\n{run_tool(ctx, n, asks[n])}\n</{n}>" for n in names)
 
 
 def think(app, heartbeat=None) -> str | None:

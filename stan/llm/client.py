@@ -136,6 +136,7 @@ class LLMClient:
         if json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
             body["temperature"] = min(body["temperature"], 0.2)
+        start = time.monotonic()
         if priority == "interactive":
             comp = self._run_chat(body, on_token)
         else:
@@ -143,7 +144,9 @@ class LLMClient:
         comp.text = THINK_RE.sub("", comp.text).strip()
         self.last = comp
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
-                                         "gen": comp.completion_tokens, "ms": comp.total_ms}])[-50:]
+                                         "gen": comp.completion_tokens, "ms": comp.total_ms, "chat": priority == "interactive", "start": start,
+                                         "wait_ms": max(0.0, (time.monotonic() - start) * 1000 - comp.total_ms),
+                                         "read_ms": comp.prompt_ms, "write_ms": comp.gen_ms}])[-50:]
         return comp
 
     def _generate(self, body: dict, on_token, background: bool = False) -> Completion:

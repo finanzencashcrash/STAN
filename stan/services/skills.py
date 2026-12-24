@@ -22,7 +22,7 @@ from datetime import datetime
 import jsonschema
 
 from ..agent.numbers import unsupported
-from ..util import BERLIN, atomic_write_text, iso
+from ..util import BERLIN, atomic_write_text, clip, iso
 
 log = logging.getLogger("stan.skills")
 
@@ -293,7 +293,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     if sk.get("kind") == "anleitung":
         raise SkillError(f"{name} ist eine Anleitung, kein Ablauf")
     n_ctx = app.cfg.llm.context_tokens
-    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[])
+    ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False)
     values: dict[str, str] = {"eingabe": _resolve_input(app, scope, user_input, documents or [], cfg.doc_chars)}
     outputs: list[dict] = []
     now = datetime.now(BERLIN)
@@ -440,7 +440,7 @@ def report(res: dict) -> str:
         parts.append(f"Fehler in {res['error']}. Erledigt bis dahin: {len(res['outputs'])} von {res['steps_total']} "
                      "Schritten. „verbessere den Skill“ oder Eingabe prüfen.")
     for a in res["approvals"]:
-        parts.append(f"Freigabe nötig [{a.short_code}]: {a.summary}\n{a.preview[:800]}\n"
+        parts.append(f"Freigabe nötig [{a.short_code}]: {a.summary}\n{clip(a.preview, 6000)}\n"
                      f"'ok {a.short_code}' oder 'nein {a.short_code}' (gültig bis {a.until()})")
     if res["document_id"]:
         parts.append(f"Alle Schritte als {res['document_id']} abgelegt.")

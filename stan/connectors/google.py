@@ -32,7 +32,7 @@ from email.utils import getaddresses, parseaddr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
-from ..util import atomic_write_text, iso
+from ..util import atomic_write_text, clip, iso
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -112,12 +112,21 @@ def _html_to_text(s: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", s).strip()
 
 
-def _strip_quotes(text: str) -> str:
-    """Zitierte Vorgängermails abschneiden – spart Kontext und verhindert, dass Altes als neu gilt."""
-    cut = re.search(r"(?m)^(Am .{5,80} schrieb .{1,80}:|On .{5,80} wrote:|-----\s*Original Message|Von: .+\nGesendet:)", text)
-    if cut:
-        text = text[:cut.start()]
-    return "\n".join(l for l in text.splitlines() if not l.startswith(">")).strip()
+QUOTE_HEAD = re.compile(r"(?m)^(Am .{5,80} schrieb .{1,80}:|On .{5,80} wrote:|-----\s*(Original Message|Ursprüngliche Nachricht)|Von: .+\n(Gesendet|Datum):)")
+
+
+def _own_text(text: str) -> tuple[str, int]:
+    """Neuer Text ohne die zitierten Vorgängermails und wie viele Zeichen dafür wegfallen. Antworten unter oder zwischen Zitaten
+    gehören zum neuen Text; ob etwas fehlt, erfährt der Leser immer."""
+    text = text.strip()
+    m = QUOTE_HEAD.search(text)
+    head, tail = (text[:m.start()], text[m.start():]) if m else (text, "")
+    if tail and re.search(r"(?m)^>", tail):  # mit „>“ zitiert: alles ohne „>“ hat der Absender selbst geschrieben
+        lines = tail.splitlines()
+        first = next(i for i, l in enumerate(lines) if l.startswith(">"))
+        head += "\n".join(lines[first:])
+    own = re.sub(r"\n{3,}", "\n\n", "\n".join(l for l in head.splitlines() if not l.startswith(">"))).strip()
+    return (own, len(text) - len(own)) if own else (text, 0)  # nur Weitergeleitetes: dann ist das der Inhalt
 
 
 class Google:
@@ -362,10 +371,23 @@ class Google:
                 return
             atts.append({"filename": part["filename"], "attachment_id": body.get("attachmentId", ""), "size": body.get("size", 0),
                          "mime": mime, **({"data": body["data"]} if body.get("data") else {})})
-        elif mime in ("text/plain", "text/html") and body.get("data"):
-            texts.setdefault(mime, _unb64url(body["data"]).decode("utf-8", "replace"))
+        elif mime in ("text/plain", "text/html") and (body.get("data") or body.get("attachmentId")):
+            texts.setdefault(mime, []).append(body)  # eine Mail kann mehrere Textteile haben, z. B. vor und nach einem Bild
         for p in part.get("parts", []) or []:
             self._walk(p, texts, atts)
+
+    def _text(self, texts: dict, message_id: str | None) -> str:
+        """Der ganze Text einer Mail. Lange Textteile liefert Gmail getrennt nach."""
+        def join(mime: str) -> str:
+            out = []
+            for b in texts.get(mime, []):
+                data = b.get("data") or (self._req("GET", f"{GMAIL}/messages/{message_id}/attachments/{b['attachmentId']}")["data"]
+                                         if message_id else "")
+                out.append(_unb64url(data).decode("utf-8", "replace"))
+            return "\n".join(out)
+        plain, rich = join("text/plain").strip(), _html_to_text(join("text/html"))
+        # manche Programme legen als reinen Text nur einen Stummel bei („Bitte im Browser ansehen“)
+        return rich if len(rich) > 400 and len(plain) < len(rich) * 0.4 else plain or rich
 
     def mail_get(self, handle: str) -> dict:
         mid, _ = self.resolve(handle, "mail")
@@ -374,17 +396,17 @@ class Google:
         texts: dict = {}
         atts: list = []
         self._walk(m.get("payload", {}), texts, atts)
-        body = texts.get("text/plain") or _html_to_text(texts.get("text/html", "")) or info["snippet"]
-        info["body"] = _strip_quotes(body)[:20000]
+        info["full"] = self._text(texts, mid) or info["snippet"]
+        info["body"], info["quoted_chars"] = _own_text(info["full"])
         info["attachments"] = atts
         return info
 
-    def attachment_text(self, info: dict, limit: int = 6000) -> str:
+    def attachment_text(self, info: dict, limit: int | None = None) -> str:
         """Text aus den Anhängen (PDF, Word, Excel, Text) – nur zum Lesen, nichts wird abgelegt."""
         from ..documents.parsers import parse
         out = []
         atts = info.get("attachments") or []
-        share = limit // max(1, min(3, len(atts)))
+        share = limit // max(1, min(3, len(atts))) if limit else 10**9
         for a in atts[:3]:
             name = a["filename"]
             try:
@@ -393,11 +415,14 @@ class Google:
                 p = parse(self.attachment(info["handle"], a), name)
                 text = "\n".join(s.text for s in p.segments)
                 for t in p.tables:
-                    text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:30]])
+                    text += "\n" + "\n".join(" | ".join(str(x) for x in row) for row in [t.columns, *t.rows[:200]])
+                    text += f"\n…[{len(t.rows) - 200} weitere Zeilen, mail_attachment legt die Datei ganz ab]" if len(t.rows) > 200 else ""
                 text = text.strip()
-                out.append(f"<anhang name=\"{name}\">\n{text[:share] or '(kein Text lesbar, evtl. Scan)'}\n</anhang>")
+                out.append(f"<anhang name=\"{name}\">\n{clip(text, share) or '(kein Text lesbar, evtl. Scan)'}\n</anhang>")
             except Exception as exc:
                 out.append(f"<anhang name=\"{name}\">(nicht lesbar: {exc.__class__.__name__})</anhang>")
+        if len(atts) > 3:
+            out.append("Noch nicht gelesen: " + ", ".join(a["filename"] for a in atts[3:]) + " (mail_attachment holt sie)")
         return "\n".join(out)
 
     def attachment(self, handle: str, att: dict) -> bytes:
@@ -469,7 +494,7 @@ class Google:
         atts: list = []
         self._walk(m.get("payload", {}), texts, atts)
         return {"attachments": [a["filename"] for a in atts], "handle": handle.upper(), "draft_id": did, "to": hd.get("to", ""), "cc": hd.get("cc", ""),
-                "subject": hd.get("subject", ""), "body": texts.get("text/plain") or _html_to_text(texts.get("text/html", ""))}
+                "subject": hd.get("subject", ""), "body": self._text(texts, m.get("id"))}
 
     def draft_send(self, handle: str) -> dict:
         if not self.draft_get(handle)["to"]:

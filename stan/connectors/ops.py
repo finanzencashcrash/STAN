@@ -104,7 +104,7 @@ def _send_describe(app, a, scope):
     if d["attachments"]:
         cc += "\nAnhänge: " + ", ".join(d["attachments"])
     return (f"Mail senden an {d['to']}: {d['subject']}",
-            f"An: {d['to']}{cc}\nBetreff: {d['subject']}\n\n{d['body'][:3000]}")
+            f"An: {d['to']}{cc}\nBetreff: {d['subject']}\n\n{d['body']}")
 
 
 def _send_state(app, a, scope):

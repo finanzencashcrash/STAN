@@ -18,7 +18,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from ..util import BERLIN, iso
+from ..util import BERLIN, clip, iso
 
 log = logging.getLogger("stan.mail")
 DATE_OR_EMPTY = {"type": "string", "pattern": r"^(|\d{4}-\d{2}-\d{2})$"}
@@ -56,7 +56,7 @@ DRAFT_SYSTEM = """You are STAN, writing a reply in the name of {owner}. It is sa
 
 def _mail_block(info: dict) -> str:
     return (f"<mail>\nVon: {info['from']}\nAn: {info['to']}\nDatum: {info['date']}\nBetreff: {info['subject']}\n\n"
-            f"{info['body'][:4000]}\n" + (info.get("attachment_text") or "") + "\n</mail>")
+            f"{clip(info['body'], 12000)}\n" + (info.get("attachment_text") or "") + "\n</mail>")
 
 
 def poll(app) -> int:
@@ -80,7 +80,7 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     g = app.google
     info = g.mail_get(handle)
     if info.get("attachments") and not info["bulk"]:
-        info["attachment_text"] = g.attachment_text(info)
+        info["attachment_text"] = g.attachment_text(info, 6000)
     owner = app.cfg.owner_name
     result: dict = {"mail": handle, "von": info["from_name"], "betreff": info["subject"]}
     if info["bulk"]:

@@ -66,7 +66,7 @@ def run_research(app, scope: str, topic: str) -> dict:
         if len((p.get("text") or "").strip()) < 200:
             continue
         sources.append({"n": len(sources) + 1, "url": url, "title": p.get("titel") or h.get("titel") or url,
-                        "text": p["text"]})
+                        "text": p["text"] + (" …[Auszug, die Seite geht weiter]" if p.get("gekürzt") else "")})
     if not sources:
         raise ResearchError("Keine lesbaren Quellen gefunden (SearXNG erreichbar? Thema zu speziell?).")
     blocks = "\n\n".join(f"<quelle nr=\"{s['n']}\" titel=\"{s['title'][:120]}\">\n{s['text']}\n</quelle>" for s in sources)
