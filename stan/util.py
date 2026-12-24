@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import tempfile
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -133,3 +134,17 @@ def compact_ids(ids: list[str], keep: int = 4) -> str:
     if len(ids) <= keep + 1:
         return ", ".join(ids)
     return ", ".join(ids[:keep]) + f" … {ids[-1]} ({len(ids)})"
+
+
+def fold(s: str | None) -> str:
+    """Kleinschreibung ohne Akzente und Umlautpunkte, zum Vergleichen."""
+    return "".join(c for c in unicodedata.normalize("NFD", (s or "").lower().replace("ß", "ss")) if not unicodedata.combining(c))
+
+
+def stem(word: str) -> str:
+    """Beugungsendung weg, damit „Rechnungen“ auch „Rechnung“ findet. Bewusst grob: gesucht wird damit am Wortanfang."""
+    w = word.lower()
+    for end in ("ern", "en", "er", "es", "em", "e", "n", "s"):
+        if w.endswith(end) and len(w) - len(end) >= 5:
+            return w[: -len(end)]
+    return w

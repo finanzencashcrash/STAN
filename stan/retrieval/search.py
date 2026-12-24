@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..util import iso, split_frontmatter
+from ..util import fold, iso, split_frontmatter, stem
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunks (
@@ -85,14 +85,13 @@ def split_text(text: str) -> list[str]:
     return out
 
 
+def words(q: str) -> list[str]:
+    return list(dict.fromkeys(t for t in re.findall(r"[\wäöüÄÖÜß]+", q.lower()) if t not in STOPWORDS and (len(t) > 1 or t.isdigit())))
+
+
 def fts_query(q: str) -> str | None:
-    toks = [t for t in re.findall(r"[\wäöüÄÖÜß]+", q.lower()) if t not in STOPWORDS and (len(t) > 1 or t.isdigit())]
-    if not toks:
-        return None
-    parts = []
-    for t in dict.fromkeys(toks):
-        parts.append(f'"{t}"*' if len(t) >= 4 and not t.isdigit() else f'"{t}"')
-    return " OR ".join(parts)
+    parts = [f'"{stem(t)}"*' if len(t) >= 4 and not t.isdigit() else f'"{t}"' for t in words(q)]
+    return " OR ".join(parts) or None
 
 
 class SearchService:
@@ -105,6 +104,7 @@ class SearchService:
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self.conn.create_function("fold", 1, fold, deterministic=True)
 
     # ---------- Indexierung ----------
     def _replace(self, ref_id: str, rows: list[tuple]) -> None:
@@ -215,6 +215,16 @@ class SearchService:
             for rank, r in enumerate(rows):
                 ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 1.0 / (60 + rank)
                 rows_by_id[r["chunk_id"]] = r
+        # Deutsch setzt Wörter zusammen: „Vertrag“ soll auch den „Mietvertrag“ finden. Zählt schwächer als ein Treffer am Wortanfang.
+        parts = [fold(stem(t)) for t in words(query) if len(t) >= 5 and not t.isdigit()][:6]
+        if parts:
+            score = " + ".join(["(instr(t, ?) > 0)"] * len(parts))
+            with self._lock:
+                rows = self.conn.execute(f"SELECT *, {score} AS r FROM (SELECT c.*, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where}) "
+                                         "WHERE r > 0 ORDER BY r DESC LIMIT 40", parts + params).fetchall()
+            for rank, r in enumerate(rows):
+                ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 0.5 / (60 + rank)
+                rows_by_id.setdefault(r["chunk_id"], r)
         # exakte Zahlen/Codes zusätzlich wörtlich suchen (z. B. „1,7“, „BWL-201“)
         for lit in re.findall(r"\b[\w-]*\d[\w.,/-]*\b", query)[:3]:
             with self._lock:

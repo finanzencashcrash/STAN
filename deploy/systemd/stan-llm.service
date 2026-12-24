@@ -1,6 +1,8 @@
 [Unit]
 Description=STAN LLM (llama.cpp server, CPU)
 After=network.target
+# nie aufgeben, auch nicht nach vielen Fehlstarts hintereinander
+StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=%h/.config/stan/llama.env
@@ -13,7 +15,7 @@ ExecStart=/bin/sh -c 'exec "$LLAMA_BIN" -m "$LLAMA_MODEL" --host 127.0.0.1 --por
   --jinja --cache-reuse 256 -fa auto -ngl 0 --no-webui \
   --slot-save-path %h/.cache/stan/slots --metrics $LLAMA_EXTRA'
 ExecStartPre=/bin/mkdir -p %h/.cache/stan/slots
-Restart=on-failure
+Restart=always
 RestartSec=5
 Nice=-2
 

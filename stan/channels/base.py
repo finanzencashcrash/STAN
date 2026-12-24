@@ -171,10 +171,11 @@ class ChannelHub:
     def _interrupted(self, since: float | None) -> str:
         if not since:
             return ""
-        from ..util import iso
-        rows = self.app.db.query("SELECT operation, target_ref, state FROM executions WHERE state IN ('committed','outcome_unknown') AND created_at>=? ORDER BY created_at",
+        from ..util import clip, iso
+        rows = self.app.db.query("SELECT operation, args_json, state FROM executions x WHERE state IN ('committed','outcome_unknown') AND created_at>=? AND EXISTS "
+                                 "(SELECT 1 FROM audit_events a WHERE a.execution_id=x.execution_id AND a.actor_role!='system') ORDER BY created_at",
                                  (iso(datetime.fromtimestamp(since, timezone.utc)),))
-        done = "; ".join(f"{r['operation']} {r['target_ref'] or ''}".strip() + (" (lief gerade, Ergebnis unklar)" if r["state"] != "committed" else "") for r in rows)
+        done = "; ".join(f"{r['operation']} {clip(r['args_json'] or '', 160)}" + (" (lief gerade, Ergebnis unklar)" if r["state"] != "committed" else "") for r in rows[-25:])
         return ("Bei dieser Nachricht wurde STAN durch einen Neustart unterbrochen und fängt noch einmal an. "
                 + (f"Seitdem schon ausgeführt, nicht wiederholen: {done}" if done else "Ausgeführt war noch nichts."))
 
@@ -365,9 +366,15 @@ class ChannelHub:
             return "", "Nichts Verständliches gehört. Rauschen ist kein Auftrag."
         return heard, None
 
+    def asked_in(self, code: str):
+        """Das Gespräch, in dem diese Freigabe zur Frage stand."""
+        mine = [c for c in self.app.sessions.list() if c.role == "owner"]
+        return next((c for c in mine if any(code in m["content"] for m in self.app.sessions.history(c.conv_id, 30))), None) or self._owner_conv()
+
     def _owner_conv(self):
-        """Das Gespräch, in dem der Owner zuletzt per WhatsApp geschrieben hat (dort antwortet er auch auf Meldungen)."""
-        return next((c for c in self.app.sessions.list() if c.role == "owner" and c.channel == "whatsapp"), None)
+        """Das Gespräch, in dem der Owner Meldungen liest und beantwortet: WhatsApp, ohne WhatsApp die Web-Oberfläche."""
+        mine = [c for c in self.app.sessions.list() if c.role == "owner"]
+        return next((c for c in mine if c.channel == "whatsapp"), None) or next((c for c in mine if c.channel == "web"), None)
 
     def notify_owner(self, text: str, *, push: str | None = None, push_kind: str = "reminders", files=None,
                      remember: bool | str = True) -> bool:
@@ -383,13 +390,15 @@ class ChannelHub:
         if wa and target:
             delivered = self.send("whatsapp", target, text=text)
             self._send_files("whatsapp", target, files)
-            if remember:
-                try:
-                    c = self._owner_conv()
-                    if c:
-                        self.app.sessions.add(c.conv_id, "assistant", remember if isinstance(remember, str) else text, {"announce": False, "notice": True})
-                except Exception as exc:
-                    log.warning("Meldung nicht im Verlauf: %s", exc)
+        elif files:
+            text += "\n\nDateien abgelegt: " + ", ".join(self.app.finance.export("owner", files))
+        if remember:
+            try:
+                c = self._owner_conv()
+                if c:
+                    self.app.sessions.add(c.conv_id, "assistant", remember if isinstance(remember, str) else text, {"announce": False, "notice": True})
+            except Exception as exc:
+                log.warning("Meldung nicht im Verlauf: %s", exc)
         pusher = self.app.push
         if pusher.enabled and (push or not delivered) and getattr(pusher.cfg, push_kind, True):
             pusher.send(push or "STAN: Neue Nachricht", "Details in WhatsApp oder in der STAN-Web-UI.",

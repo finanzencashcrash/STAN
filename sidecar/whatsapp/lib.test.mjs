@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classify, OutboundCache, quotedOf, selfIdsOf, isSelfChat } from "./lib.mjs";
+import { classify, extraText, OutboundCache, quotedOf, Relay, textOf, selfIdsOf, isSelfChat } from "./lib.mjs";
 
 const me = selfIdsOf({ id: "491701234567:12@s.whatsapp.net", lid: "123456789012345:12@lid" });
 const base = (key, extra = {}) => ({
@@ -68,4 +68,37 @@ test("quotedOf liefert zitierten Text", () => {
   assert.equal(quotedOf({ conversation: "x" }), null);
   const doc = { extendedTextMessage: { text: "?", contextInfo: { stanzaId: "Q2", quotedMessage: { documentMessage: { fileName: "a.pdf" } } } } };
   assert.equal(quotedOf(doc).text, "[Datei: a.pdf]");
+});
+
+test("Relay hält Nachrichten in der Reihenfolge, bis STAN sie annimmt", async () => {
+  const got = [];
+  let down = 2;
+  const r = new Relay(async (x) => (down-- > 0 ? false : (got.push(x), true)), { wait: 1 });
+  const first = r.push("a");
+  r.push("b");
+  await first;
+  assert.deepEqual(got, ["a", "b"]);
+  assert.equal(r.queue.length, 0);
+});
+
+test("Nachholen: was während der Pause kam, aber kein alter Verlauf", () => {
+  const now = Date.now(), since = now - 10 * 3_600_000;
+  const at = (h, id) => classify(base({ remoteJid: "491701234567@s.whatsapp.net", fromMe: true, id },
+    { upsertType: "append", timestampMs: now - h * 3_600_000, connectedAt: now, since }));
+  assert.ok(at(8, "nachts"));
+  assert.equal(at(30, "alt"), null);
+});
+
+test("eigene Antworten werden auch nach einem Neustart erkannt", () => {
+  const old = new OutboundCache();
+  old.remember("X");
+  const again = new OutboundCache(undefined, [...old.map]);
+  assert.equal(classify(base({ remoteJid: "491701234567@s.whatsapp.net", fromMe: true, id: "X" }, { outbound: again })), null);
+});
+
+test("Standort, Kontakt und Umfrage kommen als Text an", () => {
+  assert.match(textOf({ locationMessage: { name: "Hafen", degreesLatitude: 54.3, degreesLongitude: 10.1 } }), /Hafen \(54.3, 10.1\)/);
+  assert.match(extraText({ contactMessage: { displayName: "Lena", vcard: "BEGIN:VCARD\nitem1.TEL;waid=49151:+49 151 1\nEND:VCARD" } }), /Lena\nTEL: \+49 151 1/);
+  assert.equal(extraText({ pollCreationMessage: { name: "Wann?", options: [{ optionName: "Mo" }, { optionName: "Di" }] } }), "[Umfrage] Wann?: Mo / Di");
+  assert.equal(extraText({ conversation: "x" }), "");
 });

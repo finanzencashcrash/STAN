@@ -192,15 +192,16 @@ def create_app(app, worker=None) -> FastAPI:
                                      expected_payload_sha256=body.get("payload_sha256"))
         except ApprovalError as exc:
             raise HTTPException(409, str(exc)) from exc
+        text, action, res = await asyncio.to_thread(app.agent.settle, a, approve)
+        c = app.channels.asked_in(a.short_code)
+        if c:  # sonst hielte das Modell die Freigabe im Gespräch noch für offen
+            app.sessions.add(c.conv_id, "assistant", text, {"actions": [action], "announce": False, "notice": True})
         if not approve:
             return {"status": "denied"}
-        app.ledger.release_approved(a.approval_id)
-        p = a.payload
-        res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=a.approval_id)
-        if res.ok and app.approvals.resumes(a.approval_id):
+        if c and res.ok and app.approvals.resumes(a.approval_id):
             def go_on():
-                r = app.agent.carry_on(a.summary, f"Freigegeben und erledigt: {a.summary}\n{json.dumps(res.data, ensure_ascii=False)[:2000]}")
-                if r:
+                r = app.agent.carry_on(c, a.summary)
+                if c.channel == "whatsapp" or r.files:
                     app.channels.notify_owner(r.text, files=r.files, remember=False)
             threading.Thread(target=go_on, daemon=True, name="carry-on").start()
         return {"status": res.status, "message": res.message, "data": res.data}

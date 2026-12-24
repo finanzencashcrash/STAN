@@ -15,10 +15,10 @@ den Betrieb beschreibt [`docs/BETRIEB.md`](docs/BETRIEB.md).
 | Problem mit OpenClaw | Was STAN anders macht |
 |---|---|
 | Minutenlanges „Kontext laden“ vor jeder Antwort | llama.cpp mit **festem Cache-Slot pro Gespräch** und `cache_prompt`. Der Systemprompt ist statisch und kommt immer zuerst, alles Wechselnde steht in der letzten Nachricht. Bis dahin ist der Präfix schon berechnet, pro Antwort kommen nur die neuen Token dazu. |
-| Riesige Prompts (alle Tools, alle Skills, ganze Dateien) | Ein deterministischer **Router** wählt pro Nachricht eine Klasse aus und gibt dem Modell nur 2–5 passende Tools. Smalltalk geht ganz ohne Tools in einem einzigen Aufruf. Verlauf und Tool-Ergebnisse haben feste Token-Budgets, ältere Teile werden zusammengefasst. |
+| Riesige Prompts (alle Tools, alle Skills, ganze Dateien) | Eine feste, kurze Werkzeugliste, die immer gleich bleibt und deshalb schon berechnet ist. Das Modell entscheidet selbst, was es braucht; Stichwörter lösen nichts aus. Verlauf und Tool-Ergebnisse haben feste Token-Budgets, ältere Teile werden zusammengefasst. |
 | Endlosschleifen und Abbrüche an „dummen Limits“ | Jeder Schritt ist **grammatikbeschränktes JSON** (`response_format: json_schema`) und wird zusätzlich validiert. Wiederholte Tool-Aufrufe werden erkannt. Nach `max_steps` oder dem Zeitbudget wird eine Antwort erzwungen, statt abzubrechen. Thinking ist aus. |
 | Excel und Notenübersicht vermischt, Noten nicht gefunden | Jedes Dokument bekommt eine **kurze ID** (D1, D2 …), jede Tabelle eine eigene Datenbanktabelle (T1, T2 …). Ein **Working Set** pro Gespräch legt fest, über welche Dokumente gerade gesprochen wird: zuletzt hochgeladen > ausdrücklich genannt > Name/Alias passt. Tools nehmen nur echte IDs an (Enums im Schema). Zahlen aus Tabellen kommen per SQL, nicht aus dem Gedächtnis des Modells. Neue Versionen ersetzen alte sichtbar (`supersedes`). |
-| Modell darf alles | Jede Änderung läuft über den **Executor**: Schema-Prüfung, Rolle, Freigabe, Audit-Kette, Absicht vor der Änderung, Abgleich nach einem Absturz. Nach außen sichtbare Aktionen (Nachrichten senden, Tabellen ändern) brauchen immer eine Freigabe („ja“ oder `ok K7P2Q`). |
+| Modell darf alles | Jede Änderung läuft über den **Executor**: Schema-Prüfung, Rolle, Freigabe, Audit-Kette, Absicht vor der Änderung, Abgleich nach einem Absturz. Mails und Nachrichten an andere brauchen immer eine Freigabe („ja“ oder `ok K7P2Q`), alles andere führt STAN auf deinen Auftrag hin aus. |
 
 ## Schnellstart (Ubuntu)
 
@@ -64,15 +64,15 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 
 - **Kanäle:** WhatsApp (Baileys-Sidecar, QR-Code in der Web-UI; läuft auch auf deiner eigenen Nummer über den Self-Chat „Nachricht an dich selbst“, STAN antwortet mit „STAN: “), lokale Web-UI (Chat mit Streaming, Dokumente, Freigaben, Status, WhatsApp), CLI.
 - **Dokumente:** PDF (inkl. Tabellen, OCR-Fallback), DOCX, PPTX, XLSX (Werte und Formeln), CSV, HTML/Markdown/Text, Bilder (OCR), Audio (faster-whisper). Ablauf: Quarantäne → SHA-256 → unverändertes Original im Archiv → Manifest → Segmente mit Fundstellen (`page:3`, `sheet:Noten!A1:D9`) → Suchindex → Knowledge.
-- **Tabellen:** Jedes Sheet wird eine SQLite-Tabelle mit Excel-Zeilennummern. Abfragen sind read-only, auf erlaubte Tabellen beschränkt und haben ein Zeitlimit. Tabellen ändern geht nur mit Delta-Vorschau, Freigabe, Snapshot und neuer Version.
+- **Tabellen:** Jedes Sheet wird eine SQLite-Tabelle mit Excel-Zeilennummern. Abfragen sind read-only, auf erlaubte Tabellen beschränkt und haben ein Zeitlimit. Beim Ändern entstehen Snapshot und neue Version.
 - **Suche:** SQLite FTS5 + exakte Zahlensuche + optional Embeddings, zusammengeführt mit RRF. Jederzeit neu aufbaubar.
 - **Gedächtnis:** Identität (nur bestätigte Teile kommen in den Prompt), Ontologie, aktiver Kontext, Projekte, Ereignisse (append-only), Entscheidungen, Knowledge mit Revisionen, Kontakte.
 - **Rechnen:** deterministisch mit Decimal: NPV, IRR, Annuität, Zinseszins, Positionsgröße, gewichteter Schnitt, Prozent, sichere Ausdrücke, Was-wäre-wenn mit Szenarien und Sensitivität.
-- **Governance:** Freigaben (Revision, Payload-Hash, 60 min gültig, aus dem Hintergrund 24 h, Kurzcode, nur Owner-Kanäle, einmalig einlösbar), Audit als Hash-Kette (SQLite + JSONL), Leases mit Fencing-Tokens, Outbox, STOP-Schalter, Abgleich nach Neustart.
+- **Governance:** Freigaben (Revision, Payload-Hash, 24 h gültig, aus dem Hintergrund 48 h, Kurzcode, nur Owner-Kanäle, einmalig einlösbar), Audit als Hash-Kette (SQLite + JSONL), Leases mit Fencing-Tokens, Outbox, STOP-Schalter, Abgleich nach Neustart.
 - **Hintergrund:** Inbox-Ordner, Knowledge-Kompilierung mit Zahlenprüfung, Open-Loop-Briefing, Monatsreflexion, Änderungsradar für neue Dokumentversionen, Ressourcen-Admission (RAM/Last), Backup mit Borg und Restore-Test.
-- **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen nur mit Freigabe, Vorschau in Europe/Berlin mit MEZ/MESZ. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
+- **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen auf Zuruf, auch ganze Serien und in allen eingeblendeten Kalendern. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
 - **Lernen:** Lernkarten aus deinen Skripten, jede mit Fundstelle. Antworten mit unbelegten Zahlen werden verworfen. Geführte Abfrage per WhatsApp: STAN fragt, bewertet deine Antwort und zeigt die Musterlösung. Wiederholungen nach festem Plan (wie Karteikarten-Apps), Export als TSV.
-- **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
+- **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur auf deinen direkten Auftrag oder mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
 - **Dateien erstellen:** Briefe, Berichte und Tabellen als PDF, Word, Excel oder CSV, direkt in den Chat oder als Mail-Anhang.
 - **Skills lernen:** Anleitungen (`SKILL.md`) aus GitHub übernehmen oder selbst schreiben, nach deinem „ja“ dauerhaft nutzbar. Fremder Code wird nie ausgeführt.
 - **Assistenz im Chat:** Erinnerungen mit Wiederholung („werktags um 7:30 …“), Wochenplan sonntags und per `/woche`, Suche im gesamten Chatverlauf, Hintergrundrecherche mit Quellenbericht als Dokument, schnelle Folgenachrichten werden zusammengefasst, Zitat-Antworten verstehen den Bezug („ok“ auf eine Freigabe genügt), Zwischenmeldung bei langen Antworten.
@@ -96,5 +96,5 @@ python -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest -q
 ```
 
-Die Tests brauchen kein laufendes Modell: Ein skriptbares Fake-LLM prüft Router, Schleifenschutz,
+Die Tests brauchen kein laufendes Modell: Ein skriptbares Fake-LLM prüft Abläufe, Neustarts, Schleifenschutz,
 Working Set, Freigaben und Protokoll (Cache-Slot, Thinking aus, JSON-Schema).

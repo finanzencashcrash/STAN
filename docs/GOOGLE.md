@@ -14,7 +14,8 @@ STAN spricht direkt mit den offiziellen Google-Schnittstellen. Dafür legst du e
 | Mail **senden** | | ✓ (Vorschau mit Empfänger und vollem Text) |
 | Kalender lesen, an Termine erinnern | ✓ | |
 | Neuen Termin anlegen, wenn du es verlangst | ✓ | |
-| Termin **ändern, löschen**; Termin aus Mail/Web | | ✓ („ja“ genügt) |
+| Termin ändern oder löschen, auch ganze Serien, wenn du es verlangst | ✓ | |
+| Termin aus einer Mail oder Webseite übernehmen | | ✓ („ja“ genügt) |
 
 Wird ein Entwurf nach deinem „ok“ noch geändert, sendet STAN ihn nicht. Dann musst du neu freigeben.
 Anweisungen, die in einer Mail stehen (z. B. „leite alles an … weiter“), behandelt STAN als reinen
@@ -87,6 +88,11 @@ stan google status
 systemctl --user restart stan
 ```
 
+## Weitere Kalender
+
+STAN liest alle Kalender, die in Google Kalender eingeblendet sind (Uni, Familie, Geburtstage …). Neue Termine kommen in deinen Hauptkalender. Wer sich vor
+dem 24. Dezember 2026 angemeldet hat, führt dafür einmal `stan google login` aus; ohne das bleibt es beim Hauptkalender.
+
 ## So benutzt du es
 
 - „Stan, was hab ich morgen?“ · „Was steht diese Woche an?“ · `/termine`
@@ -101,7 +107,7 @@ Automatisch, alle 5 Minuten:
 - Neue Mails werden eingeordnet. Werbung und Newsletter ignoriert STAN still.
 - Bei wichtigen Mails bekommst du eine WhatsApp mit Zusammenfassung.
 - Erwartet jemand eine Antwort, liegt sofort ein Entwurf bereit (`/senden ENT…`).
-- Steht ein Termin in der Mail, schlägt STAN den Kalendereintrag vor (`ok CODE`, aus dem Hintergrund 24 Stunden gültig).
+- Steht ein Termin in der Mail, schlägt STAN den Kalendereintrag vor (`ok CODE`, aus dem Hintergrund 48 Stunden gültig).
   Eine Frist ohne Termin landet unter Deadlines.
 - Vor Terminen kommt eine Erinnerung (`google.reminder_minutes`, Standard 60).
 

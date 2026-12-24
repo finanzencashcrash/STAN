@@ -14,7 +14,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..util import BERLIN, clip, iso, new_id, parse_iso
+from ..util import BERLIN, clip, fold, iso, new_id, parse_iso, stem
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -71,6 +71,7 @@ class SessionStore:
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self.conn.create_function("fold", 1, fold, deterministic=True)
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(conversations)")}
         if "state" not in cols:
             self.conn.execute("ALTER TABLE conversations ADD COLUMN state TEXT NOT NULL DEFAULT '{}'")
@@ -108,25 +109,33 @@ class SessionStore:
             from ..util import utcnow
             where.append("m.created_at>=?")
             params.append(iso(utcnow() - timedelta(days=days)))
-        rows = []
-        if self.fts:
-            for joiner in (" AND ", " OR "):
-                match = joiner.join(f'"{w}"*' for w in words)
-                rows = self.conn.execute(
-                    "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM messages_fts f "
-                    "JOIN messages m ON m.id=f.rowid JOIN conversations c ON c.conv_id=m.conv_id "
-                    f"WHERE messages_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(messages_fts) LIMIT ?",
-                    [match, *params, limit]).fetchall()
-                if rows:
-                    break
-        else:
-            like = " OR ".join("lower(m.content) LIKE ?" for _ in words)
-            rows = self.conn.execute(
-                "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM messages m "
-                f"JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
-                "ORDER BY m.id DESC LIMIT ?", [*(f"%{w}%" for w in words), *params, limit]).fetchall()
+        sel = "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM "
+        rows: dict[int, sqlite3.Row] = {}
+
+        def take(found) -> bool:
+            for r in found:
+                if len(rows) < limit:
+                    rows.setdefault(r["id"], r)
+            return len(rows) >= limit
+
+        def exact(joiner: str):
+            match = joiner.join(f'"{stem(w)}"*' for w in words)
+            return self.conn.execute(sel + "messages_fts f JOIN messages m ON m.id=f.rowid JOIN conversations c ON c.conv_id=m.conv_id "
+                                     f"WHERE messages_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(messages_fts) LIMIT ?", [match, *params, limit])
+
+        def inside(joiner: str):  # auch mitten im Wort: „Vertrag“ findet „Mietvertrag“
+            like = joiner.join("instr(fold(m.content), ?) > 0" for _ in words)
+            return self.conn.execute(sel + f"messages m JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
+                                     "ORDER BY m.id DESC LIMIT ?", [*(fold(stem(w)) for w in words), *params, limit])
+
+        with self._lock:
+            # erst alles zusammen, und nur wenn das nichts findet, einzelne Wörter
+            if not (self.fts and take(exact(" AND "))):
+                take(inside(" AND "))
+            if not rows:
+                take(exact(" OR ") if self.fts else inside(" OR "))
         return [{"wann": r["created_at"][:16].replace("T", " "), "von": "du" if r["role"] == "user" else "STAN",
-                 "kanal": r["channel"], "text": clip(r["content"], 500)} for r in rows]
+                 "kanal": r["channel"], "text": clip(r["content"], 500)} for r in rows.values()]
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
         with self._lock, self.conn:

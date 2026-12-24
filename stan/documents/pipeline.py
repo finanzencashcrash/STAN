@@ -24,7 +24,7 @@ from .parsers import ParseError, parse, sniff_kind
 MAX_BYTES = 200 * 1024 * 1024
 # von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
 OWN_CHANNELS = {"skill", "erstellt"}
-ALLOWED_KINDS = {"text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
+ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
 
 
 def safe_filename(name: str) -> str:

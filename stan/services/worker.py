@@ -424,8 +424,12 @@ class Worker:
                 qref = app.documents.receive("owner", p.name, data, {"channel": "inbox", "path": p.name})
                 res = app.executor.run("document.ingest", {"quarantine_ref": qref}, role="system")
                 log.info("Inbox %s -> %s %s", p.name, res.status, (res.data or {}).get("document_id"))
+                problem = "" if res.ok else res.message
             except Exception as exc:
                 log.warning("Inbox %s fehlgeschlagen: %s", p.name, exc)
+                problem = str(exc)
+            if problem:
+                app.channels.notify_owner(f"„{p.name}“ aus dem Eingangsordner konnte ich nicht einlesen: {problem[:300]}", push_kind="reminders")
             with app.db.tx() as c:
                 c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (done_key, iso()))
             self._inbox_state[key] = (*sig, 1)

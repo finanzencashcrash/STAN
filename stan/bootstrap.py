@@ -75,7 +75,7 @@ BACKUP = {"schema_version": 1, "tool": "borg", "enabled": False, "note": "Ziel, 
           "include": ["core", "identity", "active_context.md", "memory", "projects", "knowledge", "events",
                       "decisions", "contacts", "documents/originals", "documents/manifests", "documents/snapshots",
                       "shared", "implementation", "audit", "relations", "backup/db-snapshots", "finance", "kairos", "skills",
-                      "briefings"],
+                      "briefings", "sessions"],
           "exclude": ["tmp", "staging", "documents/incoming", "db"]}
 
 WEB_TOOLS = {"schema_version": 1,

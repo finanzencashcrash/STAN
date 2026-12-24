@@ -1,6 +1,8 @@
 [Unit]
 Description=STAN WhatsApp-Sidecar (Baileys)
 After=network-online.target stan.service
+# nie aufgeben, auch nicht nach vielen Fehlstarts hintereinander
+StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=%h/.config/stan/secrets.env
@@ -9,7 +11,7 @@ EnvironmentFile=-%h/.config/stan/node.env
 Environment=STAN_URL=http://127.0.0.1:8770
 WorkingDirectory=%h/.local/share/stan/sidecar/whatsapp
 ExecStart=/bin/sh -c 'exec "${STAN_NODE:-/usr/bin/node}" index.mjs'
-Restart=on-failure
+Restart=always
 RestartSec=10
 UMask=0077
 

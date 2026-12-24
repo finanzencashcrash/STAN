@@ -11,7 +11,7 @@ import re
 from datetime import date, datetime
 
 from ..paths import safe_write_bytes
-from ..util import BERLIN, read_yaml, sha256_bytes, utcnow
+from ..util import BERLIN, parse_iso, read_yaml, sha256_bytes, utcnow
 
 DATE_PATTERNS = [(re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b"), "ymd"), (re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b"), "dmy")]
 
@@ -134,6 +134,18 @@ def _extras(app) -> list[str]:
     return out
 
 
+def _machine(app) -> list[str]:
+    """Was dem Owner sonst erst auffällt, wenn es zu spät ist: volle Platte, kein Backup, Liegengebliebenes."""
+    out = list(app.resources.warnings())
+    bk = app.cfg.backup
+    if bk.enabled and bk.repo:
+        row = app.db.one("SELECT value FROM meta WHERE key='last_backup'")
+        days = (datetime.now(BERLIN) - parse_iso(row["value"])).days if row else None
+        if days is None or days >= 3:
+            out.append("Es gibt noch kein Backup" if days is None else f"Letztes Backup vor {days} Tagen")
+    return out
+
+
 def build_briefing(app) -> str:
     loops = open_loops(app)
     titles = {"überfällig": "Überfällig", "bald_fällig": "Bald fällig", "entscheidungen_review": "Entscheidungsreviews",
@@ -144,6 +156,9 @@ def build_briefing(app) -> str:
         if items:
             lines.append(f"\n{titles[k]}")
             lines += [f"• {x}" for x in items[:10]]
+    machine = _machine(app)
+    if machine:
+        lines += ["\nAm PC", *(f"• {x}" for x in machine)]
     extras = _extras(app)
     if len(lines) == 1 and not extras:
         lines.append("Nichts Offenes. Beunruhigend ruhig.")

@@ -97,7 +97,7 @@ def to_pdf(text: str) -> bytes:
     page = pymupdf.paper_rect("a4")
     where = page + (68, 62, -62, -62)
     more = 1
-    for _ in range(200):
+    for _ in range(3000):
         dev = writer.begin_page(page)
         more, _ = story.place(where)
         story.draw(dev)

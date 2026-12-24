@@ -19,7 +19,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import ocr
+from . import ocr, office
 
 MAX_PDF_PAGES = 2000
 MAX_SHEET_ROWS = 200_000
@@ -76,9 +76,11 @@ def sniff_kind(data: bytes, filename: str) -> str:
             return "docx"
         if any(n.startswith("ppt/") for n in names):
             return "pptx"
-        return "zip"
+        return "office" if ext in office.TARGET else "zip"
     if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return "ole"  # altes .xls/.doc – nicht unterstützt, Makrorisiko
+        return "office" if office.old_kind(data) else "ole"
+    if head.startswith(b"{\\rtf"):
+        return "office"
     if head.startswith(b"\x89PNG") or head[:3] == b"\xff\xd8\xff" or head[:4] in (b"II*\x00", b"MM\x00*") \
             or head[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image"
@@ -473,8 +475,17 @@ PARSERS = {
 
 def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
     kind = kind or sniff_kind(data, filename)
+    if kind == "office":
+        ext = ".rtf" if data[:5] == b"{\\rtf" else office.old_kind(data) or Path(filename).suffix.lower()
+        try:
+            data, to = office.convert(data, ext)
+        except OSError as exc:
+            raise ParseError(f"{ext} ließ sich nicht öffnen: {exc}. Als .docx, .xlsx oder PDF geht es") from exc
+        p = parse(data, f"{Path(filename).stem}.{to}", to)
+        p.warnings.append(f"aus {ext} umgewandelt")
+        return p
     if kind == "ole":
-        raise ParseError("Altes Office-Format (.xls/.doc) wird aus Sicherheitsgründen nicht geöffnet – bitte als .xlsx/.docx speichern")
+        raise ParseError("Format nicht unterstützt oder Datei beschädigt: keine Word-, Excel- oder PowerPoint-Datei darin")
     fn = PARSERS.get(kind)
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")

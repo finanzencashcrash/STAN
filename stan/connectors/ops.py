@@ -371,7 +371,7 @@ def _delete(app, a, scope):
 
 # ---------------- Websuche ----------------
 def _search_needs_approval(app, a, scope, role):
-    return bool(app.web.personal_terms(a["query"]))
+    return bool(app.web.personal_terms(a["query"])) and not DIRECT_EVENT.get()
 
 
 def _search_describe(app, a, scope):

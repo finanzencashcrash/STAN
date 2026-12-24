@@ -15,6 +15,10 @@ from pathlib import Path
 from ..util import iso, utcnow
 
 
+# Alles unter ROOT wird gesichert, außer dem, was sich neu erzeugen lässt. So fehlt auch nichts, was später dazukommt.
+SKIP = {"tmp", "staging", "backup"}
+
+
 class BackupError(Exception):
     pass
 
@@ -66,9 +70,14 @@ def snapshot_databases(app) -> Path:
     target.mkdir(parents=True, exist_ok=True)
     app.db.backup_to(target / "operations.sqlite")
     import sqlite3
-    for p in (app.layout.db / "tables").glob("*.sqlite"):
+    root = app.layout.root
+    # jede Datenbank, auch künftige: Eine laufende Datei einfach zu kopieren ergäbe womöglich einen kaputten Stand
+    for p in root.rglob("*.sqlite"):
+        rel = p.relative_to(root)
+        if rel.parts[0] in SKIP or rel.parts[:2] == ("db", "search") or p == app.layout.ops_db:
+            continue
         src = sqlite3.connect(p)
-        dst = sqlite3.connect(target / f"tables_{p.name}")
+        dst = sqlite3.connect(target / ("_".join(rel.parts[1:]) if rel.parts[0] == "db" else "_".join(rel.parts)))
         src.backup(dst)
         dst.close()
         src.close()
@@ -88,7 +97,7 @@ def run_backup(app) -> dict:
     snapshot_databases(app)
     from ..bootstrap import BACKUP as SPEC
     root = app.layout.root
-    paths = [p for p in SPEC["include"] if (root / p).exists()]
+    paths = sorted(p.name for p in root.iterdir() if p.name not in SKIP | {"db"}) + ["backup/db-snapshots"]
     name = f"stan-{utcnow().strftime('%Y-%m-%dT%H-%M-%S')}"
     cmd = [borg, "create", "--stats", "--compression", "zstd,6", "--exclude-caches"]
     for ex in SPEC["exclude"]:

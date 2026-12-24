@@ -2,11 +2,13 @@
 Description=STAN (Web-UI, WhatsApp-Endpunkt, Hintergrunddienste)
 After=network.target stan-llm.service
 Wants=stan-llm.service
+# nie aufgeben, auch nicht nach vielen Fehlstarts hintereinander
+StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=%h
 ExecStart=%h/.local/share/stan/venv/bin/stan serve
-Restart=on-failure
+Restart=always
 RestartSec=5
 UMask=0077
 

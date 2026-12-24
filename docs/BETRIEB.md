@@ -71,7 +71,7 @@ cd ~/stan && deploy/update.sh
 ```
 
 Das holt den neuesten Code, kopiert ihn in die Programmumgebung (`~/.local/share/stan/venv`) und startet
-`stan` und `stan-whatsapp` neu. Ein bloßes `git pull` reicht nicht: Der Dienst läuft aus der Kopie.
+`stan` und `stan-whatsapp` neu. Startet die neue Version nicht, bleibt die alte in Betrieb. Ein bloßes `git pull` reicht nicht: Der Dienst läuft aus der Kopie.
 Das Modell (`stan-llm`) wird nicht neu geladen. Konfiguration, Daten und die WhatsApp-Kopplung bleiben erhalten.
 
 ## Ersteinrichtung
@@ -125,7 +125,7 @@ selbst“** (oben in der Chatliste: dein eigener Name, „Du“) der STAN-Chat:
 
 - Was du dort schreibst, ist eine Eingabe an STAN. Du bist automatisch Owner, auch ohne `owner_numbers`.
 - STAN antwortet im selben Chat mit dem Präfix **„STAN: “**. Die eigenen Antworten erkennt der Sidecar an
-  gemerkten Nachrichten-IDs (20 Min.) und am Präfix, deshalb antwortet STAN nie auf sich selbst.
+  gemerkten Nachrichten-IDs und am Präfix, deshalb antwortet STAN nie auf sich selbst.
 - Was du vom Handy an andere schreibst, wird **nie** verarbeitet. Gruppen auch nicht, außer freigegeben.
 - Lesebestätigungen und „schreibt …“ gibt es im Self-Chat nicht.
 - Erinnerungen, Wochenplan und Mail-Hinweise landen ebenfalls im Self-Chat.
@@ -143,7 +143,7 @@ Wer sonst mit STAN sprechen darf:
 - Alle anderen werden ignoriert und protokolliert.
 
 Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder) werden wie Uploads
-verarbeitet.
+verarbeitet, auch ältere Formate (.doc, .xls, .odt, .rtf …) über das vorhandene LibreOffice. Standort, Kontaktkarte und Umfrage kommen als Text an.
 
 Komfort im Chat:
 
@@ -261,7 +261,7 @@ online:
   news_keywords: ["Projektmanagement", "Werkstudent", "DAX"]
 ```
 
-Suchanfragen mit deinem Namen, Kontakten, Telefonnummern oder Mailadressen brauchen eine Freigabe, weil
+Sucht STAN von sich aus oder nach fremdem Text mit deinem Namen, Kontakten, Telefonnummern oder Mailadressen, fragt er vorher (bei deinem direkten Auftrag nicht), weil
 sie an externe Suchmaschinen gehen. Webseiten im lokalen Netz (Router, llama-server, Sidecar) ruft STAN nie auf.
 
 **Recherche** („recherchier Wärmepumpen-Förderung 2027“) läuft im Hintergrund: bis zu 3 Suchanfragen,
@@ -294,7 +294,7 @@ Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit,
 ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab der nächsten Runde.
 - Grenzen: höchstens 40 Runden oder 5 Stunden; zwei Runden ohne neuen Schritt beenden den Auftrag. Fehlt etwas, steht es unter „Offen geblieben“.
-- Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht (senden, löschen, Termine, ändernde Befehle), fragt er mit dem Bericht an und macht nach dem „ja“ weiter. Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
+- Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht, fragt er mit dem Bericht an und macht nach dem „ja“ weiter (siehe „Freigaben und Sicherheit“). Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
   Links aus Ergebnissen und Seiten von Portalen, die du im Auftrag nennst.
 
 **Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
@@ -434,29 +434,9 @@ gesperrt werden. STAN lädt dort deshalb nichts hoch. Sinnvoll ist ein zusätzli
 
 ## Ausführen statt Ankündigen
 
-Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne das Werkzeug aufzurufen. STAN fängt das ab:
-
-- **Korrektur im Turn:** Ist die Antwort eine bloße Ankündigung (Futur oder Absicht ohne Ergebnis, „Einen Moment“,
-  „Wird gemacht.“) und stehen Werkzeuge bereit, bekommt das Modell einmal den Hinweis, das Werkzeug jetzt aufzurufen.
-  Rückfragen („Um wie viel Uhr?“) gelten nicht als Ankündigung. Bleibt es dabei, hängt STAN an:
-  „Ausgeführt ist damit noch nichts.“
-- **Folge-Nachrichten:** „ja“, „mach“, „los“, „ok“ oder eine kurze Antwort auf eine Rückfrage übernehmen die
-  Aufgabenklasse des vorigen Turns (z. B. Kalender), samt Werkzeugen und Bezug auf den ursprünglichen Auftrag.
-- **Verlauf mit Aktionen:** Vor deiner nächsten Nachricht steht im Prompt eine knappe Zeile wie
-  `[Aktionen: calendar_add: Freigabe ABCDE offen]` oder `[Nur angekündigt – nichts ausgeführt.]`.
-  Entscheidungen mit `ok CODE` / `nein CODE` landen ebenfalls im Verlauf.
-- **Zusammenfassung statt Abschnitt:** Wird der Verlauf zu lang (`agent.history_tokens`), fasst STAN die ältere Hälfte
-  ohne Modellaufruf in drei Blöcken zusammen: *Erledigt* (ausgeführte Aktionen), *Offen* (noch offene Freigaben)
-  und *Verlauf* (Kernaussagen). Ankündigungen und Smalltalk fallen weg.
-- **Schleife:** Zwei ungültige Schritte hintereinander beenden die Schleife mit einer Antwort. Wächst der Prompt
-  durch Werkzeugergebnisse über den Slot (16k), werden ältere Ergebnisse gekürzt. `agent.turn_timeout_s`
-  ist jetzt 420 s. Wer die alte `stan.yaml` mit `900` hat, kann den Wert dort anpassen.
-- **Mail-Werkzeuge:** Die Aufräum-Werkzeuge (Werbung, Papierkorb) bekommt das Modell nur, wenn es ums Aufräumen geht.
-- **Kein „Soll ich?“ in Schleife:** Hat der Owner etwas beauftragt, das keine Freigabe braucht, führt STAN es aus.
-  „ja“, „ja frag nicht jedes mal“ oder „optimiere die fehlenden Funktionen“ bleiben im Bau-Modus des vorigen Turns.
-  Gibt es für etwas kein Werkzeug, sagt STAN das klar, statt es anzukündigen.
-
-Wiederholt STAN trotzdem eine Ankündigung, einmal `/neu` senden: Das leert den alten Verlauf, in dem das Muster steht.
+Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne etwas zu tun. Das Modell gibt deshalb zu jeder Antwort an, wie es steht, und der Code
+vergleicht das mit dem, was wirklich gelaufen ist. Passt es nicht, arbeitet STAN weiter oder übergibt den Rest an den Hintergrund, statt dir eine Ankündigung
+zu schicken. Was ausgeführt wurde und was noch auf dich wartet, steht im Verlauf, den das Modell bei der nächsten Nachricht sieht.
 
 ## Handy-Push (ntfy)
 
@@ -479,23 +459,39 @@ fertig ist, bei Abläufen auch deren Name; der Inhalt bleibt in WhatsApp. Ist Wh
 Wofür es kein eigenes Werkzeug gibt, nutzt STAN deinen Rechner direkt: `pc_shell` (jeder Befehl), `pc_read` (Dateien und Ordner, auch PDF, Word, Excel)
 und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran, ob jemand an ein passendes Einzelwerkzeug gedacht hat.
 
-- **Nachsehen geht ohne Rückfrage.** Das läuft abgeschottet (bubblewrap, bei Ubuntu-Desktop normalerweise dabei): alles lesbar, nichts beschreibbar, kein Netz.
-  Das setzt das Betriebssystem durch, nicht eine Liste verbotener Wörter. Fehlt bubblewrap, fragt STAN bei jedem Befehl.
-- **Befehle, die etwas ändern, zeigt er dir vorher.** Nach deinem „ja“ läuft genau dieser Befehl, und er arbeitet danach von selbst weiter.
-  Ohne Rückfrage: `pc.ask: false` in `~/.config/stan/stan.yaml`. Hat er vorher Fremdes gelesen (Mail, Webseite), oder läuft es im Hintergrund, fragt er trotzdem.
-- **Dateien schreiben** geht direkt, die alte Fassung liegt in `~/stan-data/pc-sicherung/`. Versteckte Dateien, Programme, Orte außerhalb deines Ordners und
-  STANs eigener Code brauchen ein „ja“.
+- **Er fragt nicht.** Was du ihm aufträgst, führt er aus, mit denselben Rechten wie du. Programme, die er startet, dürfen weiterlaufen; für lange Befehle
+  gibt er sich selbst mehr Zeit (bis zu zwei Stunden).
+- **Nachsehen läuft abgeschottet** (bubblewrap, bei Ubuntu-Desktop normalerweise dabei): alles lesbar, nichts beschreibbar, kein Netz.
+- **Nach fremdem Text und im Hintergrund** arbeitet er ebenfalls ohne Rückfrage, aber in einem Arbeitsbereich: Schreiben geht nur in deinen sichtbaren
+  Ordnern (Dokumente, Downloads, Projekte …), ohne Netz. So kann eine präparierte Mail oder Webseite nichts installieren und nichts verschicken. Dateien in
+  diesen Ordnern kann er dabei ändern oder löschen; dagegen hilft das Backup. Fehlt bubblewrap, fragt er in diesem Fall.
+- `pc_write` legt die alte Fassung in `~/stan-data/pc-sicherung/`.
 - **Unsichtbar bleiben** SSH- und andere Schlüssel, Passwortspeicher, Browser-Profile und STANs eigene Daten und Zugänge. Weitere Ordner: `pc.private`.
 - **Nicht möglich** sind Befehle mit `sudo`: Dafür bräuchte er dein Passwort.
-- Abschalten: `pc.enabled: false`.
+- Lieber gefragt werden: `pc: {ask: true}` in `~/.config/stan/stan.yaml`. Ganz abschalten: `pc: {enabled: false}`.
 
 ## Freigaben und Sicherheit
 
-- Was das Modell selbst darf: Notizen, Aufgaben, Ereignisse anhängen, Dokumente benennen, suchen, lesen, rechnen.
-- Was eine Freigabe braucht: Nachrichten senden, Tabellen ändern, Ereignisse korrigieren, Entscheidungen überschreiben, Befehle auf dem PC, die etwas ändern. Projekte und Kontakte nur, wenn vorher Fremdes gelesen wurde.
-- Eine Freigabe gilt 60 Minuten (aus Hintergrundläufen 24 Stunden), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
+- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere und Mails in den Papierkorb legen. Aus dem Hintergrund verschickt STAN nie etwas von allein.
+- **Ohne Freigabe** geht alles andere, was du direkt beauftragst: Termine, Entwürfe, Dokumente, Tabellen, Projekte, Kontakte, Lernkarten, Befehle auf dem PC.
+- Hat STAN im selben Zug Fremdes gelesen (Mail, Webseite, Dokument), fragt er vor solchen Änderungen einmal nach. Nur so kann eine Anweisung, die jemand in
+  eine Mail schreibt, nicht zu deiner werden. Termine immer bestätigen: `google: {confirm_events: true}`.
+- Ein „ja“ gilt für alles, was in derselben Nachricht zur Freigabe stand; einzeln geht es mit dem Code. Danach arbeitet STAN von selbst weiter, auch wenn du in
+  der Web-Oberfläche freigibst.
+- Eine Freigabe gilt 24 Stunden (aus Hintergrundläufen 48), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
 - `stop.set` darf auch das Modell, `stop.clear` nur du.
 - Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.
+
+## Dauerbetrieb
+
+- **Nachrichten gehen nicht verloren.** Jede liegt auf der Platte, bis sie beantwortet ist. Startet STAN mittendrin neu, nimmt er sie danach wieder auf und weiß,
+  was schon ausgeführt war. Was du schreibst, während der PC aus ist, holt er nach (bis drei Tage).
+- **Antworten auch nicht.** Ist WhatsApp getrennt, wartet alles im Ausgang und kommt in der richtigen Reihenfolge nach (bis vier Tage).
+- **Dazwischenreden geht.** Eine Nachricht, während er arbeitet, erreicht die laufende Arbeit beim nächsten Schritt. `/stop` und `/status` wirken sofort.
+- **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter. Mehrere wechseln sich ab.
+- **Ausfälle meldet er einmal:** Modell oder WhatsApp länger als zehn Minuten weg, Google-Anmeldung abgelaufen, ein Auftrag hängt endgültig, eine Datei im
+  Eingangsordner ist nicht lesbar. Volle Platte, knapper Speicher und ein altes Backup stehen im Briefing.
+- Alle Dienste starten nach einem Absturz von selbst neu.
 
 ## Backup
 
@@ -525,7 +521,7 @@ stan backup run
 stan backup restore-test /tmp/stan-restore
 ```
 
-Gesichert werden auch `~/.config/stan` (Einstellungen, Google-Zugang, WhatsApp-Kopplung), aber nicht die
+Gesichert wird der ganze Datenordner (auch Chatverlauf, Kairos, Lebenspläne) außer Zwischenständen und dem Suchindex, der sich neu aufbauen lässt. Dazu kommt `~/.config/stan` (Einstellungen, Google-Zugang, WhatsApp-Kopplung), aber nicht die
 Passphrase `borg.pass`. Bewahre die Passphrase getrennt auf (Passwortmanager, Zettel), ohne sie ist das Backup unlesbar.
 
 Automatik: Ist `backup.enabled` an, läuft täglich ab `backup.schedule_hour` (Standard 3 Uhr) ein Backup, ein
@@ -641,10 +637,10 @@ Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1
 in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich immer“ geht auch). Ein Lauf kann eine
 weitere Prüfung vorschlagen; angelegt wird sie erst mit `/checks ja`.
 
-Grenzen eines unbeaufsichtigten Laufs: lesen (Mail, Kalender, Dokumente, Kairos, Web), Mail-Entwürfe, Erinnerungen
-und Kairos-Eingang. Kein Senden, Löschen oder Termine. Nach dem Lesen privater Daten ist das Web für diesen Lauf
-gesperrt. `/stop` hält auch die Prüfaufgaben an. Nach drei Fehlschlägen in Folge kommt eine Meldung.
-Einstellungen: `stan.yaml` → `checks:` (enabled, max_active, max_steps).
+Eine Prüfung arbeitet mit denselben Werkzeugen und derselben Hintergrundmaschine wie ein Auftrag, so viele Runden wie nötig. Was eine Freigabe braucht
+(Mail senden, Termin ändern …), hängt sie an ihren Bericht an; nach deinem „ja“ geht es weiter. Selbst verschicken kann sie nichts. Nach dem Lesen
+privater Daten öffnet sie nur noch Seiten aus Suchergebnissen oder solche, die du im Auftrag nennst. `/stop` hält auch die Prüfaufgaben an. Nach drei
+Fehlschlägen in Folge kommt eine Meldung. Einstellungen: `stan.yaml` → `checks:` (enabled, max_active).
 
 ## Wer entscheidet
 

@@ -463,13 +463,9 @@ class Agent:
         reply.text = reply.text if shell and text.startswith("Erledigt") else f"{text}\n\n{reply.text}"
         return reply
 
-    def carry_on(self, summary: str, result: str) -> Reply | None:
+    def carry_on(self, conv, summary: str) -> Reply:
         """Nach einer Freigabe außerhalb des Gesprächs (Web-Oberfläche) dort weitermachen, wo die Arbeit darauf wartete."""
-        conv = self.app.channels._owner_conv()
-        if not conv:
-            return None
         with self.app.channels.turn(f"{conv.channel}:{conv.peer}"):
-            self.app.sessions.add(conv.conv_id, "assistant", result, {"announce": False, "notice": True})
             return self._turn(conv, Route(CARRY_ON.format(summary)), [], None, foreign=True)
 
     def _decide(self, conv, code: str, approve: bool) -> str:
@@ -493,24 +489,29 @@ class Agent:
                                         channel=channel)
         except ApprovalError as exc:
             return f"Freigabe nicht möglich: {exc}", None
+        return self.settle(appr, approve)[:2]
+
+    def settle(self, appr, approve: bool) -> tuple[str, dict, object]:
+        """Eine getroffene Entscheidung umsetzen: Text für den Owner, Eintrag für den Verlauf, Ergebnis."""
+        app, code = self.app, appr.short_code
         op = appr.payload.get("operation", "freigabe")
         if not approve:
-            return f"Abgelehnt: {appr.summary}", {"op": op, "status": "abgelehnt", "code": code, "text": appr.summary[:120]}
+            return f"Abgelehnt: {appr.summary}", {"op": op, "status": "abgelehnt", "code": code, "text": appr.summary[:120]}, None
         app.ledger.release_approved(appr.approval_id)
         p = appr.payload
         res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=appr.approval_id)
         if res.ok:
             if op == "pc.shell":
                 return f"Erledigt: {appr.payload['args']['befehl'][:300]}\nExit {res.data['exit']}\n{clip(res.data['ausgabe'], 6000, 'Ausgabe gekürzt')}", \
-                    {"op": "pc_shell", "status": "erledigt", "code": code, "text": f"Exit {res.data['exit']}"}
+                    {"op": "pc_shell", "status": "erledigt", "code": code, "text": f"Exit {res.data['exit']}"}, res
             details = ", ".join(f"{k}: {v}" for k, v in (res.data or {}).items()
                                 if isinstance(v, (str, int, float)) and k not in ("message_id", "thread_id", "sent", "gesendet"))
             return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else ""), \
-                {"op": op, "status": "erledigt", "code": code, "text": appr.summary[:120]}
+                {"op": op, "status": "erledigt", "code": code, "text": appr.summary[:120]}, res
         if res.status == "outcome_unknown":
             return f"Ergebnis unklar ({res.message}). Ich wiederhole das nicht automatisch – bitte prüfen.", \
-                {"op": op, "status": "unklar", "code": code, "text": appr.summary[:120]}
-        return f"Nicht ausgeführt: {res.message}", {"op": op, "status": "fehler", "code": code, "text": (res.message or "")[:120]}
+                {"op": op, "status": "unklar", "code": code, "text": appr.summary[:120]}, res
+        return f"Nicht ausgeführt: {res.message}", {"op": op, "status": "fehler", "code": code, "text": (res.message or "")[:120]}, res
 
     def static_prompt(self, conv) -> str:
         """Fester Anfang des Prompts, genau wie im Gespräch (zum Vorwärmen)."""
