@@ -30,13 +30,15 @@ class FakeGoogle:
         self.sent, self.trashed = [], []
         self.files: dict[str, bytes] = {}
 
-    def add_mail(self, mid: str, frm: str, subject: str, body: str, files: dict[str, bytes] | None = None, bulk=False):
+    def add_mail(self, mid: str, frm: str, subject: str, body: str, files: dict[str, bytes] | None = None, bulk=False, rich: str = ""):
         headers = [{"name": "From", "value": frm}, {"name": "To", "value": "ich@example.org"},
                    {"name": "Subject", "value": subject}, {"name": "Date", "value": "Mon, 21 Dec 2026 09:00:00 +0100"},
                    {"name": "Message-ID", "value": f"<{mid}@mail.example>"}]
         if bulk:
             headers.append({"name": "List-Unsubscribe", "value": "<mailto:x@y>"})
         parts = [{"mimeType": "text/plain", "body": {"data": b64(body)}}]
+        if rich:
+            parts.append({"mimeType": "text/html", "body": {"data": b64(rich)}})
         for n, (name, data) in enumerate((files or {}).items()):
             self.files[f"{mid}a{n}"] = data
             parts.append({"mimeType": "application/octet-stream", "filename": name,

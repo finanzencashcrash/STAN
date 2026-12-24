@@ -48,11 +48,22 @@ def _strip_html(s: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
-def page_links(raw: str, base: str, limit: int = 80) -> list[dict]:
-    """Alle Links einer Seite mit ihrer Beschriftung, jeder einmal."""
+TRACKING = re.compile(r"(?i)^(utm_.+|trk.*|trackingid|lipi|midtoken|midsig|otptoken|gclid|fbclid|mc_cid|mc_eid)$")
+
+
+def clean_url(url: str) -> str:
+    """Ohne Anhängsel, die nur nachverfolgen, wer geklickt hat (manche melden sogar das Konto des Empfängers an)."""
+    u = urllib.parse.urlsplit(url)
+    if not any(TRACKING.match(p.split("=")[0]) for p in u.query.split("&")):
+        return url
+    return u._replace(query="&".join(p for p in u.query.split("&") if not TRACKING.match(p.split("=")[0]))).geturl()
+
+
+def page_links(raw: str, base: str = "", limit: int = 80) -> list[dict]:
+    """Alle Links einer Seite oder Mail mit ihrer Beschriftung, jeder einmal."""
     out: dict[str, str] = {}
     for m in re.finditer(r"""(?is)<a\b[^>]*?href\s*=\s*["']([^"'#][^"']*)["'][^>]*>(.*?)</a>""", raw):
-        url, text = urllib.parse.urljoin(base, _strip_html(m.group(1))), _strip_html(m.group(2))
+        url, text = clean_url(urllib.parse.urljoin(base, _strip_html(m.group(1)))), _strip_html(m.group(2))
         if url.startswith("http") and len(text) > 2 and len(text) > len(out.get(url, "")):
             out[url] = text[:160]
     return [{"text": t, "url": u} for u, t in list(out.items())[:limit]]
@@ -250,7 +261,9 @@ class Web:
     def _visible(self, raw: str) -> str:
         body = re.sub(r"(?is)<(nav|footer|header|aside|form)\b.*?</\1>", " ", raw)
         body = re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", " ", body)
+        body = re.sub(r"(?s)<!--.*?-->", " ", body)
         body = re.sub(r"(?i)</(p|div|h\d|li|tr|br)>|<br\s*/?>", "\n", body)
+        body = re.sub(r"</?[a-zA-Z][^>]*>", " ", body)  # vor dem Aufteilen in Zeilen: Viele Seiten schreiben einen Tag über mehrere
         text = "\n".join(l for l in (_strip_html(x) for x in body.split("\n")) if len(l) > 2)
         extra = embedded_data(raw, text)
         return text + (f"\n\n{extra}" if extra else "")

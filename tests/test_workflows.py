@@ -1177,3 +1177,26 @@ def test_two_new_facts_never_overwrite_each_other(e):
                                     ("immer mit Umkreis", "Bei Stellen immer den Umkreis einbeziehen."), replaces="N1")}]
     reflect.learn(e.app)
     assert [f["text"] for f in e.app.memory.facts()] == ["Der Owner wohnt in Kiel.", "Bei Stellen immer den Umkreis einbeziehen."]
+
+
+def test_links_of_job_mails_can_be_listed_and_worked_off(e):
+    """Regression: Aus gestalteten Mails fielen alle Links weg, Job-Mails waren damit wertlos."""
+    card = '<a href="https://jobs.example/view/{n}?trk=mail&amp;otpToken=GEHEIM&amp;id={n}"><b>{t}</b><br>{f}, Kiel</a>'
+    e.g.add_mail("j1", "Job-Alarm <alarm@jobs.example>", "2 neue Stellen", "Bitte im Browser ansehen", bulk=True, rich="<body>" + "".join(
+        card.format(n=n, t=t, f=f) for n, t, f in ((1, "Junior Projektmanager", "Nordwind GmbH"), (2, "Trainee", "Hafen AG"))) + "</body>")
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    mail = re.search(r"\bM\d+\b", run_tool(ctx, "mail_search", {"query": "from:alarm@jobs.example"})).group(0)
+    assert "2 Links in der Mail" in run_tool(ctx, "mail_read", {"mail": mail})
+    d = json.loads(run_tool(ctx, "mail_read", {"mail": mail, "links": True}))
+    assert d["links"] == [{"text": "Junior Projektmanager Nordwind GmbH, Kiel", "url": "https://jobs.example/view/1?id=1"},
+                          {"text": "Trainee Hafen AG, Kiel", "url": "https://jobs.example/view/2?id=2"}]
+    key = re.search(r"(L\d+)", ctx.actions[-1]["text"]).group(1)
+    run_tool(ctx, "work_list", {"titel": "Anschreiben", "eintraege": [f"{key}:2"], "auftrag": "Schreib ein Anschreiben."})
+    task = next(t for t in e.app.ledger.unfinished().values() if t.kind == "work_list")
+    assert task.payload["items"] == ["text: Trainee Hafen AG, Kiel\nurl: https://jobs.example/view/2?id=2"]
+
+
+def test_tags_spanning_lines_do_not_end_up_in_the_text(e):
+    """Regression: Auf Seiten mit mehrzeiligen Tags bestand der gelesene Text zum großen Teil aus HTML-Resten."""
+    raw = '<main\n class="a\n b"><!-- <p>alt</p>\n--><img\n src="x"\n alt="y"><p>Du planst\n Budgets.</p></main><p>Gehalt 3 &lt; 4 &amp; mehr</p>'
+    assert e.app.web._visible(raw) == "Du planst\nBudgets.\nGehalt 3 < 4 & mehr"

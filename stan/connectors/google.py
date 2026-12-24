@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from ..util import atomic_write_text, clip, iso
+from .web import page_links
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -376,16 +377,18 @@ class Google:
         for p in part.get("parts", []) or []:
             self._walk(p, texts, atts)
 
+    def _part(self, texts: dict, mime: str, message_id: str | None) -> str:
+        """Alle Textteile einer Art. Lange liefert Gmail getrennt nach."""
+        out = []
+        for b in texts.get(mime, []):
+            if not b.get("data"):
+                b["data"] = self._req("GET", f"{GMAIL}/messages/{message_id}/attachments/{b['attachmentId']}")["data"] if message_id else ""
+            out.append(_unb64url(b["data"]).decode("utf-8", "replace"))
+        return "\n".join(out)
+
     def _text(self, texts: dict, message_id: str | None) -> str:
-        """Der ganze Text einer Mail. Lange Textteile liefert Gmail getrennt nach."""
-        def join(mime: str) -> str:
-            out = []
-            for b in texts.get(mime, []):
-                data = b.get("data") or (self._req("GET", f"{GMAIL}/messages/{message_id}/attachments/{b['attachmentId']}")["data"]
-                                         if message_id else "")
-                out.append(_unb64url(data).decode("utf-8", "replace"))
-            return "\n".join(out)
-        plain, rich = join("text/plain").strip(), _html_to_text(join("text/html"))
+        """Der ganze Text einer Mail."""
+        plain, rich = self._part(texts, "text/plain", message_id).strip(), _html_to_text(self._part(texts, "text/html", message_id))
         # manche Programme legen als reinen Text nur einen Stummel bei („Bitte im Browser ansehen“)
         return rich if len(rich) > 400 and len(plain) < len(rich) * 0.4 else plain or rich
 
@@ -399,6 +402,7 @@ class Google:
         info["full"] = self._text(texts, mid) or info["snippet"]
         info["body"], info["quoted_chars"] = _own_text(info["full"])
         info["attachments"] = atts
+        info["links"] = page_links(self._part(texts, "text/html", mid))  # im Text einer gestalteten Mail stehen nur die Beschriftungen
         return info
 
     def attachment_text(self, info: dict, limit: int | None = None) -> str:

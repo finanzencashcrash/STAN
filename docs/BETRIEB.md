@@ -276,6 +276,9 @@ Seiten, die automatische Besucher aussperren (StepStone, Indeed), bleiben zu; ST
 **Stellensuche** (`job_search`): fragt die Datenbank der Bundesagentur für Arbeit ab und liest dort auch die ganze Anzeige. Die Schnittstelle
 ist öffentlich, aber nicht offiziell zugesichert, sie kann sich ändern. Übertragen werden Suchwort, Ort und Filter.
 
+**Job-Alarme per Mail:** Portale, die Programme aussperren, schicken dir neue Stellen selbst, wenn du dort einen Alarm an dein Gmail
+einrichtest. STAN liest daraus Titel, Firma, Ort und Link und sucht die ganze Anzeige bei Bedarf woanders.
+
 **Frühere Ergebnisse:** Suchtreffer, gelesene Seiten und Mails bleiben lokal abgelegt (die letzten 60), damit du später
 nach den Links fragen kannst, ohne dass STAN neu suchen muss.
 
