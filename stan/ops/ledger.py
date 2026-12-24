@@ -17,6 +17,11 @@ STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "bloc
           "outcome_unknown"}
 
 
+# Alles, was STAN im Hintergrund erledigt
+KINDS = ["mail_triage", "compile_document", "make_cards", "research", "skill_run", "check_run", "learn", "ahead", "reflection", "briefing",
+         "weekly_plan", "backup"]
+
+
 class LeaseLost(Exception):
     pass
 
@@ -126,7 +131,8 @@ class Ledger:
                 raise LeaseLost(lease.task_id)
 
     def finish(self, lease: Lease, status: str, *, result: dict | None = None, error: str | None = None,
-               retry_after_s: int | None = None, approval_id: str | None = None) -> None:
+               retry_after_s: int | None = None, approval_id: str | None = None, uncounted: bool = False) -> None:
+        """uncounted: Der Versuch zählt nicht (z. B. Modell war nur belegt), sonst reicht danach ein einziger echter Fehler."""
         assert status in STATES
         now = utcnow()
         with self.db.tx() as c:
@@ -138,6 +144,8 @@ class Ledger:
                       "approval_id=COALESCE(?, approval_id), updated_at=? WHERE task_id=?",
                       (status, json.dumps(result, ensure_ascii=False) if result is not None else None, error, nb,
                        approval_id, iso(now), lease.task_id))
+            if uncounted:
+                c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1) WHERE task_id=?", (lease.task_id,))
             c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
 
     def set_status(self, task_id: str, status: str, error: str | None = None) -> None:
@@ -151,17 +159,35 @@ class Ledger:
             return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? "
                              "WHERE status='blocked' AND last_error LIKE '%belegt%'", (iso(),)).rowcount
 
-    def resolve_blocked(self, action: str) -> list[str]:
-        """Alle blockierten Aufgaben nachholen (retry) oder verwerfen (discard). Liefert ihre Arten."""
+    HEAL_AFTER_H, HEAL_DAYS, DROP_DAYS = 6, 4, 14
+
+    def healing(self, t: Task) -> bool:
+        """Wird diese hängende Aufgabe noch von allein neu versucht? Einmalige (Mailentwürfe, Prüfungen) nie: sonst entstünde etwas doppelt."""
+        return t.max_attempts > 1 and t.created_at > iso(utcnow() - timedelta(days=self.HEAL_DAYS))
+
+    def heal(self) -> int:
+        """Hängendes ohne Zutun des Owners neu versuchen, sehr Altes fallen lassen."""
+        now = utcnow()
         with self.db.tx() as c:
-            rows = c.execute("SELECT task_id, kind FROM tasks WHERE status='blocked'").fetchall()
-            for r in rows:
-                if action == "retry":
-                    c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? WHERE task_id=?",
-                              (iso(), r["task_id"]))
-                else:
-                    c.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE task_id=?", (iso(), r["task_id"]))
-        return [r["kind"] for r in rows]
+            c.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE status IN ('blocked','outcome_unknown') AND created_at<?",
+                      (iso(now), iso(now - timedelta(days=self.DROP_DAYS))))
+            return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? WHERE status='blocked' "
+                             "AND max_attempts>1 AND updated_at<? AND created_at>?",
+                             (iso(now), iso(now - timedelta(hours=self.HEAL_AFTER_H)), iso(now - timedelta(days=self.HEAL_DAYS)))).rowcount
+
+    def unfinished(self) -> dict[str, Task]:
+        """Alles nicht Abgeschlossene mit kurzer Kennung (A12), Hängendes zuerst."""
+        rows = self.db.query("SELECT rowid AS nr, * FROM tasks WHERE status IN ('blocked','outcome_unknown','running','ready','retry_wait') "
+                             "ORDER BY status NOT IN ('blocked','outcome_unknown'), created_at DESC LIMIT 40")
+        return {f"A{r['nr']}": Task.from_row(r) for r in rows}
+
+    def resolve(self, task_ids: list[str], action: str) -> int:
+        """Aufgaben nachholen (retry) oder verwerfen (discard). Laufendes bleibt unberührt, Unklares wird nie wiederholt."""
+        states = "'blocked','retry_wait','ready'" + ("" if action == "retry" else ",'outcome_unknown'")
+        new = "status='ready', attempts=0, not_before=NULL" if action == "retry" else "status='cancelled'"
+        with self.db.tx() as c:
+            return sum(c.execute(f"UPDATE tasks SET {new}, updated_at=? WHERE task_id=? AND status IN ({states})", (iso(), t)).rowcount
+                       for t in task_ids)
 
     def release_approved(self, approval_id: str) -> None:
         """Nach Owner-Freigabe wartende Task wieder bereitstellen."""

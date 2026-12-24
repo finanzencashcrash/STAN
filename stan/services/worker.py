@@ -15,7 +15,7 @@ from datetime import datetime
 
 from ..llm.client import LLMBusy, LLMError, LLMUnavailable
 from ..ops.approvals import UNATTENDED
-from ..ops.ledger import LeaseLost
+from ..ops.ledger import KINDS, LeaseLost
 from ..util import BERLIN, iso
 
 log = logging.getLogger("stan.worker")
@@ -86,13 +86,13 @@ class Worker:
             self._revived = True
             app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
             self.migrate()
+        app.ledger.heal()
         self.save_slots()
         if app.resources.background_paused():
             return
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
-        got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
-                                                    "skill_run", "check_run", "learn", "ahead", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
+        got = app.ledger.acquire(self.owner, kinds=KINDS, lease_s=1800)
         if got:
             token = UNATTENDED.set(True)  # Freigaben aus dem Hintergrund gelten länger
             try:
@@ -207,7 +207,7 @@ class Worker:
             log.warning("Lease verloren für %s – Ergebnis verworfen", task.task_id)
         except LLMBusy:
             # nur belegt: ohne Fehlversuch-Grenze später erneut, nie „blockiert“
-            app.ledger.finish(lease, "retry_wait", error="wartet, bis das Modell frei ist", retry_after_s=180)
+            app.ledger.finish(lease, "retry_wait", error="wartet, bis das Modell frei ist", retry_after_s=180, uncounted=True)
         except (LLMUnavailable, LLMError) as exc:
             status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
             app.ledger.finish(lease, status, error=str(exc), retry_after_s=120 * task.attempts)

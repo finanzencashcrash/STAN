@@ -980,7 +980,7 @@ def t_kairos_read(ctx, a):
     if not s:
         return _fmt({"hinweis": "Noch kein Stand von Kairos"})
     snap, received = s
-    text = {"tagesplan": lambda: D.day_plan(snap.get("dayPlan") or {}), "morgen": lambda: D.day_plan(snap.get("tomorrowPlan") or {}, "Morgen"),
+    text = {"tagesplan": lambda: D.day_plan(D.plan_for_today(snap) or snap.get("dayPlan") or {}), "morgen": lambda: D.day_plan(snap.get("tomorrowPlan") or {}, "Morgen"),
             "aufgaben": lambda: D.task_context(snap), "fristen": lambda: D.deadlines(snap),
             "woche": lambda: snap.get("weekBriefing") or ""}[a.get("was", "aufgaben")]()
     return f"{text}\n{D.stand(received)}"
@@ -1101,21 +1101,33 @@ def tools_for(app, role: str) -> list[Tool]:
     return [t for t in out if not t.owner_only] if role == "shared" else out
 
 
+TASK_STATES = {"blocked": "hängt", "outcome_unknown": "Ausgang unklar", "running": "läuft gerade"}
+
+
 def t_background(ctx, a):
+    from ..services.briefing import task_title
     led = ctx.app.ledger
+    tasks = led.unfinished()
     if a["was"] == "zeigen":
-        return _fmt({"blockiert": [{"art": t.kind, "grund": t.last_error} for t in led.list("blocked", 20)],
-                     "wartend": [t.kind for t in led.list("retry_wait", 20)]})
-    kinds = led.resolve_blocked("retry" if a["was"] == "nachholen" else "discard")
-    ctx.record("background_tasks", "erledigt", text=f"{len(kinds)} Aufgabe(n) {a['was']}")
-    return _fmt({"status": "erledigt", "anzahl": len(kinds), "hinweis": "Nachholen läuft im Hintergrund."})
+        return _fmt({"aufgaben": [{"id": h, "was": task_title(ctx.app, t), "stand": TASK_STATES.get(t.status, "wartet"), "seit": t.created_at[:10],
+                                   **({"grund": t.last_error} if t.last_error else {})} for h, t in tasks.items()],
+                     "hinweis": "Hängendes versucht STAN einige Tage lang selbst neu. Ein unvollständig aufbereitetes Dokument ist trotzdem lesbar."})
+    pick = {h: t for h, t in tasks.items() if (h in a["aufgaben"] if a.get("aufgaben") else t.status in TASK_STATES and t.status != "running")}
+    n = led.resolve([t.task_id for t in pick.values()], "retry" if a["was"] == "nachholen" else "discard")
+    names = [task_title(ctx.app, t) for t in pick.values()]
+    if n:
+        ctx.record("background_tasks", "erledigt", text=f"{a['was']}: {'; '.join(names)}")
+    return _fmt({"status": "erledigt" if n else "nichts zu tun", "anzahl": n, "betrifft": names,
+                 "hinweis": "Nachgeholt wird im Hintergrund, der Reihe nach." if a["was"] == "nachholen" and n else ""})
 
 
 TOOLS["background_tasks"] = Tool(
-    "background_tasks", "Blockierte Hintergrundaufgaben (z. B. „compile_document“ = Dokument aufbereiten, aus dem "
-    "Briefing): was=zeigen, nachholen oder verwerfen (alle).",
+    "background_tasks", "Deine eigenen Hintergrundaufgaben (Dokumente aufbereiten, Recherchen, Lernkarten, Prüfungen, Abläufe): was=zeigen, was läuft, "
+    "wartet oder hängt; nachholen; verwerfen. Ohne aufgaben (A…) gilt es für alles, was hängt.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"],
-               "properties": {"was": {"enum": ["zeigen", "nachholen", "verwerfen"]}}}, t_background, owner_only=True)
+               "properties": {"was": {"enum": ["zeigen", "nachholen", "verwerfen"]},
+                              "aufgaben": {"type": "array", "maxItems": 40, "items": {"enum": list(c.app.ledger.unfinished()) or ["A0"]}}}},
+    t_background, owner_only=True)
 
 
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 
 from .. import PIPELINE_VERSION
-from ..util import approx_tokens
+from ..util import approx_tokens, sha256_bytes
 
 SECTIONS = ["Definitionen", "Modelle und Formeln", "Best Practices", "Zusammenhänge", "Risiken", "Prüfungsrelevanz",
             "Praxisbezug", "Rechenlogik, Parameter und Einheiten", "Unsicherheiten, Widersprüche und konkrete Belege"]
@@ -81,8 +81,13 @@ def compile_document(app, scope: str, document_id: str) -> list[str]:
     schema = _schema(domains)
     batches = _batches(segments)
     kids: list[str] = []
+    done = dict(m.get("compiled_parts") or {})  # nach einer Unterbrechung weitermachen statt von vorn
     for i, batch in enumerate(batches, start=1):
         source = "\n\n".join(f"[{s['locator']}]\n{s['text']}" for s in batch)
+        kid, mark = f"know_{scope}_{document_id.lower()}_p{i}", f"{PIPELINE_VERSION}:{sha256_bytes(source.encode())}"
+        if done.get(kid) == mark:
+            kids.append(kid)
+            continue
         msgs = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"Dokument: {m['title']} ({document_id}), Teil {i}/{len(batches)}\n\n"
                                             f"<dokument>\n{source}\n</dokument>"}]
@@ -95,7 +100,6 @@ def compile_document(app, scope: str, document_id: str) -> list[str]:
         if out.get("summary"):
             sections = {"Kurzfassung": out["summary"], **sections}
         locs = [s["locator"] for s in batch]
-        kid = f"know_{scope}_{document_id.lower()}_p{i}"
         meta = {
             "knowledge_id": kid, "title": out["title"] if len(batches) == 1 else f"{out['title']} (Teil {i})",
             "domain": out["domain"], "pipeline_version": PIPELINE_VERSION,
@@ -108,6 +112,10 @@ def compile_document(app, scope: str, document_id: str) -> list[str]:
         if not r.ok:
             raise RuntimeError(f"Publizieren fehlgeschlagen: {r.message}")
         kids.append(kid)
+        done[kid] = mark
+        cur = app.documents.manifest(scope, document_id)
+        cur["compiled_parts"] = done
+        app.documents._write_manifest(scope, cur)
         known = app.memory.ontology_terms()
         for term in out.get("proposed_terms") or []:
             if term not in known:

@@ -622,6 +622,13 @@ Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast
 - Das Gemerkte wirkt überall: im Gespräch, in Mailentwürfen, Prüfaufgaben und Skills.
 - Abschalten: `agent: {learn: false}` in `stan.yaml`.
 
+## STAN kümmert sich um seine eigenen Aufgaben
+
+Dokumente aufbereiten, Recherchen oder Lernkarten laufen im Hintergrund. Klappt etwas nicht, versucht STAN es vier Tage lang
+selbst neu. Erst wenn das nichts hilft, steht es einmal im Briefing, mit Namen und Grund, nicht jeden Morgen wieder. Nach 14 Tagen
+verfällt es. Prüfungen und Abläufe, die etwas doppelt anlegen könnten, wiederholt er nicht von allein.
+Du kannst jederzeit in eigenen Worten fragen, was läuft oder hängt, und es nachholen oder verwerfen lassen, auch einzeln.
+
 ## STAN denkt von sich aus mit
 
 Einmal am Tag (ab 16 Uhr) sieht STAN ungefragt in Kalender, Mails, Aufgaben und Dokumenten nach, verbindet das mit eurem

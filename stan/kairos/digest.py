@@ -36,9 +36,17 @@ def stand(received: datetime) -> str:
     return f"Stand von Kairos: {loc.strftime('%d.%m. %H:%M')}"
 
 
+def plan_for_today(snap: dict) -> dict:
+    """Der Stand ist morgens oft von gestern: Dann ist „morgen“ von damals der heutige Plan."""
+    today = datetime.now(BERLIN).date().isoformat()
+    return next((p for p in (snap.get("dayPlan"), snap.get("tomorrowPlan")) if p and (p.get("date") or "")[:10] == today), {})
+
+
 def day_plan(plan: dict, label: str = "Heute") -> str:
     if not plan:
         return f"{label}: kein Tagesplan im Stand."
+    if plan.get("date") and plan["date"][:10] < datetime.now(BERLIN).date().isoformat():
+        label = "Älterer Tagesplan"
     L = [f"{label} ({_d(plan.get('date'))}), Arbeitszeit {plan.get('workStart', '')}–{plan.get('workEnd', '')}:"]
     rows = [(e.get("from", ""), f"{e.get('from', '')}–{e.get('to', '')} {e.get('title', '')}") for e in plan.get("events") or []]
     rows += [(s.get("from", ""), f"{s.get('from', '')}–{s.get('to', '')} {s.get('title', '')} ({s.get('why', '')})")
@@ -118,7 +126,11 @@ def overview(snap: dict) -> str:
 
 
 def briefing_section(snap: dict, received: datetime) -> str:
-    return "\n".join(["", "Kairos", overview(snap), day_plan(snap.get("dayPlan") or {}, "Tagesplan"), stand(received)])
+    """Nur, was heute zählt: kein Plan von gestern, keine Zeile voller Nullen."""
+    plan = plan_for_today(snap)
+    text = overview(snap)
+    parts = ([text] if any(ch in "123456789" for ch in text) else []) + ([day_plan(plan, "Tagesplan")] if plan else [])
+    return "\n".join(["\n", *parts, stand(received)]) if parts else ""
 
 
 def week_section(snap: dict, received: datetime) -> str:

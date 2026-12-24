@@ -21,15 +21,17 @@ import time
 
 import jsonschema
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Callable
 
 from ..llm.client import LLMError, LLMUnavailable
 from ..ops.approvals import ApprovalError
+from ..ops.ledger import KINDS
 from ..util import canonical_json, compact_ids, truncate_tokens
 from . import broker
 from .numbers import FORMAL_HINT, formal, unsupported
 from .router import Route, route
-from .tools import TurnContext, run_tool, tools_for
+from .tools import TOOLS, TurnContext, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
 QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
@@ -585,21 +587,22 @@ class Agent:
                             asked.add("look" if look_only else stand)
                             steps.append({"stand": stand, "text": text_[:200]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append({"role": "user", "content": hint})
+                            messages.append(_note(hint, r.text))
                             continue
                         odd = [] if counted or not text_ else unsupported(text_, seen_text(messages))
                         if odd:
                             counted = True
                             steps.append({"numbers": odd[:8]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append({"role": "user", "content": NUMBERS_HINT.format(", ".join(odd[:8]))})
+                            messages.append(_note(NUMBERS_HINT.format(", ".join(odd[:8])), r.text))
                             continue
-                        if text_ and conv.role == "owner" and "sie" not in asked and formal(text_):
-                            asked.add("sie")
-                            look_only = True  # nur neu formulieren, nichts auslösen
-                            steps.append({"stand": "sie", "text": text_[:200]})
+                        kind, hint = self._reads_well(text_, asked, messages, conv) if text_ else ("", "")
+                        if hint:
+                            asked.add(kind)
+                            look_only = kind != "wiederholt"  # nur neu formulieren, nichts auslösen
+                            steps.append({"stand": kind, "text": text_[:200]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append({"role": "user", "content": FORMAL_HINT})
+                            messages.append(_note(hint, r.text))
                             continue
                         if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet
                             text_ = " "
@@ -708,8 +711,8 @@ class Agent:
             return ("Fehlt dir dafür etwas, das in Kalender, Mails, Dokumenten oder früheren Gesprächen stehen könnte? Dann sieh jetzt nach"
                     + (f" (noch nicht nachgesehen: {', '.join(rest)})" if rest else "") + ". Sonst gib dieselbe Antwort noch einmal.")
         if stand == "geht_nicht":
-            return ("Prüfe das gegen deine Werkzeugliste: " + ", ".join(t.name for t in tools) + ". Tut eines (oder mehrere nacheinander) "
-                    "genau das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, antworte und nenne genau, was fehlt.")
+            return ("Was genau will der Owner? Geh dafür deine Werkzeuge noch einmal einzeln durch, auch die für deine eigenen Aufgaben und "
+                    "Einstellungen. Tut eines (oder mehrere nacheinander) das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, sag, was fehlt.")
         if stand == "noch_offen":
             return broker.NUDGE_INSTRUCTION
         if stand == "wartet":
@@ -719,6 +722,19 @@ class Agent:
             return ("In dieser Runde lief kein Werkzeug, ausgeführt ist also nichts. Rufe das passende Werkzeug jetzt auf. War es "
                     "schon vorher erledigt (steht im Verlauf), gib dieselbe Antwort noch einmal.")
         return ""
+
+    @staticmethod
+    def _reads_well(text: str, asked: set, messages: list[dict], conv) -> tuple[str, str]:
+        """Letzter Blick auf die fertige Antwort: Dreht sie sich im Kreis, zeigt sie Innereien, stimmt die Anrede? Je einmal."""
+        if conv.role != "owner":
+            return "", ""
+        if "wiederholt" not in asked and len(text) > 60:
+            before = [m["content"] for m in messages if m["role"] == "assistant" and not m["content"].startswith("{")][-6:]
+            if any(SequenceMatcher(None, _flat(text), _flat(b), autojunk=False).ratio() > 0.8 for b in before):
+                return "wiederholt", REPEAT_HINT
+        if "intern" not in asked and (names := sorted({n for n in INTERNAL.findall(text) if n in TOOLS or n in KINDS or n.startswith("task_")})):
+            return "intern", INTERNAL_HINT.format(", ".join(names))
+        return ("sie", FORMAL_HINT) if "sie" not in asked and formal(text) else ("", "")
 
     @staticmethod
     def _step_schema(ctx, tools, inline: bool = False, max_chars: int = 3000) -> dict:
@@ -745,11 +761,23 @@ RESULT_PREFIX = "Ergebnis von "
 NUMBERS_HINT = ("Diese Zahlen stehen in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
                 "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, unverändert lassen; sonst berichtigen oder streichen. "
                 "Danach die ganze Antwort noch einmal, alles Übrige vollständig behalten.")
+REPEAT_HINT = ("Fast genau das hast du ihm schon einmal geantwortet, und er schreibt wieder: Es hat ihm nicht geholfen. Lies seine letzten Nachrichten "
+               "neu, ohne deine alten Antworten zu übernehmen. Was will er wirklich? Geh es mit deinen Werkzeugen an oder antworte anders. "
+               "Hat er nur dasselbe noch einmal gefragt, ist dieselbe Antwort in Ordnung.")
+INTERNAL_HINT = ("Darin stehen interne Namen: {}. Damit kann er nichts anfangen. Schreib die ganze Antwort noch einmal und sag in normalen Worten, "
+                 "was gemeint ist. Hat er ausdrücklich nach diesen Namen gefragt, lass sie stehen.")
+INTERNAL = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
 LOOK_FIRST = ("rueckfrage", "nicht_gefunden")
 READS = {"search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
          "mail_search", "mail_read", "calendar_list", "web_search", "web_open", "weather", "news", "kairos_read", "check_list",
          "skill_show", "skill_list"}
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")
+
+
+def _note(hint: str, message: str) -> dict:
+    """Rückfrage des Programms an das Modell. Ohne klaren Rahmen antwortet es darauf statt dem Owner („Nein, calendar_delete ist …“)."""
+    return {"role": "user", "content": f"[Interner Hinweis, der Owner sieht ihn nicht und hat das nicht gesagt] {hint}\n"
+                                       f"Deine Antwort geht weiter an ihn, auf seine Nachricht: «{message[:600]}». Den Hinweis nicht erwähnen."}
 
 
 def _only_pending(ctx) -> bool:

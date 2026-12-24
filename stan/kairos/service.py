@@ -72,7 +72,7 @@ class KairosService:
             if isinstance(s, KReply):
                 return s
             snap, rec = s
-            return KReply(self._with_stand("\n\n".join([D.overview(snap), D.day_plan(snap.get("dayPlan") or {}), D.tasks(snap, "warten")]), rec))
+            return KReply(self._with_stand("\n\n".join([D.overview(snap), D.day_plan(D.plan_for_today(snap) or snap.get("dayPlan") or {}), D.tasks(snap, "warten")]), rec))
         if a == "status":
             age = self.store.age_hours()
             q = self.store.queued_count()
@@ -90,7 +90,7 @@ class KairosService:
         if isinstance(s, KReply):
             return s
         snap, rec = s
-        txt = {"plan": lambda: D.day_plan(snap.get("dayPlan") or {}),
+        txt = {"plan": lambda: D.day_plan(D.plan_for_today(snap) or snap.get("dayPlan") or {}),
                "morgen": lambda: D.day_plan(snap.get("tomorrowPlan") or {}, "Morgen"),
                "aufgaben": lambda: D.tasks(snap, "offen"), "ueberfaellig": lambda: D.tasks(snap, "ueberfaellig"),
                "warten": lambda: D.tasks(snap, "warten"), "fokus": lambda: D.tasks(snap, "fokus"),

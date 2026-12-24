@@ -60,10 +60,39 @@ def open_loops(app, horizon_days: int = 14) -> dict:
         if m.get("status") in ("needs_review", "failed"):
             out["dokumente_prüfen"].append(app.documents.catalog_line(m))
     for t in app.ledger.list("blocked", 20) + app.ledger.list("outcome_unknown", 20):
-        label = {"compile_document": "Dokument aufbereiten", "make_cards": "Lernkarten erstellen", "mail_triage": "Mail einordnen",
-                 "research": "Recherche", "check_run": "Prüfaufgabe"}.get(t.kind, t.kind)
-        out["blockiert"].append(f"{label} hängt: {(t.last_error or t.status)[:80]} (sag „hol das nach“ oder „verwirf das“)")
+        if t.kind in OWN_UPKEEP or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
+            continue
+        out["blockiert"].append(f"{task_title(app, t)}: {(t.last_error or 'Ausgang unklar')[:80]}")
     return out
+
+
+# Eigene Hauswirtschaft kommt beim nächsten Mal von selbst wieder; Bestelltes soll der Owner gleich erfahren
+OWN_UPKEEP = ("briefing", "weekly_plan", "ahead", "learn", "reflection")
+ORDERED = ("research", "make_cards", "skill_run", "check_run")
+
+
+def task_title(app, t) -> str:
+    """Hintergrundaufgabe so benannt, dass man sie wiedererkennt."""
+    p = t.payload
+    doc = app.documents.manifest(t.scope, p["document_id"]) if p.get("document_id") else None
+    name = (doc or {}).get("title") or p.get("document_id")
+    if t.kind == "check_run":
+        name = (app.checks.get(p.get("check_id")) or {}).get("title")
+    label = {"compile_document": "Dokument aufbereiten", "make_cards": "Lernkarten erstellen", "mail_triage": "Mail einordnen",
+             "research": "Recherche", "check_run": "Prüfung", "skill_run": "Ablauf", "learn": "Aus Gesprächen lernen", "ahead": "Mitdenken",
+             "backup": "Backup", "briefing": "Briefing", "weekly_plan": "Wochenplan", "reflection": "Monatsrückblick"}.get(t.kind, "Aufgabe")
+    name = name or p.get("topic") or p.get("name") or p.get("mail")
+    return f"{label} „{name}“" if name else label
+
+
+def _news_today(app, task_id: str, today: str) -> bool:
+    """Jedes Problem steht an genau einem Tag im Briefing, nicht jeden Morgen aufs Neue."""
+    key = f"gemeldet:{task_id}"
+    row = app.db.one("SELECT value FROM meta WHERE key=?", (key,))
+    if not row:
+        with app.db.tx() as c:
+            c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, today))
+    return not row or row["value"] == today
 
 
 def _extras(app) -> list[str]:
@@ -104,7 +133,7 @@ def build_briefing(app) -> str:
     loops = open_loops(app)
     titles = {"überfällig": "Überfällig", "bald_fällig": "Bald fällig", "entscheidungen_review": "Entscheidungsreviews",
               "freigaben": "Offene Freigaben", "review_inbox": "Review-Inbox", "dokumente_prüfen": "Dokumente prüfen",
-              "blockiert": "Blockiert"}
+              "blockiert": "Hat nicht geklappt"}
     lines = [f"Briefing {datetime.now(BERLIN).strftime('%d.%m.%Y')}"]
     for k, items in loops.items():
         if items:

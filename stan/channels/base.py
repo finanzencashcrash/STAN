@@ -14,8 +14,7 @@ log = logging.getLogger("stan.channels")
 
 # Befehle und Freigabecodes werden nie mit anderen Nachrichten zusammengefasst
 NO_MERGE = re.compile(r"^\s*([/!]\w+|(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$|(fertig|stopp?|ende)\W*$)", re.I)
-PROGRESS = ["Läuft noch. Gründlichkeit hat ihren Preis.", "Bin dran. Die CPU gibt ihr Bestes.",
-            "Dauert einen Moment länger. Ich melde mich gleich.", "Noch in Arbeit. Qualität vor Tempo, ausnahmsweise."]
+PROGRESS = ["Bin noch dran.", "Dauert einen Moment länger. Ich melde mich gleich."]  # weiß nichts vom Gespräch: keine Sprüche
 
 
 @dataclass

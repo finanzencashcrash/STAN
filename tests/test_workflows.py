@@ -770,3 +770,118 @@ def test_says_honestly_what_it_cannot_do(e):
     e.app.llm.steps = [no, no]
     assert e.say("Überweis 84,20 Euro an die Stadtwerke") == no["text"]
     assert not e.app.llm.steps and not e.app.approvals.pending()  # einmal gegengeprüft, nichts ausgelöst
+
+
+# ---------------- Eigene Aufgaben (Screenshots vom 24.12.) ----------------
+def _hang(e, kind, payload, error="kaputt", days=0, **kw):
+    from datetime import timedelta
+    from stan.util import iso, utcnow
+    tid = e.app.ledger.add(kind, payload, **kw)
+    with e.app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='blocked', attempts=3, last_error=?, created_at=?, updated_at=? WHERE task_id=?",
+                  (error, *[iso(utcnow() - timedelta(days=days))] * 2, tid))
+    return tid
+
+
+def test_stan_can_solve_or_drop_his_own_blocked_tasks(e):
+    with e.app.db.tx() as c:
+        c.execute("DELETE FROM tasks")
+    ids = [_hang(e, "compile_document", {"document_id": d}) for d in ("D1", "D2")]
+    title = e.app.documents.manifest("owner", "D1")["title"]
+    no = {"action": "answer", "text": "Dafür habe ich kein Werkzeug.", "stand": "geht_nicht"}
+    e.app.llm.steps = [no, {"action": "background_tasks", "args": {"was": "zeigen"}},
+                       lambda m: {"action": "background_tasks", "args": {"was": "nachholen", "aufgaben": allowed_items(e.app.llm.calls[-1])[:2]}},
+                       {"action": "answer", "text": "Beide laufen jetzt noch einmal."}]
+    assert e.say("Deine verfickten blockierten lösen oder löschen") == "Beide laufen jetzt noch einmal."
+    talk = [m["content"] for m in e.app.llm.calls[-1][1]]
+    asked = next(m for m in talk if "Interner Hinweis" in m)
+    assert "blockierten lösen oder löschen" in asked and "calendar" not in asked
+    assert any(title in m and "hängt" in m for m in talk)  # nicht „compile_document (task_…)“, sondern welches Dokument
+    assert [e.app.ledger.get(i).status for i in ids] == ["ready", "ready"]
+    _hang(e, "research", {"topic": "Wärmepumpe"})
+    e.app.llm.steps = [{"action": "background_tasks", "args": {"was": "verwerfen"}}, {"action": "answer", "text": "Weg damit."}]
+    e.say("weg damit")
+    assert not e.app.ledger.list("blocked") and len(e.app.ledger.list("ready")) == 2  # nur Hängendes, nicht das Wartende
+
+
+def allowed_items(call):
+    v = next(v for v in call[2]["oneOf"] if v["properties"]["action"].get("const") == "background_tasks")
+    return v["properties"]["args"]["properties"]["aufgaben"]["items"]["enum"]
+
+
+def test_blocked_tasks_heal_alone_and_are_reported_once(e, monkeypatch):
+    from stan.services import briefing
+    led = e.app.ledger
+    with e.app.db.tx() as c:
+        c.execute("DELETE FROM tasks")
+    fresh, old = _hang(e, "compile_document", {"document_id": "D1"}, days=1), _hang(e, "compile_document", {"document_id": "D2"}, days=6)
+    once, ancient = _hang(e, "check_run", {"check_id": 1}, days=1, max_attempts=1), _hang(e, "research", {"topic": "x"}, days=20)
+    title = e.app.documents.manifest("owner", "D2")["title"]
+    first = briefing.build_briefing(e.app)
+    assert title in first and "task_" not in first and "compile_document" not in first
+    assert e.app.documents.manifest("owner", "D1")["title"] not in first.split("Hat nicht geklappt")[1].split("Kalender")[0]  # heilt noch
+    assert title in briefing.build_briefing(e.app)  # am selben Tag gleich
+    with e.app.db.tx() as c:
+        c.execute("UPDATE meta SET value='2020-01-01' WHERE key LIKE 'gemeldet:%'")
+    assert "Hat nicht geklappt" not in briefing.build_briefing(e.app)  # am nächsten Tag nicht noch einmal
+    led.heal()
+    assert [led.get(t).status for t in (fresh, old, once, ancient)] == ["ready", "blocked", "blocked", "cancelled"]
+
+
+def test_waiting_for_the_model_is_not_a_failed_attempt(e, monkeypatch):
+    from stan.llm.client import LLMBusy, LLMError
+    from stan.documents import compiler
+    with e.app.db.tx() as c:
+        c.execute("DELETE FROM tasks")
+    tid = e.app.ledger.add("compile_document", {"document_id": "D1"})
+    monkeypatch.setattr(e.app.resources, "admit_heavy", lambda: (True, ""))
+    w = Worker(e.app)
+
+    def run(error):
+        def fail(*a):
+            raise error
+        monkeypatch.setattr(compiler, "compile_document", fail)
+        with e.app.db.tx() as c:
+            c.execute("UPDATE tasks SET not_before=NULL WHERE task_id=?", (tid,))
+        w.run_task(*e.app.ledger.acquire("t", kinds=["compile_document"]))
+        return e.app.ledger.get(tid)
+    for _ in range(6):
+        assert run(LLMBusy("Sprachmodell ist belegt")).attempts == 0
+    assert run(LLMError("Zeitüberschreitung")).status == "retry_wait"  # ein echter Fehler danach blockiert nicht sofort
+
+
+def test_long_document_continues_where_it_stopped(e, monkeypatch):
+    from stan.documents import compiler
+    from stan.llm.client import LLMBusy
+    monkeypatch.setattr(compiler, "BATCH_TOKENS", 1)
+    did = next(d for d in ("D1", "D2", "D3") if len(e.app.documents.segments("owner", d)) > 1)
+    n = len(e.app.documents.segments("owner", did))
+    part = {"title": "Teil", "domain": "sonstiges", "summary": "", "sections": {s: "nicht enthalten" for s in compiler.SECTIONS}, "proposed_terms": []}
+
+    def busy(_):
+        raise LLMBusy("belegt")
+    e.app.llm.steps, before = [part, busy], len(e.app.llm.calls)
+    with pytest.raises(LLMBusy):
+        compiler.compile_document(e.app, "owner", did)
+    e.app.llm.steps = [part] * (n - 1)
+    assert len(compiler.compile_document(e.app, "owner", did)) == n
+    assert len(e.app.llm.calls) - before == n + 1  # Teil 1 wurde nicht noch einmal gerechnet
+
+
+def test_same_useless_answer_is_not_sent_twice(e):
+    old = "Ich habe kein Werkzeug für diese Verwaltung. Sag mir, welche zwei Dokumente gemeint sind, dann erledige ich es direkt."
+    e.app.llm.steps = [{"action": "answer", "text": old}]
+    e.say("Mach das weg")
+    e.app.llm.steps = [{"action": "answer", "text": old.replace("direkt", "sofort")}, {"action": "answer", "text": "Verstanden, ich sehe nach."}]
+    assert e.say("Sag mal, verstehst du mich nicht?") == "Verstanden, ich sehe nach."
+    assert "schon einmal geantwortet" in e.app.llm.calls[-1][1][-1]["content"]
+    e.app.llm.steps = [{"action": "answer", "text": old}] * 2
+    assert e.say("Was hattest du gesagt?") == old  # besteht das Modell darauf, bleibt es dabei
+
+
+def test_internal_names_never_reach_the_owner(e):
+    e.app.llm.steps = [{"action": "answer", "text": "calendar_delete löscht nur Termine, task_20261223_b96c49b1 ist keiner."},
+                       {"action": "answer", "text": "Das ist kein Termin."}]
+    assert e.say("Lösch das") == "Das ist kein Termin."
+    e.app.llm.steps = [{"action": "answer", "text": "Die Datei heißt noten_ws26.xlsx."}]
+    assert "noten_ws26" in e.say("Wie heißt die Datei?")  # Dateinamen sind keine Innereien
