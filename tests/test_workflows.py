@@ -627,7 +627,7 @@ QUOTES = ["Zahnarzt Dr. Meier am Fr 25.12.2026 um 10:00", "Am Freitag bin ich in
 def _think(e, text=HINT, relevant=True, judge=None, quotes=QUOTES):
     from stan.services.ahead import think
     e.app.llm.steps = [{"action": "calendar_list", "args": {}}, *[{"action": "report", "belege": [{"quelle": "Kalender", "zitat": q} for q in quotes], "relevant": relevant, "text": text}] * (1 if quotes is QUOTES or not relevant else 2),
-                       {"belegt": True, "geklaert_durch": "", "lohnt": True, **(judge or {})}]
+                       {"stuecke": {"s1": {"zitate": [1]}, "s2": {"zitate": [2]}}, "geklaert_durch": "", "folge": "x", "nutzen": "spuerbar", **(judge or {})}]
     return think(e.app)
 
 
@@ -650,7 +650,7 @@ def test_stays_silent_unless_it_is_worth_it(e):
     assert "stehen so nirgends" in str(e.app.llm.calls[-1][1])
     assert _think(e, judge={"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"})  # „geklärt“ ohne Fundstelle zählt nicht
     _talk(e, "Den Zahnarzt hab ich schon abgesagt")
-    assert all(_think(e, judge=j) is None for j in ({"belegt": False}, {"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"}, {"lohnt": False}))
+    assert all(_think(e, judge=j) is None for j in ({"stuecke": {"s1": {"zitate": [1]}, "s2": {"zitate": []}}}, {"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"}, {"nutzen": "gering"}))
     assert _think(e, text="Du musst noch 999,99 Euro zahlen.") is None  # Betrag steht nirgends
 
 
@@ -700,3 +700,11 @@ def test_a_too_narrow_mail_search_is_no_dead_end(e):
     from stan.agent.tools import TurnContext, run_tool
     r = json.loads(run_tool(TurnContext(e.app, e.conv(), "owner", "owner"), "mail_search", {"query": "from:keller subject:frist ultimatum"}))
     assert r["mails"] == [] and any("Keller" in m["von"] for m in r["neueste_im_posteingang"]) and "ultimatum" in r["hinweis"]
+
+
+def test_hint_is_checked_piece_by_piece():
+    from stan.services.ahead import pieces
+    assert pieces(HINT) == ["Am Freitag um 10:00 steht der Zahnarzt im Kalender", "du bist aber in Hamburg."]
+    assert pieces("Am 25.12. liegt der Termin bei Dr. Meier. Die Rechnung ist fällig bis 30.12.2026. Soll ich Nr. 2 zahlen?") == [
+        "Am 25.12. liegt der Termin bei Dr. Meier.", "Die Rechnung ist fällig bis 30.12.2026."]
+    assert pieces("Am 28.12. steht das Essen an. Soll ich?") == ["Am 28.12. steht das Essen an."]
