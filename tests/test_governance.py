@@ -73,9 +73,14 @@ def test_t02_table_sql_sandbox(app):
     assert app.tables.query("owner", ["T1"], f'SELECT COUNT(*) n FROM "{t1.sql_table}"')["rows"][0]["n"] == 3
 
 
-def test_t02_no_generic_exec_operation(app):
-    for name in app.executor.ops:
-        assert not any(w in name for w in ("shell", "exec", "python", "bash", "eval"))
+def test_t02_commands_only_through_the_guarded_operation(app):
+    """Der Owner will vollen Zugriff auf seinen Rechner (24.12.2026). Es gibt genau einen Weg für Befehle, Änderndes fragt, Dritte dürfen nie."""
+    assert [n for n in app.executor.ops if any(w in n for w in ("shell", "exec", "python", "bash", "eval"))] == ["pc.shell"]
+    change = {"befehl": "touch /tmp/stan-darf-nicht", "aendern": True}
+    assert app.executor.run("pc.shell", change, role="runtime").status == "approval_required"
+    for role in ("shared", "system"):
+        assert app.executor.run("pc.shell", change, scope="shared_anna", role=role).status == "blocked"
+    assert not os.path.exists("/tmp/stan-darf-nicht")
 
 
 # ---------- T05: Replay / Ablauf / falscher Actor / geänderter Payload ----------

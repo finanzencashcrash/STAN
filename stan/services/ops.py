@@ -69,6 +69,22 @@ def _reminder_create(app, a, scope):
     return OpResult(r, target_ref=f"reminder:{r['id']}")
 
 
+def _reminder_change(app, args, scope):
+    from datetime import datetime
+    from ..util import BERLIN, utcnow
+    from .reminders import parse_when
+    row = next((r for r in app.reminders.list(scope, 500) if r["id"] == args["id"].upper()), None)
+    if not row:
+        raise OperationError(f"Erinnerung {args['id']} nicht gefunden")
+    when = None
+    if args.get("in_minutes") or args.get("date") or args.get("time"):  # nur Tag oder nur Uhrzeit genannt: das andere bleibt
+        old = datetime.fromtimestamp(row["due_ts"], BERLIN)
+        when = parse_when({"in_minutes": args.get("in_minutes"), "date": args.get("date") or f"{old:%Y-%m-%d}", "time": args.get("time") or f"{old:%H:%M}"})
+        if when <= utcnow():
+            raise OperationError("Der Zeitpunkt liegt in der Vergangenheit")
+    return OpResult(app.reminders.change(scope, args["id"], text=args.get("text"), when=when, recur=args.get("recur")), target_ref=f"reminder:{args['id']}")
+
+
 def _reminder_cancel(app, a, scope):
     if not app.reminders.cancel(scope, a["id"]):
         raise OperationError(f"Keine aktive Erinnerung {a['id']}")
@@ -84,6 +100,12 @@ def register_reminders(ex) -> None:
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
                        "recur": {"enum": ["daily", "weekdays", "weekly", "monthly"]}}},
         _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"]))
+    ex.register(Operation("reminder.change", {
+        "type": "object", "additionalProperties": False, "required": ["id"], "minProperties": 2,
+        "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},
+                       "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
+                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", "daily", "weekdays", "weekly", "monthly"]}}},
+        _reminder_change, roles={"owner", "runtime"}, side_effects=["Erinnerung ändern"]))
     ex.register(Operation("reminder.cancel", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}}},

@@ -46,6 +46,8 @@ class TurnContext:
     can_continue: bool = True
     # Ohne Gespräch (Prüfung, Liste) sind nur Ergebnisse dieses Laufs lesbar: Privates aus dem Chat soll nicht in einen Lauf mit Webzugriff geraten
     kept: set[str] = field(default_factory=set)
+    # Kann hier jemand eine Freigabe erteilen? Wiederkehrende Prüfungen sehen nur nach
+    can_ask: bool = True
 
     def record(self, op: str, status: str, code: str | None = None, text: str = "") -> None:
         a = {"op": op, "status": status}
@@ -199,6 +201,9 @@ def t_memory(ctx, a):
     if what == "decisions":
         return _fmt([{k: d.get(k) for k in ("decision_id", "date", "domain", "title", "result_status", "review_date")}
                      for d in app.memory.decisions(ctx.scope)[-30:]])
+    if what == "contacts":
+        from ..util import read_yaml
+        return _fmt([{k: v for k, v in (read_yaml(p, {}) or {}).items() if k not in ("updated_at", "contact_id")} for p in sorted(app.layout.contacts.glob("*.yaml"))])
     if what == "identity":
         return _fmt(app.memory.identity())
     return "unbekannt"
@@ -291,6 +296,53 @@ def t_send_file(ctx, a):
     name = _attach(ctx, a["document_id"])
     ctx.record("send_file", "erledigt", text=name)
     return _fmt({"status": "erledigt", "hinweis": f"{name} geht mit deiner Antwort an den Owner."})
+
+
+def t_pc_shell(ctx, a):
+    if a.get("aendern") and not ctx.can_ask:
+        return _fmt({"fehler": "In diesem Lauf nur nachsehen (aendern=false)"})
+    if not a.get("aendern") and not ctx.app.pc.sandbox:  # ohne abgeschotteten Lesemodus gilt jeder Befehl als ändernd
+        if not ctx.can_ask:
+            return _fmt({"fehler": "Ohne bubblewrap gibt es keinen Lesemodus. pc_read liest Dateien und Ordner."})
+        a = {**a, "aendern": True}
+    out = _exec_direct(ctx, "pc.shell", a)
+    r = json.loads(out)
+    if r.get("status") != "erledigt":
+        return out
+    d = r["ergebnis"]  # als Text, nicht als JSON: Zeilen bleiben Zeilen
+    return "\n".join(x for x in (f"Exit {d['exit']}", d["ausgabe"], d.get("hinweis")) if x)
+
+
+def t_pc_read(ctx, a):
+    from ..connectors.pc import PCError
+    pc = ctx.app.pc
+    try:
+        p = pc.path(a["pfad"])
+        if a.get("schicken") or a.get("ablegen"):
+            data = pc.bytes(p)
+        else:
+            return pc.read(a["pfad"])
+    except (PCError, OSError) as exc:
+        ctx.record("pc_read", "fehler", text=str(exc))
+        return _fmt({"fehler": str(exc)})
+    out = {}
+    if a.get("ablegen"):
+        res = ctx.app.executor.run("document.ingest", {"quarantine_ref": ctx.app.documents.receive(ctx.scope, p.name, data, {"channel": "pc", "path": str(p)})},
+                                   scope=ctx.scope, role=ctx.role)
+        if not res.ok:
+            return _fmt({"fehler": res.message})
+        ctx.touch(res.data["document_id"])
+        out["document_id"] = res.data["document_id"]
+    if a.get("schicken"):
+        from ..documents.make import mime_of
+        ctx.files = (ctx.files or []) + [(p.name, data, mime_of(p.name))]
+        out["hinweis"] = f"{p.name} geht mit deiner Antwort an den Owner."
+    ctx.record("pc_read", "erledigt", text=str(p))
+    return _fmt({"status": "erledigt", **out})
+
+
+def t_pc_write(ctx, a):
+    return _exec_direct(ctx, "pc.write", {k: v for k, v in a.items() if v is not None})
 
 
 def t_remove_document(ctx, a):
@@ -415,7 +467,7 @@ def t_change_record(ctx, a):
     changes = {k: v for k, v in a.items() if k != "id" and v not in (None, "")}
     if not changes or set(changes) - set(fits):
         return _fmt({"fehler": f"Hier lassen sich ändern: {', '.join(fits)}"})
-    return _exec(ctx, f"{kind}.{'amend' if kind == 'event' else 'update'}", {f"{kind}_id": a["id"], "changes": changes})
+    return _exec(ctx, "event.amend" if kind == "event" else "decision.update", {f"{kind}_id": a["id"], "changes": changes})
 
 
 def t_mail_send(ctx, a):
@@ -465,7 +517,7 @@ def t_cal_list(ctx, a):
 
 # Nach dem Lesen fremder Inhalte könnte ein Termin aus einer eingeschleusten Anweisung stammen -> Freigabe
 UNTRUSTED = {"read_more", "job_search", "mail_read", "mail_search", "mail_attachment", "web_search", "web_open", "read_document", "news",
-             "github_search", "github_read", "skill_learn"}
+             "github_search", "github_read", "skill_learn", "pc_read"}
 
 
 WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
@@ -521,6 +573,11 @@ BLOCKED = ("Diese Seite lässt sich nicht automatisch lesen. Das gilt nur für d
 def t_web_open(ctx, a):
     import httpx
     from ..connectors.web import WebError, WebGone
+    from ..services.checks import PRIVATE
+    from ..services.job import may_open, urls_in
+    if ctx.conv is not None and any(x["op"] in PRIVATE for x in ctx.actions or []) and not may_open(ctx.message, a["url"], urls_in(ctx.seen)):
+        # sonst könnte eine präparierte Mail oder Datei STAN dazu bringen, Gelesenes in einer Adresse nach draußen zu tragen
+        return _fmt({"fehler": "Diese Adresse stand nirgends. Nachdem Privates gelesen wurde, sind nur Links aus Ergebnissen erlaubt: erst mit web_search suchen."})
     try:
         p = ctx.app.web.page_text(a["url"], max_chars=200_000)
     except (WebError, httpx.HTTPError) as exc:
@@ -575,6 +632,26 @@ def t_learning_stats(ctx, a):
 # ---------------- Erinnerungen / Chatverlauf ----------------
 def t_set_reminder(ctx, a):
     return _exec(ctx, "reminder.create", _on_weekday(a))
+
+
+def t_change_reminder(ctx, a):
+    return _exec(ctx, "reminder.change", _on_weekday(a))
+
+
+def t_cards_delete(ctx, a):
+    return _exec(ctx, "learning.remove", a)
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", name.lower().translate(str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"}))).strip("_") or "eintrag"
+
+
+def t_project_write(ctx, a):
+    return _exec_direct(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a["content"]})
+
+
+def t_save_contact(ctx, a):
+    return _exec_direct(ctx, "contact.upsert", {"contact_id": _slug(a["name"]), "data": {k: v for k, v in a.items() if v}})
 
 
 def t_list_reminders(ctx, a):
@@ -772,9 +849,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["dataset_id", "profit_column"],
                     "properties": {"dataset_id": {"enum": _ds_ids(c)}, "profit_column": S,
                                    "symbol_column": {"type": "string"}}}, t_trading, owner_only=True),
-    Tool("memory", "Gespeicherten Kontext lesen: active (nur die notierte Liste, ohne Termine und Mails), projects, events, decisions, identity.",
+    Tool("memory", "Gespeicherten Kontext lesen: active (nur die notierte Liste, ohne Termine und Mails), projects, events, decisions, contacts, identity.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["what"], "properties": {
-             "what": {"enum": ["active", "projects", "events", "decisions", "identity"]}}}, t_memory, owner_only=True),
+             "what": {"enum": ["active", "projects", "events", "decisions", "contacts", "identity"]}}}, t_memory, owner_only=True),
     Tool("add_task", "Aufgabe/Deadline/Fokus/Notiz auf die Liste des Owners setzen. due nur, wenn ein Datum genannt wurde; due_words = die Worte dafür („bis Freitag“), sonst beides null.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["section", "text"], "properties": {
              "section": {"enum": ["Aufgaben", "Deadlines", "Fokus", "Notizen"]}, "text": S,
@@ -808,6 +885,19 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
              "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=2600),
+    Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, sortieren, "
+         "verschieben, Programme, Systemzustand. aendern=false: nur nachsehen, ohne Netz, sofort. aendern=true: darf alles, der Owner bestätigt.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["befehl", "aendern"], "properties": {
+             "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500}}},
+         t_pc_shell, owner_only=True, arg_tokens=1600),
+    Tool("pc_read", "Datei oder Ordner auf dem PC lesen (Text, PDF, Word, Excel; Ordner = Inhalt). schicken = Datei in den Chat, ablegen = als Dokument D… übernehmen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {
+             "pfad": {"type": "string", "minLength": 1, "maxLength": 1000}, "schicken": {"type": "boolean"}, "ablegen": {"type": "boolean"}}}, t_pc_read, owner_only=True),
+    Tool("pc_write", "Textdatei auf dem PC anlegen (inhalt) oder ändern (ersetzen, anhaengen). Die alte Fassung wird gesichert.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {
+             "pfad": {"type": "string", "minLength": 1, "maxLength": 1000}, "inhalt": {"type": "string", "maxLength": 12000}, "anhaengen": {"type": "string", "maxLength": 12000},
+             "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
+                 "alt": {"type": "string", "minLength": 1, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}}}}, t_pc_write, owner_only=True, arg_tokens=2600),
     Tool("send_file", "Gespeichertes Dokument (D…) als Datei in den Chat schicken.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}}}, t_send_file),
@@ -934,6 +1024,21 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("list_reminders", "Aktive Erinnerungen (R…) auflisten.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_list_reminders,
          owner_only=True),
+    Tool("change_reminder", "Erinnerung ändern (R…): nur angeben, was sich ändert. recur=once: nicht mehr wiederholen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+             "id": {"enum": [r["id"] for r in c.app.reminders.list(c.scope)] or ["R0"]}, "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE,
+             "weekday": WEEKDAY, "time": HHMM, "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
+             "recur": {"enum": ["once", "daily", "weekdays", "weekly", "monthly"]}}}, t_change_reminder, owner_only=True),
+    Tool("cards_delete", "Lernkarten eines Dokuments löschen (braucht Owner-Freigabe).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"enum": _doc_ids(c)}}},
+         t_cards_delete, owner_only=True),
+    Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv).",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id", "content"], "properties": {
+             "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}}}, t_project_write, owner_only=True, arg_tokens=2000),
+    Tool("save_contact", "Kontaktdaten einer Person merken oder ändern. Lesen: memory contacts.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
+             "name": {"type": "string", "minLength": 2, "maxLength": 80}, **{k: {"type": "string", "maxLength": 300} for k in ("email", "telefon", "firma", "notiz")}}},
+         t_save_contact, owner_only=True),
     Tool("cancel_reminder", "Erinnerung löschen (R…).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": [r["id"] for r in c.app.reminders.list(c.scope)] or ["R0"]}}}, t_cancel_reminder,
@@ -1150,15 +1255,15 @@ TOOLS.update({t.name: t for t in [
 
 ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
               "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_draft_delete", "mail_send", "ads_scan", "mail_trash_senders", "mail_trash",
-              "set_reminder", "list_reminders", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
-              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file",
+              "set_reminder", "list_reminders", "change_reminder", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
+              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
               "table_query", "describe_table", "edit_table", "trading_stats", "calc",
-              "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "record_decision", "change_record",
+              "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
               "chat_search", "send_message",
               "web_search", "web_open", "job_search", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "quiz_start", "learning_stats", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
@@ -1168,6 +1273,8 @@ def tools_for(app, role: str) -> list[Tool]:
     off = set()
     if not (app.cfg.google.enabled and app.google.connected()):
         off |= {n for n in ALL_TOOLS if n.startswith(("calendar_", "mail_", "ads_"))}
+    if not app.cfg.pc.enabled:
+        off |= {n for n in ALL_TOOLS if n.startswith("pc_")}
     if not app.cfg.kairos.enabled:
         off |= {"kairos_read", "kairos_capture", "kairos_plan"}
     if not app.cfg.online.searxng_url:
@@ -1183,7 +1290,7 @@ def tools_for(app, role: str) -> list[Tool]:
     if not app.cfg.skills.enabled:
         off |= {n for n in ALL_TOOLS if n.startswith("skill_")}
     if not app.cfg.learning.enabled:
-        off |= {"make_cards", "quiz_start", "learning_stats"}
+        off |= {"make_cards", "cards_delete", "quiz_start", "learning_stats"}
     out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS]
     return [t for t in out if not t.owner_only] if role == "shared" else out
 
@@ -1245,7 +1352,7 @@ KEEP, OFFERED = 300, 60  # so viele Ergebnisse je Bereich bleiben liegen; so vie
 RESULTS_SQL = """CREATE TABLE IF NOT EXISTS tool_results (
   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, tool TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)"""
 # Nachgeschlagenes: Ohne Ablage wäre es nach der Antwort weg, und auf „gib mir die Links“ wüsste STAN nichts mehr davon
-LOOKED_UP = {"web_search", "web_open", "job_search", "mail_search", "mail_read", "search", "github_search", "github_read", "news", "kairos_read", "chat_search"}
+LOOKED_UP = {"web_search", "web_open", "job_search", "mail_search", "mail_read", "search", "github_search", "github_read", "news", "kairos_read", "chat_search", "pc_shell", "pc_read"}
 
 
 def _results_db(ctx):

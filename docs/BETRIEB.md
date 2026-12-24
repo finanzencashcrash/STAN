@@ -294,7 +294,7 @@ Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit,
 ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab der nächsten Runde.
 - Grenzen: höchstens 40 Runden oder 5 Stunden; zwei Runden ohne neuen Schritt beenden den Auftrag. Fehlt etwas, steht es unter „Offen geblieben“.
-- Gesendet, gelöscht oder in den Kalender geschrieben wird dabei nichts. Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
+- Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht (senden, löschen, Termine, ändernde Befehle), fragt er mit dem Bericht an und macht nach dem „ja“ weiter. Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
   Links aus Ergebnissen und Seiten von Portalen, die du im Auftrag nennst.
 
 **Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei kann er ergänzen, stellenweise ändern oder
@@ -474,10 +474,25 @@ Gemeldet werden: Antworten, die länger als 60 Sekunden gebraucht haben (`answer
 Listen, Recherchen und Abläufe, Prüfungen, Erinnerungen, wichtige Mails, nahe Termine und Freigaben. Im Push steht nur, dass etwas
 fertig ist, bei Abläufen auch deren Name; der Inhalt bleibt in WhatsApp. Ist WhatsApp gerade getrennt, kommt der Hinweis trotzdem.
 
+## Zugriff auf deinen PC
+
+Wofür es kein eigenes Werkzeug gibt, nutzt STAN deinen Rechner direkt: `pc_shell` (jeder Befehl), `pc_read` (Dateien und Ordner, auch PDF, Word, Excel)
+und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran, ob jemand an ein passendes Einzelwerkzeug gedacht hat.
+
+- **Nachsehen geht ohne Rückfrage.** Das läuft abgeschottet (bubblewrap, bei Ubuntu-Desktop normalerweise dabei): alles lesbar, nichts beschreibbar, kein Netz.
+  Das setzt das Betriebssystem durch, nicht eine Liste verbotener Wörter. Fehlt bubblewrap, fragt STAN bei jedem Befehl.
+- **Befehle, die etwas ändern, zeigt er dir vorher.** Nach deinem „ja“ läuft genau dieser Befehl, und er arbeitet danach von selbst weiter.
+  Ohne Rückfrage: `pc.ask: false` in `~/.config/stan/stan.yaml`. Hat er vorher Fremdes gelesen (Mail, Webseite), oder läuft es im Hintergrund, fragt er trotzdem.
+- **Dateien schreiben** geht direkt, die alte Fassung liegt in `~/stan-data/pc-sicherung/`. Versteckte Dateien, Programme, Orte außerhalb deines Ordners und
+  STANs eigener Code brauchen ein „ja“.
+- **Unsichtbar bleiben** SSH- und andere Schlüssel, Passwortspeicher, Browser-Profile und STANs eigene Daten und Zugänge. Weitere Ordner: `pc.private`.
+- **Nicht möglich** sind Befehle mit `sudo`: Dafür bräuchte er dein Passwort.
+- Abschalten: `pc.enabled: false`.
+
 ## Freigaben und Sicherheit
 
 - Was das Modell selbst darf: Notizen, Aufgaben, Ereignisse anhängen, Dokumente benennen, suchen, lesen, rechnen.
-- Was eine Freigabe braucht: Nachrichten senden, Tabellen ändern, Ereignisse korrigieren, Identität/Projekte/Entscheidungen überschreiben (wenn das Modell es vorschlägt).
+- Was eine Freigabe braucht: Nachrichten senden, Tabellen ändern, Ereignisse korrigieren, Entscheidungen überschreiben, Befehle auf dem PC, die etwas ändern. Projekte und Kontakte nur, wenn vorher Fremdes gelesen wurde.
 - Eine Freigabe gilt 60 Minuten (aus Hintergrundläufen 24 Stunden), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
 - `stop.set` darf auch das Modell, `stop.clear` nur du.
 - Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.

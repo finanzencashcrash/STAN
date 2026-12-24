@@ -36,6 +36,21 @@ def _flag(app, a, scope):
     return OpResult({"gemeldet": a["card_id"]}, target_ref=f"card:{a['card_id']}")
 
 
+def _remove_describe(app, a, scope):
+    n = app.db.one("SELECT COUNT(*) n FROM cards WHERE scope=? AND document_id=?", (scope, a["document_id"].upper()))["n"]
+    if not n:
+        raise OperationError(f"Zu {a['document_id']} gibt es keine Lernkarten")
+    return f"{n} Lernkarten zu {a['document_id']} löschen", "Mitsamt Lernstand. Das Dokument bleibt."
+
+
+def _remove(app, a, scope):
+    with app.db.tx() as c:
+        ids = [r["card_id"] for r in c.execute("SELECT card_id FROM cards WHERE scope=? AND document_id=?", (scope, a["document_id"].upper()))]
+        c.executemany("DELETE FROM card_reviews WHERE card_id=?", [(i,) for i in ids])
+        c.executemany("DELETE FROM cards WHERE card_id=?", [(i,) for i in ids])
+    return OpResult({"gelöscht": len(ids)}, target_ref=f"cards:{a['document_id']}")
+
+
 def register(ex) -> None:
     allr = {"owner", "runtime", "shared", "system"}
     ex.register(Operation("learning.make_cards", {
@@ -48,6 +63,9 @@ def register(ex) -> None:
         "properties": {"card_id": CARD, "grade": {"type": "integer", "minimum": 1, "maximum": 4},
                        "verdict": {"type": "string", "maxLength": 40}, "answer": {"type": "string", "maxLength": 1000}}},
         _review, roles=allr, side_effects=["Lernfortschritt"]))
+    ex.register(Operation("learning.remove", {
+        "type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}}},
+        _remove, roles={"owner", "runtime"}, approval="always", describe=_remove_describe, side_effects=["Lernkarten löschen"]))
     ex.register(Operation("learning.flag", {
         "type": "object", "additionalProperties": False, "required": ["card_id"],
         "properties": {"card_id": CARD, "reason": {"type": "string", "maxLength": 200}}},

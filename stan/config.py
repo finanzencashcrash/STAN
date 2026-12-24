@@ -244,6 +244,17 @@ class GitHubConfig:
 
 
 @dataclass
+class PCConfig:
+    """Zugriff auf den eigenen Rechner (stan/connectors/pc.py)."""
+    enabled: bool = True
+    # Befehle, die etwas ändern, erst nach „ja“. false: direkt, solange der Auftrag vom Owner kommt und nichts Fremdes gelesen wurde
+    ask: bool = True
+    timeout_s: int = 180
+    # weitere Ordner oder Dateien (ab dem persönlichen Ordner), die STAN nie sehen soll
+    private: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Config:
     root: Path
     config_path: Path
@@ -267,6 +278,7 @@ class Config:
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     checks: ChecksConfig = field(default_factory=ChecksConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
+    pc: PCConfig = field(default_factory=PCConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
@@ -324,6 +336,7 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         skills=_merge(SkillsConfig, data.get("skills")),
         checks=_merge(ChecksConfig, data.get("checks")),
         github=_merge(GitHubConfig, data.get("github")),
+        pc=_merge(PCConfig, data.get("pc")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
     return cfg
@@ -454,6 +467,12 @@ skills:
 # GitHub lesen (Vorbilder für Skills). Optional STAN_GITHUB_TOKEN in secrets.env
 github:
   enabled: true
+
+# Zugriff auf diesen Rechner: Dateien und Befehle. Nachsehen geht ohne Rückfrage, Befehle, die etwas ändern, erst nach „ja“
+pc:
+  enabled: true
+  ask: true                # false: direkt ausführen, wenn du es selbst beauftragst
+  private: []              # weitere Ordner, die STAN nie sehen soll, z. B. ["Dokumente/Tagebuch"]
 
 notify:
   ntfy_url: null           # z. B. https://ntfy.sh – Topic in secrets.env: STAN_NTFY_TOPIC

@@ -37,7 +37,7 @@ def abilities(app) -> dict[str, bool]:
     from ..documents import ocr
     return {"Scans lesen": bool(ocr.engine()), "Skript-Webseiten": bool(browser.find()), "Sprachnachrichten": app.voice.can_transcribe(),
             "Mail/Kalender": bool(app.cfg.google.enabled and app.google.connected()), "Websuche": bool(app.cfg.online.searxng_url),
-            "Bilder": bool(app.vision.enabled),
+            "Bilder": bool(app.vision.enabled), "PC (abgeschottet nachsehen)": bool(app.cfg.pc.enabled and app.pc.sandbox),
             "GitHub/Skills": bool(app.cfg.github.enabled and app.cfg.skills.enabled)}
 
 

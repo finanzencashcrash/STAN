@@ -294,6 +294,13 @@ def _project_note(app, args, scope):
 def _project_write(app, args, scope):
     """Projektdatei ersetzen (Owner-Bestätigung)."""
     p = app.memory.project_path(args["project_id"])
+    if not args["content"].strip():  # auflösen: aus der Liste, aber nicht verloren
+        if not p.exists():
+            raise OperationError("Projekt nicht gefunden")
+        old = p.parent / "archiv" / f"{iso()[:19].replace(':', '')}-{p.name}"
+        old.parent.mkdir(exist_ok=True)
+        p.rename(old)
+        return OpResult({"ok": True, "archiviert": args["project_id"]}, target_ref=str(_rel(app, old)))
     h = _write(app, p, args["content"])
     return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
 
@@ -441,13 +448,13 @@ def register(ex) -> None:
         _project_note, roles={"owner", "runtime"}, side_effects=["projects/<id>.md append"]))
     ex.register(Operation("project.write", {
         "type": "object", "required": ["project_id", "content"], "additionalProperties": False,
-        "properties": {"project_id": STR, "content": STR}},
-        _project_write, roles={"owner", "runtime"}, approval=not_owner, describe=_project_describe,
+        "properties": {"project_id": STR, "content": {"type": "string", "maxLength": 50000}}},
+        _project_write, roles={"owner", "runtime"}, approval=_untrusted, describe=_project_describe,
         target_state=_project_target, side_effects=["projects/<id>.md replace"]))
     ex.register(Operation("contact.upsert", {
         "type": "object", "required": ["contact_id", "data"], "additionalProperties": False,
         "properties": {"contact_id": STR, "data": {"type": "object"}}},
-        _contact_upsert, roles={"owner", "runtime"}, approval=not_owner, side_effects=["contacts/<id>.yaml"]))
+        _contact_upsert, roles={"owner", "runtime"}, approval=_untrusted, side_effects=["contacts/<id>.yaml"]))
     ex.register(Operation("knowledge.publish", {
         "type": "object", "required": ["meta", "sections"], "additionalProperties": False,
         "properties": {"meta": {"type": "object", "required": ["knowledge_id", "title", "domain"]},

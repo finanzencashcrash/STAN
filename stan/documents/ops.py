@@ -63,10 +63,16 @@ def _edit(app, args, scope):
     if fmt not in FORMATS or not (own or fmt in ("md", "txt", "csv")):
         raise OperationError("Diese Datei kommt vom Owner, beim Ändern ginge ihre Gestaltung verloren. Lies sie und leg mit create_file eine eigene Fassung an"
                              + (" (einzelne Zellen: edit_table)" if fmt == "xlsx" else ""))
-    text = app.documents.source(scope, m["document_id"])
+    old = app.documents.source(scope, m["document_id"])
+    text = apply_edits(args.get("neuer_inhalt") or old, args)
+    if text.strip() == old.strip():
+        raise OperationError("Keine Änderung angegeben")
+    return _create(app, {"filename": m["filename"], "format": fmt, "content": text}, scope)
+
+
+def apply_edits(text: str, args: dict, gap: str = "\n\n") -> str:
+    """Stellen wörtlich ersetzen und anhängen. Passt eine Stelle nicht, wird gar nichts geändert."""
     missing = []
-    if args.get("neuer_inhalt"):
-        text = args["neuer_inhalt"]
     for e in args.get("ersetzen") or []:
         if e["alt"] not in text:
             missing.append(e["alt"][:120])
@@ -74,10 +80,8 @@ def _edit(app, args, scope):
     if missing:
         raise OperationError("Nichts geändert. Diese Stellen stehen so nicht im Dokument: " + " | ".join(missing) + ". Erst lesen, dann wörtlich abschreiben")
     if args.get("anhaengen"):
-        text = text.rstrip() + ("\n" if args["anhaengen"].lstrip().startswith("|") and text.rstrip().endswith("|") else "\n\n") + args["anhaengen"].strip("\n") + "\n"
-    if text.strip() == app.documents.source(scope, m["document_id"]).strip():
-        raise OperationError("Keine Änderung angegeben")
-    return _create(app, {"filename": m["filename"], "format": fmt, "content": text}, scope)
+        text = text.rstrip() + ("\n" if args["anhaengen"].lstrip().startswith("|") and text.rstrip().endswith("|") else gap) + args["anhaengen"].strip("\n") + "\n"
+    return text
 
 
 def _hide(app, args, scope):

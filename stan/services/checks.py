@@ -218,9 +218,9 @@ class Checks:
 # ---------------- Ausführung ----------------
 READ_TOOLS = ["read_more", "search", "read_document", "list_documents", "table_query", "describe_table", "calc", "chat_search",
               "list_reminders", "mail_search", "mail_read", "mail_draft", "calendar_list", "web_search", "web_open", "job_search",
-              "weather", "news", "kairos_read", "kairos_capture", "set_reminder"]
+              "weather", "news", "kairos_read", "kairos_capture", "set_reminder", "pc_read", "pc_shell"]
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
-           "mail_search", "mail_read", "calendar_list", "kairos_read"}
+           "mail_search", "mail_read", "calendar_list", "kairos_read", "pc_read", "pc_shell"}
 WEB = {"web_search", "web_open", "job_search"}
 LIMITS = {"mail_draft": 3, "set_reminder": 2, "kairos_capture": 3}
 
@@ -259,6 +259,8 @@ def available_tools(app) -> list[str]:
             continue
         if n.startswith("kairos") and not app.cfg.kairos.enabled:
             continue
+        if n.startswith("pc_") and not app.cfg.pc.enabled:
+            continue
         names.append(n)
     return names
 
@@ -271,7 +273,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.checks
-    ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[])
+    ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[], can_ask=False)
     names = [n for n in available_tools(app) if tools is None or n in tools] + list(extra_tools)
     now = datetime.now(BERLIN)
     last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{clip(check['last_result'], 1200)}" \

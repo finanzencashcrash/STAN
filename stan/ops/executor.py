@@ -6,7 +6,7 @@ Argumente, erlaubten Rollen und Freigabepflicht. Ablauf:
   STOP-Prüfung -> Schema -> Rolle/Scope -> Freigabe (Revision + Hash + Zielzustand, atomarer Claim)
   -> Fencing -> durable Intent + Audit -> Ausführung -> Ergebnis + Audit
 
-Es gibt keine Operation "führe Shell/Python aus". Argumente werden nie zu Shellstrings.
+Befehle auf dem PC gibt es nur über pc.shell (stan/connectors/pc.py): Nachsehen abgeschottet, Ändern mit Freigabe. Sonst werden Argumente nie zu Shellstrings.
 """
 
 from __future__ import annotations

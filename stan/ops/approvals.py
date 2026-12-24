@@ -113,6 +113,14 @@ class Approvals:
                         "ORDER BY created_at DESC LIMIT 1", (code.upper(),))
         return Approval.from_row(r) if r else None
 
+    def resume_after(self, approval_id: str) -> None:
+        """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter."""
+        with self.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"weiter:{approval_id}",))
+
+    def resumes(self, approval_id: str) -> bool:
+        return self.db.one("SELECT 1 FROM meta WHERE key=?", (f"weiter:{approval_id}",)) is not None
+
     def pending(self) -> list[Approval]:
         return [Approval.from_row(r) for r in self.db.query(
             "SELECT * FROM approvals WHERE decision='pending' AND expires_at>? ORDER BY created_at", (iso(),))]

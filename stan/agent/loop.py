@@ -75,6 +75,11 @@ class Reply:
     handed_over: bool = False  # arbeitet im Hintergrund weiter
 
 
+def approval_text(a) -> str:
+    detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{clip(a.preview, 6000, 'Vorschau gekürzt, ausgeführt wird alles')}"
+    return f"Noch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
+
+
 def approval_channel(conv) -> str | None:
     if conv.role != "owner":
         return None
@@ -142,10 +147,10 @@ class Agent:
         if quoted and conv.role == "owner":
             m = re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)
             if m and (SHORT_YES.match(text) or SHORT_NO.match(text)):
-                return Reply(self._decide(conv, m.group(1), approve=bool(SHORT_YES.match(text))))
-        hit = self._confirm_last(conv, text) if text and not attachments else None
+                return self._decide_and_go(conv, m.group(1), bool(SHORT_YES.match(text)), on_token)
+        hit = self._confirm_last(conv, text, on_token) if text and not attachments else None
         if hit is not None:
-            return Reply(hit)
+            return hit
         if not text:
             if ingest_notes:
                 ws = broker.resolve_working_set(app, conv, "", new_docs)
@@ -167,6 +172,8 @@ class Agent:
             suffix = "\n\n(Die Abfrage wartet: Antworte auf die letzte Karte oder schreib „fertig“.)"
 
         r = route(text)
+        if r.command in ("ok", "nein") and not attachments and conv.role == "owner":
+            return self._decide_and_go(conv, r.command_args.strip().upper(), r.command == "ok", on_token)
         if r.command and not attachments:
             return Reply(self._command(conv, r))
         reply = self._turn(conv, r, new_docs, on_token, quoted=quoted, seen=seen_images)
@@ -175,7 +182,7 @@ class Agent:
         reply.text += suffix
         return reply
 
-    def _confirm_last(self, conv, text: str) -> str | None:
+    def _confirm_last(self, conv, text: str, on_token=None) -> Reply | None:
         """„ja“/„nein“ direkt nach einer Freigabe-Frage entscheidet genau diese eine."""
         yes, no = CONFIRM_YES.match(text), CONFIRM_NO.match(text)
         if not (yes or no) or not approval_channel(conv):
@@ -188,7 +195,7 @@ class Agent:
         given = set(re.findall(r"\b[A-Z2-9]{5}\b", text))
         if len(shown) != 1 or (given & pending - set(shown)):
             return None
-        return self._decide(conv, shown[0], approve=bool(yes))
+        return self._decide_and_go(conv, shown[0], bool(yes), on_token)
 
     def _look(self, conv, filename: str, data: bytes, question: str, doc_id: str | None) -> str | None:
         """Bild mit lokalem Vision-Modell beschreiben; Beschreibung optional als durchsuchbares Dokument ablegen."""
@@ -307,8 +314,6 @@ class Agent:
             if not pend:
                 return "Keine offenen Freigaben."
             return "\n\n".join(f"[{a.short_code}] {a.summary}\n{clip(a.preview, 800, 'Vorschau gekürzt')}" for a in pend)
-        if c in ("ok", "nein"):
-            return self._decide(conv, arg.strip().upper(), approve=(c == "ok"))
         if c == "senden":
             m = re.search(r"\bENT\d+\b", arg.upper())
             if not m:
@@ -417,6 +422,17 @@ class Agent:
                        scope=conv.scope, priority=4, max_attempts=1)
         return f"„{sk['title']}“ läuft ({len(sk['steps'])} Schritte). Das Ergebnis kommt hierher."
 
+    def _decide_and_go(self, conv, code: str, approve: bool, on_token=None) -> Reply:
+        """Entscheiden und, wenn daran noch Arbeit hängt, gleich weitermachen statt auf die nächste Nachricht zu warten."""
+        appr = self.app.approvals.by_code(code)
+        text = self._decide(conv, code, approve)
+        if not (appr and approve and approval_channel(conv) and self.app.approvals.resumes(appr.approval_id)):
+            return Reply(text)
+        reply = self._turn(conv, Route(CARRY_ON.format(appr.summary)), [], on_token, foreign=True)
+        shell = appr.payload.get("operation") == "pc.shell"
+        reply.text = reply.text if shell and text.startswith("Erledigt") else f"{text}\n\n{reply.text}"
+        return reply
+
     def _decide(self, conv, code: str, approve: bool) -> str:
         """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""
         text, action = self._decide_core(conv, code, approve)
@@ -445,6 +461,9 @@ class Agent:
         p = appr.payload
         res = app.executor.run(p["operation"], p["args"], scope=p["scope"], role="runtime", approval_id=appr.approval_id)
         if res.ok:
+            if op == "pc.shell":
+                return f"Erledigt: {appr.payload['args']['befehl'][:300]}\nExit {res.data['exit']}\n{clip(res.data['ausgabe'], 6000, 'Ausgabe gekürzt')}", \
+                    {"op": "pc_shell", "status": "erledigt", "code": code, "text": f"Exit {res.data['exit']}"}
             details = ", ".join(f"{k}: {v}" for k, v in (res.data or {}).items()
                                 if isinstance(v, (str, int, float)) and k not in ("message_id", "thread_id", "sent", "gesendet"))
             return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else ""), \
@@ -501,7 +520,7 @@ class Agent:
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None,
-              seen: list[str] | None = None) -> Reply:
+              seen: list[str] | None = None, foreign: bool = False) -> Reply:
         app = self.app
         t_start = time.monotonic()
         broker.compact_history(app, conv, self.cfg.history_tokens)
@@ -509,7 +528,7 @@ class Agent:
         ws = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
         tools = tools_for(app, conv.role)
         ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime",
-                          self.cfg.tool_result_tokens, touched_docs=[], message=r.text)
+                          self.cfg.tool_result_tokens, touched_docs=[], message=r.text, foreign=foreign)
         answer_tokens = r.max_tokens or app.cfg.llm.max_answer_tokens
         n_ctx = app.cfg.llm.context_tokens
         # mehrstufige Aufträge: genug Schritte, Zeit und Platz je Ergebnis, auch bei älteren Konfigurationen
@@ -719,8 +738,9 @@ class Agent:
             if any(a.short_code in text for a in ctx.pending_approvals):
                 text = ""
             for a in ctx.pending_approvals:
-                detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{clip(a.preview, 6000, 'Vorschau gekürzt, ausgeführt wird alles')}"
-                text += f"\n\nNoch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
+                text += "\n\n" + approval_text(a)
+                if open_end or a.payload.get("operation") == "pc.shell":  # hängt noch etwas daran, geht es nach dem „ja“ weiter
+                    app.approvals.resume_after(a.approval_id)
             text = text.strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
@@ -815,6 +835,8 @@ class Agent:
         return {"oneOf": variants}
 
 
+CARRY_ON = ("[Freigabe erteilt: {}. Das Ergebnis steht direkt darüber.] Mach mit dem Auftrag weiter, zu dem das gehört, bis er ganz erledigt ist. "
+            "Ist er damit erledigt, sag nur kurz das Ergebnis.")
 TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
 HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dann aber mit leerem Arbeitsspeicher. Schreib dir auf: "
              "auftrag = was der Owner insgesamt will, mit allen Kriterien und Grenzen und dem, was am Ende vorliegen soll (Kennungen D… nennen). "
@@ -838,7 +860,7 @@ INTERNAL_HINT = ("Darin stehen interne Namen: {}. Damit kann er nichts anfangen.
                  "was gemeint ist. Hat er ausdrücklich nach diesen Namen gefragt, lass sie stehen.")
 INTERNAL = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
 LOOK_FIRST = ("rueckfrage", "nicht_gefunden")
-READS = {"read_more", "job_search", "search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
+READS = {"pc_read", "read_more", "job_search", "search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
          "mail_search", "mail_read", "calendar_list", "web_search", "web_open", "weather", "news", "kairos_read", "check_list",
          "skill_show", "skill_list"}
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")

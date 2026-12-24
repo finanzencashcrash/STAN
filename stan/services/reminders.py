@@ -67,6 +67,18 @@ class Reminders:
         return [{"id": f"R{r['id']}", "text": r["text"], "wann": fmt_due(r["due_ts"]), "due_ts": r["due_ts"],
                  "wiederholung": RECUR_DE.get(r["recur"] or "", "einmalig")} for r in rows]
 
+    def change(self, scope: str, rid: str, *, text: str | None = None, when: datetime | None = None, recur: str | None = None) -> dict | None:
+        """Nur ändern, was genannt ist. recur „once“ = nicht mehr wiederholen."""
+        n = int(rid.upper().lstrip("R"))
+        with self.app.db.tx() as c:
+            r = c.execute("SELECT * FROM reminders WHERE id=? AND scope=? AND status='active'", (n, scope)).fetchone()
+            if not r:
+                return None
+            due = int(when.timestamp()) if when else r["due_ts"]
+            rec = r["recur"] if recur is None else None if recur == "once" else recur
+            c.execute("UPDATE reminders SET text=?, due_ts=?, recur=? WHERE id=?", (text or r["text"], due, rec, n))
+        return {"id": f"R{n}", "text": text or r["text"], "wann": fmt_due(due), "wiederholung": RECUR_DE.get(rec or "", "einmalig")}
+
     def cancel(self, scope: str, rid: str) -> bool:
         n = int(rid.upper().lstrip("R"))
         with self.app.db.tx() as c:
