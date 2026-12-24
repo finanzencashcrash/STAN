@@ -349,7 +349,7 @@ def _search_describe(app, a, scope):
 
 def _search(app, a, scope):
     try:
-        return OpResult({"treffer": app.web.search(a["query"], a.get("max", 6))})
+        return OpResult({"treffer": app.web.search(a["query"], a.get("max", 6), a.get("seite", 1))})
     except httpx.HTTPError as exc:
         raise OperationError(f"Websuche nicht erreichbar: {exc}") from exc
 
@@ -421,6 +421,7 @@ def register(ex) -> None:
                           describe=_delete_describe, target_state=_event_state, side_effects=["Google-Kalender löschen"]))
     ex.register(Operation("web.search", {"type": "object", "additionalProperties": False, "required": ["query"],
                                          "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 300},
-                                                        "max": {"type": "integer", "minimum": 1, "maximum": 10}}},
+                                                        "max": {"type": "integer", "minimum": 1, "maximum": 20},
+                                                        "seite": {"type": "integer", "minimum": 1, "maximum": 10}}},
                           _search, roles={"owner", "runtime"}, approval=_search_needs_approval, external=False,
                           describe=_search_describe, side_effects=["Suchanfrage an externe Suchdienste"]))

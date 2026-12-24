@@ -217,11 +217,11 @@ class Checks:
 
 # ---------------- Ausführung ----------------
 READ_TOOLS = ["read_more", "search", "read_document", "list_documents", "table_query", "describe_table", "calc", "chat_search",
-              "list_reminders", "mail_search", "mail_read", "mail_draft", "calendar_list", "web_search", "web_open",
+              "list_reminders", "mail_search", "mail_read", "mail_draft", "calendar_list", "web_search", "web_open", "job_search",
               "weather", "news", "kairos_read", "kairos_capture", "set_reminder"]
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
            "mail_search", "mail_read", "calendar_list", "kairos_read"}
-WEB = {"web_search", "web_open"}
+WEB = {"web_search", "web_open", "job_search"}
 LIMITS = {"mail_draft": 3, "set_reminder": 2, "kairos_capture": 3}
 
 SYSTEM = """Du führst für {owner} eine wiederkehrende Prüfaufgabe aus. Niemand liest mit, du arbeitest selbstständig.
@@ -264,7 +264,7 @@ def available_tools(app) -> list[str]:
 
 
 def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str] | None = None, evidence: str = "",
-              quotes: bool = False) -> dict:
+              quotes: bool = False, system: str = SYSTEM, extra_tools: tuple = (), max_tokens: int = 900) -> dict:
     """Ein Lauf. Ergebnis: {relevant, text, suggest, actions, error}. Modellfehler werden durchgereicht."""
     from ..agent.broker import facts_block, open_items_block, tools_block
     from ..agent.numbers import formal
@@ -272,11 +272,11 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
 
     cfg = app.cfg.checks
     ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[])
-    names = [n for n in available_tools(app) if tools is None or n in tools]
+    names = [n for n in available_tools(app) if tools is None or n in tools] + list(extra_tools)
     now = datetime.now(BERLIN)
     last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{clip(check['last_result'], 1200)}" \
         if check.get("last_ts") and check.get("last_result") else ""
-    messages = [{"role": "system", "content": SYSTEM.format(owner=app.cfg.owner_name)},
+    messages = [{"role": "system", "content": system.format(owner=app.cfg.owner_name)},
                 {"role": "user", "content": f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}\nAuftrag „{check['title']}“:\n"
                                             f"{check['instruction']}{last}"
                                             + "".join(f"\n\n{x}" for x in (facts_block(app), open_items_block(app), guide) if x)}]
@@ -297,7 +297,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
         schema = {"oneOf": variants}
         tools_text = tools_block([TOOLS[n] for n in usable], ctx) or "(keine – jetzt berichten)"
         ask = messages + [{"role": "user", "content": f"Werkzeuge:\n{tools_text}\n\nNächster Schritt als JSON."}]
-        d = app.llm.json(ask, schema, slot=slot, max_tokens=900, priority="background", wait_s=900)
+        d = app.llm.json(ask, schema, slot=slot, max_tokens=max_tokens, priority="background", wait_s=900)
         try:
             jsonschema.validate(d, schema)
         except jsonschema.ValidationError as exc:
@@ -317,7 +317,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
                 continue
             return {"relevant": d["relevant"], "text": d["text"].strip(), "suggest": d.get("suggest"),
                     "quotes": [f"{q['quelle']}: {q['zitat']}" for q in d.get("belege") or [] if q["zitat"] not in wrong],
-                    "seen": "\n".join(sources),
+                    "seen": "\n".join(sources), "files": ctx.files or [],
                     "actions": [a for a in ctx.actions or [] if a.get("status") != "gelesen"], "error": None}
         name = d["action"]
         key = name + json.dumps(d["args"], sort_keys=True)
@@ -337,7 +337,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
         if heartbeat:
             heartbeat()
     return {"relevant": True, "text": "Die Prüfung kam in den erlaubten Schritten zu keinem Ergebnis.", "suggest": None,
-            "seen": "", "actions": [], "error": "Schrittlimit"}
+            "seen": "", "actions": [], "files": ctx.files or [], "error": "Schrittlimit"}
 
 
 def _words(text: str) -> list[str]:

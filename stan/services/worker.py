@@ -171,6 +171,11 @@ class Worker:
                 app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
             elif task.kind == "skill_run":
                 self.run_skill(task, lease)
+            elif task.kind == "work_list":
+                from .worklist import step
+                more = step(app, task, lease)
+                # zwischen zwei Einträgen kommen auch andere Aufgaben an die Reihe
+                app.ledger.finish(lease, "ready" if more else "done", uncounted=more)
             elif task.kind == "check_run":
                 from .checks import execute
                 msg = execute(app, task.payload["check_id"], manual=bool(task.payload.get("manual")),

@@ -19,7 +19,7 @@ STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "bloc
 
 # Alles, was STAN im Hintergrund erledigt
 KINDS = ["mail_triage", "compile_document", "make_cards", "research", "skill_run", "check_run", "learn", "ahead", "reflection", "briefing",
-         "weekly_plan", "backup"]
+         "weekly_plan", "backup", "work_list"]
 
 
 class LeaseLost(Exception):
@@ -147,6 +147,20 @@ class Ledger:
             if uncounted:
                 c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1) WHERE task_id=?", (lease.task_id,))
             c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
+
+    def save_payload(self, lease: Lease, payload: dict) -> None:
+        """Zwischenstand einer laufenden Aufgabe festhalten."""
+        self.check_fence(lease)
+        with self.db.tx() as c:
+            c.execute("UPDATE tasks SET payload=?, updated_at=? WHERE task_id=?", (json.dumps(payload, ensure_ascii=False), iso(), lease.task_id))
+
+    def want_stop(self, task_id: str) -> None:
+        """Eine laufende Liste nach dem aktuellen Eintrag anhalten."""
+        with self.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"anhalten:{task_id}", iso()))
+
+    def stop_wanted(self, task_id: str) -> bool:
+        return self.db.one("SELECT 1 FROM meta WHERE key=?", (f"anhalten:{task_id}",)) is not None
 
     def set_status(self, task_id: str, status: str, error: str | None = None) -> None:
         assert status in STATES

@@ -10,7 +10,9 @@ Schutzregeln (Blueprint §17):
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import ipaddress
 import json
 import re
@@ -41,8 +43,52 @@ class WebError(Exception):
 def _strip_html(s: str) -> str:
     s = re.sub(r"(?is)<(script|style).*?</\1>", " ", s or "")
     s = re.sub(r"<[^>]+>", " ", s)
-    import html
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def page_links(raw: str, base: str, limit: int = 80) -> list[dict]:
+    """Alle Links einer Seite mit ihrer Beschriftung, jeder einmal."""
+    out: dict[str, str] = {}
+    for m in re.finditer(r"""(?is)<a\b[^>]*?href\s*=\s*["']([^"'#][^"']*)["'][^>]*>(.*?)</a>""", raw):
+        url, text = urllib.parse.urljoin(base, _strip_html(m.group(1))), _strip_html(m.group(2))
+        if url.startswith("http") and len(text) > 2 and len(text) > len(out.get(url, "")):
+            out[url] = text[:160]
+    return [{"text": t, "url": u} for u, t in list(out.items())[:limit]]
+
+
+def embedded_data(raw: str, visible: str) -> str:
+    """Viele Seiten bauen ihren Inhalt erst per Skript auf, legen ihn aber für Suchmaschinen als strukturierte Daten bei (JSON-LD).
+    Liefert daraus, was im sichtbaren Text fehlt."""
+    have, out = _strip_html(visible).lower(), []
+
+    def walk(x, key=""):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                walk(v, k)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, key)
+        elif isinstance(x, (str, int, float)) and not key.startswith("@") and key not in ("image", "logo", "contentUrl", "thumbnailUrl"):
+            t = _strip_html(_strip_html(str(x)))  # Beschreibungen sind oft doppelt verpacktes HTML
+            if t and t[:200].lower() not in have and f"{key}: {t}" not in out:
+                out.append(f"{key}: {t}")
+    for m in re.finditer(r"""(?is)<script[^>]+type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""", raw):
+        try:
+            walk(json.loads(m.group(1).strip(), strict=False))
+        except ValueError:
+            continue
+    return "\n".join(out)
+
+
+def _pick(d: dict, *keys):
+    return next((d[k] for k in keys if isinstance(d, dict) and d.get(k) not in (None, "", [], {})), None)
+
+
+JOB_API = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
+JOB_LIST = ("/pc/v6/jobs", "/pc/v4/jobs", "/pc/v4/app/jobs")
+JOB_PAGE = "https://www.arbeitsagentur.de/jobsuche/jobdetail/"
+JOB_ART = {"arbeit": 1, "selbststaendig": 2, "ausbildung": 4, "praktikum": 34}
+JOB_ZEIT = {"vollzeit": "vz", "teilzeit": "tz", "minijob": "mj", "homeoffice": "ho", "schicht": "snw"}
 
 
 class Web:
@@ -72,18 +118,77 @@ class Web:
         return sorted(terms)
 
     # ---------------- Suche ----------------
-    def search(self, query: str, n: int = 6) -> list[dict]:
+    def search(self, query: str, n: int = 6, page: int = 1) -> list[dict]:
         if not self.cfg.searxng_url:
             raise WebError("Websuche nicht eingerichtet (online.searxng_url in stan.yaml, siehe deploy/searxng)")
         with self.app.http(timeout=20) as h:
             r = h.get(self.cfg.searxng_url.rstrip("/") + "/search",
-                      params={"q": query, "format": "json", "language": "de", "safesearch": 1})
+                      params={"q": query, "format": "json", "language": "de", "safesearch": 1, "pageno": page})
         r.raise_for_status()
         out = []
-        for it in r.json().get("results", [])[:n]:
-            out.append({"titel": it.get("title", "")[:200], "url": it.get("url", ""),
+        for nr, it in enumerate(r.json().get("results", [])[:n], 1):
+            out.append({"nr": nr, "titel": it.get("title", "")[:200], "url": it.get("url", ""),
                         "auszug": _strip_html(it.get("content", ""))[:400]})
         return out
+
+    # ---------------- Stellenangebote (Bundesagentur für Arbeit) ----------------
+    def _job_get(self, path: str, params: dict | None = None):
+        with self.app.http(timeout=25) as h:
+            return h.get(JOB_API + path, params=params, headers={"X-API-Key": "jobboerse-jobsuche", "Accept": "application/json"})
+
+    def jobs(self, was: str, ort: str | None = None, umkreis: int = 25, seit_tagen: int | None = None, art: str | None = None,
+             arbeitszeit: list[str] | None = None, n: int = 25, page: int = 1) -> dict:
+        """Dieselbe Abfrage wie die Jobsuche der Bundesagentur. Die Schnittstelle ist öffentlich erreichbar, aber nicht zugesichert:
+        Feldnamen haben sich zwischen den Versionen geändert, deshalb wird großzügig gelesen."""
+        params = {"was": was, "wo": ort, "umkreis": umkreis if ort else None, "veroeffentlichtseit": seit_tagen, "page": page, "size": n,
+                  "angebotsart": JOB_ART.get(art or ""), "arbeitszeit": ";".join(JOB_ZEIT[z] for z in arbeitszeit or []) or None}
+        params = {k: v for k, v in params.items() if v is not None}
+        r = None
+        for path in JOB_LIST:
+            r = self._job_get(path, params)
+            if r.status_code == 200:
+                break
+        if r.status_code != 200:
+            raise WebError(f"Jobsuche der Bundesagentur antwortet nicht (HTTP {r.status_code})")
+        d = r.json()
+        rows = _pick(d, "ergebnisliste", "stellenangebote") or []
+        out = []
+        for nr, j in enumerate(rows, 1):
+            place = _pick(j, "arbeitsort") or (_pick(j, "stellenlokationen", "arbeitsorte") or [{}])[0]
+            place = place.get("adresse") or place
+            ref = _pick(j, "referenznummer", "refnr")
+            if not ref:
+                continue
+            out.append({"nr": nr, "titel": _pick(j, "stellenangebotsTitel", "titel", "beruf"), "firma": _pick(j, "firma", "arbeitgeber"),
+                        "ort": " ".join(str(x) for x in (_pick(place, "plz"), _pick(place, "ort")) if x),
+                        "seit": str(_pick(j, "aktuelleVeroeffentlichungsdatum", "datumErsteVeroeffentlichung", "ersteVeroeffentlichungsdatum") or "")[:10],
+                        "link": JOB_PAGE + ref})
+        return {"gesamt": int(_pick(d, "maxErgebnisse", "gesamt") or len(out)), "seite": page, "stellen": out}
+
+    def _job_page(self, url: str) -> dict:
+        """Eine Anzeige der Bundesagentur: Die Webseite selbst liefert ohne Skripte keinen Text."""
+        ref = urllib.parse.unquote(url[len(JOB_PAGE):].split("?")[0].split("#")[0].strip("/"))
+        code = base64.b64encode(ref.encode()).decode()
+        r = self._job_get(f"/pc/v4/jobdetails/{code}")
+        if r.status_code != 200:
+            r = self._job_get(f"/pc/v3/jobdetails/{code}")
+        if r.status_code != 200:
+            raise WebError("Anzeige nicht mehr vorhanden" if r.status_code == 404 else f"HTTP {r.status_code}")
+        d = r.json()
+        title = str(_pick(d, "stellenangebotsTitel", "titel", "beruf") or "Stellenangebot")
+        places = []
+        for p in _pick(d, "stellenlokationen", "arbeitsorte") or []:
+            p = p.get("adresse") or p
+            places.append(" ".join(str(x) for x in (_pick(p, "strasse", "strasseHausnummer"), _pick(p, "plz"), _pick(p, "ort")) if x))
+        extern = _pick(d, "externeUrl", "externeURL", "allianzpartnerUrl")
+        extern = None if "arbeitsagentur.de" in str(extern) else extern
+        rows = [title, f"Firma: {_pick(d, 'firma', 'arbeitgeber') or 'nicht genannt'}", "Ort: " + "; ".join(dict.fromkeys(places)) if places else "",
+                f"Eintritt: {_pick(d, 'eintrittsdatum')}" if _pick(d, "eintrittsdatum") else "",
+                f"Vergütung: {_pick(d, 'verguetung')}" if _pick(d, "verguetung") else "",
+                f"Anzeige beim Anbieter: {extern}" if extern else "",
+                re.sub(r"<[^>]+>", " ", html.unescape(str(_pick(d, "stellenangebotsBeschreibung", "stellenbeschreibung") or ""))).strip()
+                or "(Die Bundesagentur hat hier keinen Anzeigentext, er steht nur beim Anbieter.)"]
+        return {"url": url, "titel": title[:200], "text": "\n".join(x for x in rows if x), "links": [{"text": "Anbieter", "url": extern}] if extern else []}
 
     # ---------------- Seiten lesen ----------------
     def _check_url(self, url: str) -> str:
@@ -104,6 +209,22 @@ class Web:
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
                 raise WebError(f"Ziel {host} liegt im lokalen Netz – nicht erlaubt")
         return url
+
+    def _public_ips(self, host: str) -> list[str]:
+        """Adressen eines öffentlichen Ziels, sonst Fehler (für den Browser-Filter)."""
+        ips = [ai[4][0] for ai in self.resolve_host(host, 443)]
+        for ip in ips:
+            if not ipaddress.ip_address(ip).is_global:
+                raise WebError(f"Ziel {host} liegt im lokalen Netz – nicht erlaubt")
+        return sorted(ips, key=lambda x: ":" in x)  # IPv4 zuerst
+
+    def _visible(self, raw: str) -> str:
+        body = re.sub(r"(?is)<(nav|footer|header|aside|form)\b.*?</\1>", " ", raw)
+        body = re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", " ", body)
+        body = re.sub(r"(?i)</(p|div|h\d|li|tr|br)>|<br\s*/?>", "\n", body)
+        text = "\n".join(l for l in (_strip_html(x) for x in body.split("\n")) if len(l) > 2)
+        extra = embedded_data(raw, text)
+        return text + (f"\n\n{extra}" if extra else "")
 
     def fetch(self, url: str, max_kb: int | None = None) -> tuple[bytes, str, str]:
         if not self.cfg.fetch_enabled:
@@ -128,6 +249,10 @@ class Web:
         raise WebError("Zu viele Weiterleitungen")
 
     def page_text(self, url: str, max_chars: int = 12000) -> dict:
+        if url.startswith(JOB_PAGE):
+            p = self._job_page(url)
+            return {**p, "text": p["text"][:max_chars], "gekürzt": len(p["text"]) > max_chars}
+        links: list[dict] = []
         data, ctype, final = self.fetch(url)
         if "pdf" in ctype or data[:5] == b"%PDF-":
             from ..documents.parsers import parse_pdf
@@ -138,10 +263,14 @@ class Web:
             raw = data.decode(_charset(ctype) or "utf-8", "replace")
             m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
             title = _strip_html(m.group(1)) if m else final
-            body = re.sub(r"(?is)<(nav|footer|header|aside|form)\b.*?</\1>", " ", raw)
-            body = re.sub(r"(?i)</(p|div|h\d|li|tr|br)>", "\n", body)
-            text = "\n".join(l for l in (_strip_html(x) for x in body.split("\n")) if len(l) > 2)
-        return {"url": final, "titel": title[:200], "text": text[:max_chars], "gekürzt": len(text) > max_chars}
+            text = self._visible(raw)
+            if len(text) < 600 and "<script" in raw.lower():  # Inhalt kommt erst per Skript
+                from .browser import render
+                full = render(final, self._public_ips)
+                if full and len(better := self._visible(full)) > len(text):
+                    raw, text = full, better
+            links = page_links(raw, final)
+        return {"url": final, "titel": title[:200], "text": text[:max_chars], "gekürzt": len(text) > max_chars, "links": links}
 
     # ---------------- News ----------------
     @staticmethod

@@ -795,7 +795,7 @@ INTERNAL_HINT = ("Darin stehen interne Namen: {}. Damit kann er nichts anfangen.
                  "was gemeint ist. Hat er ausdrücklich nach diesen Namen gefragt, lass sie stehen.")
 INTERNAL = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
 LOOK_FIRST = ("rueckfrage", "nicht_gefunden")
-READS = {"read_more", "search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
+READS = {"read_more", "job_search", "search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
          "mail_search", "mail_read", "calendar_list", "web_search", "web_open", "weather", "news", "kairos_read", "check_list",
          "skill_show", "skill_list"}
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")

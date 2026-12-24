@@ -128,6 +128,7 @@ class FakeNet:
         self.google = FakeGoogle()
         self.repos: dict[str, dict[str, str]] = {}
         self.pages: dict[str, str] = {}
+        self.jobs: dict[str, tuple[str, str, str, str]] = {}
         self.log: list[str] = []
 
     def handler(self, req: httpx.Request) -> httpx.Response:
@@ -141,6 +142,8 @@ class FakeNet:
             return httpx.Response(200, text=t) if t is not None else httpx.Response(404)
         if host == "api.github.com":
             return self._github(path, req)
+        if host == "rest.arbeitsagentur.de":
+            return self._jobs(path, req)
         if path == "/search" and host == "searx.test":
             words = re.findall(r"\w{4,}", req.url.params.get("q", "").lower())
             hits = [(u, h) for u, h in self.pages.items() if any(w in h.lower() for w in words)]
@@ -149,6 +152,18 @@ class FakeNet:
                  "content": re.sub(r"<[^>]+>", " ", h)[:120]} for u, h in hits]})
         page = self.pages.get(str(req.url))
         return httpx.Response(200, text=page, headers={"content-type": "text/html; charset=utf-8"}) if page else httpx.Response(404)
+
+    def _jobs(self, path: str, req) -> httpx.Response:
+        """Stellen: refnr -> (Titel, Firma, Ort, Text)."""
+        if "/jobdetails/" in path:
+            j = self.jobs.get(base64.b64decode(path.rsplit("/", 1)[1]).decode())
+            return httpx.Response(200, json={"stellenangebotsTitel": j[0], "firma": j[1], "stellenangebotsBeschreibung": j[3],
+                                             "stellenlokationen": [{"adresse": {"plz": "24114", "ort": j[2]}}]}) if j else httpx.Response(404)
+        words = req.url.params.get("was", "").lower().split()
+        hits = [(r, j) for r, j in self.jobs.items() if any(w in j[0].lower() for w in words)]
+        return httpx.Response(200, json={"maxErgebnisse": len(hits), "stellenangebote": [
+            {"refnr": r, "titel": j[0], "arbeitgeber": j[1], "arbeitsort": {"plz": "24114", "ort": j[2]}, "aktuelleVeroeffentlichungsdatum": "2026-12-20"}
+            for r, j in hits]})
 
     def _github(self, path: str, req) -> httpx.Response:
         if path == "/search/repositories":

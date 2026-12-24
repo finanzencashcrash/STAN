@@ -300,7 +300,7 @@ def open_items_block(app, limit: int = 14) -> str:
 def action_line(actions: list[dict]) -> str:
     """Kompakte, deterministische Zeile zu ausgeführten Aktionen (steht im gespeicherten Verlauf)."""
     parts = []
-    for a in actions[:6]:
+    for a in actions[:10]:
         st = a.get("status")
         if st == "freigabe":
             parts.append(f"{a['op']}: Freigabe {a.get('code')} offen")
@@ -309,7 +309,7 @@ def action_line(actions: list[dict]) -> str:
         elif st == "gestartet":
             parts.append(f"{a['op']}: gestartet" + (f" ({a['text']})" if a.get("text") else ""))
         elif st == "gelesen":
-            parts.append(f"{a['op']}: gelesen")
+            parts.append(f"{a['op']}: gelesen" + (f" ({a['text']})" if a.get("text") else ""))
         else:
             parts.append(f"{a['op']}: {st}" + (f" ({a['text']})" if a.get("text") else ""))
     return "; ".join(parts)

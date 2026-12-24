@@ -970,3 +970,180 @@ def test_times_command_shows_where_the_time_went(e, monkeypatch, capsys):
     cli.cmd_zeiten(SimpleNamespace(n=5))
     out = capsys.readouterr().out
     assert "warten" in out and "mail_search" in out and "Ananas" not in out  # nur Zahlen, keine Inhalte
+
+
+JOBS = {"10000-1-S": ("Werkstudent Controlling", "Nordwind GmbH", "Kiel", "Du unterstützt das Controlling mit Excel und Berichten. " * 8),
+        "10000-2-S": ("Junior Controlling", "Hafen AG", "Kiel", "Du erstellst Monatsabschlüsse und Budgetpläne im Team. " * 8),
+        "10000-3-S": ("Controlling Assistenz", "Förde KG", "Kiel", "Du pflegst Kennzahlen und bereitest Termine vor, in Teilzeit. " * 8)}
+
+
+def _drain(e, n=30):
+    w = Worker(e.app)
+    for _ in range(n):
+        got = e.app.ledger.acquire("t", kinds=["work_list"], lease_s=600)
+        if not got:
+            return
+        w.run_task(*got)
+
+
+def test_found_links_survive_the_next_message(e):
+    """Regression: STAN hatte Stellen gefunden und konnte eine Nachricht später die Links nicht mehr nennen."""
+    e.net.jobs.update(JOBS)
+    e.app.llm.steps = [step("job_search", was="Controlling", ort="Kiel"), step("answer", text="Drei Stellen passen.")]
+    e.say("Such mir Stellen im Controlling in Kiel")
+    e.app.llm.steps = [lambda m: step("read_more", ergebnis=re.search(r"→ (L\d+)", "\n".join(x["content"] for x in m)).group(1)),
+                       step("answer", text="Hier sind sie.")]
+    e.say("Dann such mir wenigstens die Links raus")
+    seen = "\n".join(m["content"] for m in e.app.llm.calls[-1][1])
+    assert all(f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{r}" in seen for r in JOBS)
+
+
+def test_job_link_opens_the_whole_ad(e):
+    e.net.jobs.update(JOBS)
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    out = run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-2-S"})
+    assert "Monatsabschlüsse" in out and "Hafen AG" in out
+    gone = json.loads(run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-9-S"}))
+    assert "nicht mehr vorhanden" in gone["fehler"] and "nur für diese Seite" in gone["hinweis"]
+
+
+def test_page_links_and_embedded_data():
+    from stan.connectors.web import embedded_data, page_links
+    raw = ('<body><a href="/stelle/1">Werkstudent Controlling</a><a href="#oben">hoch</a><a href="/stelle/1"><b>x</b></a>'
+           '<script type="application/ld+json">{"@type":"JobPosting","title":"Werkstudent","description":"&lt;p&gt;Du planst Budgets.&lt;/p&gt;"}</script>')
+    assert page_links(raw, "https://firma.example/jobs") == [{"text": "Werkstudent Controlling", "url": "https://firma.example/stelle/1"}]
+    assert embedded_data(raw, "Bitte Skripte einschalten") == "title: Werkstudent\ndescription: Du planst Budgets."
+    assert embedded_data(raw, "Werkstudent. Du planst Budgets.") == ""
+
+
+def test_whole_list_is_worked_off_in_the_background(e):
+    e.net.jobs.update(JOBS)
+    e.app.llm.steps = [step("job_search", was="Controlling", ort="Kiel"), step("answer", text="Drei Stellen.")]
+    e.say("Such Stellen")
+    key = re.search(r"→ (L\d+)", e.app.agent.warm_messages(e.conv())[-2]["content"]).group(1)
+    e.app.llm.steps = [step("work_list", titel="Anschreiben", eintraege=[f"{key}:1-2", key], auftrag="Schreib ein Anschreiben als Datei."),
+                       step("answer", text="Läuft.")]
+    e.say("Mach zu allen ein Anschreiben")
+    task = next(t for t in e.app.ledger.unfinished().values() if t.kind == "work_list")
+    assert len(task.payload["items"]) == 3  # doppelt Genanntes nur einmal
+    seen = []
+
+    def write(m):
+        seen.append(m[1]["content"])
+        return step("create_file", filename=f"Anschreiben {len(seen)}", format="docx", content="Sehr geehrte Damen und Herren")
+    def report(ok, text):
+        return {"action": "report", "relevant": ok, "text": text}
+    e.app.llm.steps = [write, report(True, "Anschreiben liegt bei."), report(False, "Der Anzeige fehlt der Ansprechpartner."), write, report(True, "Fertig.")]
+    _drain(e)
+    said = "\n".join(e.wa.texts)
+    assert "Excel und Berichten" in seen[0] and "Kennzahlen" in seen[1] and "Hafen AG" not in seen[0]  # je Eintrag die ganze Anzeige, nur diese
+    assert "2 von 3 erledigt" in said and "Der Anzeige fehlt der Ansprechpartner" in said and "Anschreiben, 3 von 3" in said
+    assert not e.app.ledger.unfinished() or all(t.kind != "work_list" for t in e.app.ledger.unfinished().values())
+
+
+def test_list_survives_restart_and_can_be_stopped(e, monkeypatch):
+    from stan.services import worklist
+    ran = []
+    monkeypatch.setattr(worklist, "_run_item", lambda app, p, item, nr, hb: ran.append(item) or {"ok": True, "text": "ok", "files": []})
+    add = lambda done: e.app.ledger.add("work_list", {"title": "Liste", "items": ["a", "b", "c"], "instruction": "tu was", "skill": None, "done": done})  # noqa: E731
+    add([{"state": "läuft"}])  # mitten im ersten Eintrag abgestürzt
+    _drain(e)
+    assert ran == ["b", "c"] and "2 von 3 erledigt" in e.wa.texts[-1] and "unterbrochen" in e.wa.texts[-1]
+    ran.clear()
+    tid = add([])
+    monkeypatch.setattr(worklist, "_run_item", lambda app, p, item, nr, hb: ran.append(item) or e.app.ledger.want_stop(tid) or {"ok": True, "text": "ok", "files": []})
+    _drain(e)
+    assert ran == ["a"] and "angehalten, 1 von 3" in e.wa.texts[-1]
+
+
+def test_unattended_run_cannot_open_private_results_of_the_chat(e):
+    chat = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    run_tool(chat, "mail_search", {"query": "in:inbox"})
+    key = re.search(r"(L\d+)", chat.actions[-1]["text"]).group(1)
+    alone = TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[])
+    assert "nicht mehr vor" in run_tool(alone, "read_more", {"ergebnis": key}) and "Keller" in run_tool(chat, "read_more", {"ergebnis": key})
+
+
+def test_script_pages_are_read_in_a_real_browser_without_reaching_the_home_network(tmp_path):
+    """Echter Chromium gegen einen kleinen HTTPS-Server: Skripte laufen, lokale Dienste bleiben unerreichbar."""
+    import http.server
+    import os
+    import shutil
+    import ssl
+    import subprocess
+    from pathlib import Path
+    from stan.connectors import browser
+    binary = browser.find() or ("/opt/pw-browsers/chromium" if Path("/opt/pw-browsers/chromium").exists() else None)
+    if not binary or not shutil.which("openssl"):
+        pytest.skip("kein Chromium")
+    hits = []
+
+    class Local(http.server.BaseHTTPRequestHandler):  # steht für llama-server, Router usw.
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    local = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Local)
+    page = f"""<html><body><div id=a>Bitte warten</div><script>
+      fetch('http://127.0.0.1:{local.server_address[1]}/geheim', {{mode:'no-cors'}}).catch(()=>0);
+      setTimeout(() => document.getElementById('a').innerHTML = '<p>Du planst Budgets und Termine.</p>', 500)</script></body></html>""".encode()
+
+    class Site(Local):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+    site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", tmp_path / "k", "-out", tmp_path / "c", "-days", "2",
+                    "-subj", "/CN=firma.example"], check=True, capture_output=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(tmp_path / "c", tmp_path / "k")
+    site.socket = tls.wrap_socket(site.socket, server_side=True)
+    for s in (local, site):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    real = browser.socket.create_connection
+
+    def connect(addr, timeout=None):
+        return real(("127.0.0.1", site.server_address[1]) if addr[0] == "203.0.113.7" else addr, timeout=timeout)
+
+    def addresses(host):
+        if host != "firma.example":
+            raise PermissionError(host)
+        return ["203.0.113.7"]
+    extra = ("--ignore-certificate-errors",) + (("--no-sandbox",) if os.geteuid() == 0 else ())
+    browser.socket.create_connection = connect
+    try:
+        html = browser.render("https://firma.example/stelle", addresses, binary=binary, extra=extra)
+    finally:
+        browser.socket.create_connection = real
+        local.shutdown()
+        site.shutdown()
+    assert html and "Du planst Budgets und Termine." in html
+    assert hits == []
+
+
+def test_browser_filter_only_allows_public_targets(e):
+    from stan.connectors.web import WebError
+    e.app.web.resolve_host = lambda h, p: [(2, 1, 6, "", ("192.168.2.1", 443))]
+    with pytest.raises(WebError):
+        e.app.web._public_ips("router.example")
+
+
+def test_blocked_link_is_read_from_another_page(e):
+    e.net.pages["https://firma.example/stelle"] = "<title>Werkstudent Controlling</title><p>" + "Du planst Budgets bei der Nordwind GmbH in Kiel. " * 10 + "</p>"
+    e.app.ledger.add("work_list", {"title": "Anschreiben", "items": ["Werkstudent Controlling, Nordwind GmbH, https://portal.example/1",
+                                                                       "Trainee, Hafen AG, https://portal.example/2"],
+                                   "instruction": "Schreib ein Anschreiben.", "skill": None})
+    seen = []
+    e.app.llm.steps = [step("web_open", url="https://firma.example/stelle"), {"action": "report", "relevant": True, "text": "https://firma.example/stelle"},
+                       lambda m: seen.append(m[1]["content"]) or {"action": "report", "relevant": True, "text": "Fertig."},
+                       {"action": "report", "relevant": False, "text": "Nichts gefunden."}]
+    _drain(e)
+    said = "\n".join(e.wa.texts)
+    assert "Du planst Budgets" in seen[0] and len(seen) == 1
+    assert "stattdessen: https://firma.example/stelle" in said and "1 von 2 erledigt" in said and "ließ sich nicht lesen" in said

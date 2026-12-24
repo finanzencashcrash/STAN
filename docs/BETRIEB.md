@@ -268,6 +268,22 @@ sie an externe Suchmaschinen gehen. Webseiten im lokalen Netz (Router, llama-ser
 höchstens 5 Quellen gelesen, Bericht mit nummerierten Quellen als Dokument abgelegt (danach normal
 befrag- und zitierbar), Kurzfazit per WhatsApp. Themen mit persönlichen Begriffen startet STAN nicht.
 
+**Seiten, die erst per Skript entstehen** (viele Karriereseiten): Liefert eine Seite kaum Text, lädt STAN sie zusätzlich mit einem
+unsichtbaren Chrome, Chromium, Edge oder Brave, falls installiert. Firefox reicht dafür nicht. Er benutzt ein leeres Profil ohne deine
+Anmeldungen und kommt nur an öffentliche Adressen. Unter Status steht „Skript-Webseiten“, wenn ein passender Browser gefunden wurde.
+Seiten, die automatische Besucher aussperren (StepStone, Indeed), bleiben zu; STAN umgeht das nicht.
+
+**Stellensuche** (`job_search`): fragt die Datenbank der Bundesagentur für Arbeit ab und liest dort auch die ganze Anzeige. Die Schnittstelle
+ist öffentlich, aber nicht offiziell zugesichert, sie kann sich ändern. Übertragen werden Suchwort, Ort und Filter.
+
+**Frühere Ergebnisse:** Suchtreffer, gelesene Seiten und Mails bleiben lokal abgelegt (die letzten 60), damit du später
+nach den Links fragen kannst, ohne dass STAN neu suchen muss.
+
+**Listen abarbeiten** (`work_list`): „Mach zu allen ein Anschreiben“ läuft im Hintergrund, je Eintrag ein eigener Lauf (höchstens 60).
+Jeder fertige Eintrag kommt einzeln mit seiner Datei, am Ende eine Übersicht mit allem, was offen blieb. Ist ein Link gesperrt, sucht STAN
+dieselbe Sache auf einer anderen Seite und nennt dir die benutzte Quelle. Gesendet oder gelöscht wird dabei nichts. „Halt die Liste an“
+stoppt nach dem aktuellen Eintrag.
+
 ## Erinnerungen und Wochenplan
 
 - „Erinnere mich in 20 Minuten an die Wäsche“, „morgen um 9 an den Zahnarzt“, „werktags um 7:30 an Vitamin D“.

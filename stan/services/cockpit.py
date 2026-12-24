@@ -33,8 +33,9 @@ def status(app) -> dict:
 
 def abilities(app) -> dict[str, bool]:
     """Was gerade wirklich eingerichtet ist – damit fehlende Bausteine auffallen, bevor man sie braucht."""
+    from ..connectors import browser
     from ..documents import ocr
-    return {"Scans lesen": bool(ocr.engine()), "Sprachnachrichten": app.voice.can_transcribe(),
+    return {"Scans lesen": bool(ocr.engine()), "Skript-Webseiten": bool(browser.find()), "Sprachnachrichten": app.voice.can_transcribe(),
             "Mail/Kalender": bool(app.cfg.google.enabled and app.google.connected()), "Websuche": bool(app.cfg.online.searxng_url),
             "Bilder": bool(app.vision.enabled),
             "GitHub/Skills": bool(app.cfg.github.enabled and app.cfg.skills.enabled)}
