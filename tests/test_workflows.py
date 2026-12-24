@@ -4,6 +4,7 @@ import io
 import json
 import threading
 import time
+from datetime import datetime
 
 import pytest
 
@@ -415,7 +416,7 @@ def test_nothing_found_is_only_accepted_after_the_other_sources_were_tried(e):
     e.app.llm.steps = [{"action": "search", "args": {"query": "Keller"}}, {"action": "answer", "text": "Zu Dr. Keller steht da nix.", "stand": "nicht_gefunden"},
                        {"action": "mail_search", "args": {"query": "keller"}}, {"action": "answer", "text": "Abgabe bis 22. Januar."}]
     assert "22. Januar" in e.say("Was will Dr. Keller?")
-    assert any("Noch nicht nachgesehen" in m["content"] and "mail_search" in m["content"] for m in e.app.llm.calls[2][1])
+    assert any("noch nicht nachgesehen" in m["content"] and "mail_search" in m["content"] for m in e.app.llm.calls[2][1])
     # bleibt das Modell dabei, wird es nicht endlos gefragt
     e.app.llm.steps = [{"action": "answer", "text": "Dazu habe ich nichts gefunden.", "stand": "nicht_gefunden"}, {"action": "answer", "text": "Dazu habe ich nichts gefunden.", "stand": "nicht_gefunden"}]
     assert "nichts gefunden" in e.say("Was macht Frau Unbekannt?") and not e.app.llm.steps
@@ -443,6 +444,40 @@ def test_empty_list_does_not_mean_nothing_to_do(e):
     e.say("Was steht an?")
     seen = e.app.llm.calls[1][1][-1]["content"]
     assert "nichts notiert" in seen and "calendar_list" in seen and "mail_search" in seen
+
+
+def test_asking_back_never_pushes_into_an_action(e):
+    """Regression: Auf „Puh, langer Tag“ drängte das Nachhaken das Modell bis zum ungefragten Mailversand."""
+    ask = {"action": "answer", "text": "Klingt anstrengend. Was war los?", "stand": "rueckfrage"}
+    e.app.llm.steps = [ask, ask]
+    assert e.say("Puh, langer Tag") == ask["text"] and len(e.app.llm.calls) == 2  # genau einmal nachgehakt
+    offered = {v["properties"]["action"]["const"] for v in e.app.llm.calls[1][2]["oneOf"]}
+    assert "calendar_list" in offered and not offered & {"mail_draft", "mail_send", "send_message", "calendar_add", "add_task", "lebensplan"}
+
+
+def test_guessed_recipients_never_reach_a_draft(e):
+    def draft(to):
+        return {"action": "mail_draft", "args": {"to": to, "subject": "Morgen", "body": "Hallo, ich komme später."}}
+    done = {"action": "answer", "text": "Entwurf liegt bereit."}
+    e.app.llm.steps = [draft("frau.brandt@firma.de"), done]
+    e.say("Schreib meiner Chefin Frau Brandt, dass ich morgen später komme")
+    assert "steht nirgends" in str(e.app.llm.calls[-1][1]) and not e.g.mail(list(e.g.drafts)[-1])["To"]
+    e.app.llm.steps = [draft("Anja@Firma.example"), done]
+    e.say("Ihre Adresse ist anja@firma.example")
+    assert "firma.example" in e.g.mail(list(e.g.drafts)[-1])["To"].lower()
+    e.app.llm.steps = [{"action": "send_message", "args": {"to": "123456789", "text": "Hi"}}, done]
+    r = e.app.agent.handle(e.conv(), "Schreib ihr auch bei WhatsApp")
+    assert not r.approvals
+
+
+def test_deadline_needs_the_words_that_name_it(e):
+    def add(text, due, words):
+        return {"action": "add_task", "args": {"section": "Aufgaben", "text": text, "due": due, "due_words": words}}
+    e.app.llm.steps = [add("Steuererklärung abgeben", "2027-01-31", "bis Ende Januar"), add("Steuer sortieren", "2027-01-31", None),
+                       add("Paket abholen", "2027-01-08", "bis übernächsten Freitag"), {"action": "answer", "text": "Notiert."}]
+    e.say("Auf die Liste: Steuererklärung abgeben, Steuer sortieren und Paket abholen bis übernächsten Freitag")
+    text = e.app.memory.active_context()
+    assert "2027-01-31" not in text and "2027-01-08" in text and text.count("Steuer") == 2
 
 
 def test_plan_and_kairos_commands_never_reach_the_model(e):
@@ -580,3 +615,58 @@ def test_what_stan_knows_reaches_mails_and_procedures(e):
     e.app.llm.answers = ["Kurz."]
     skills.run_skill(e.app, "owner", "kurz", "Langer Text")
     assert "betreut die Projektarbeit" in e.app.llm.calls[-1][1][0]["content"]
+
+
+# ---------------- Mitdenken ----------------
+HINT = "Am Freitag um 10:00 steht der Zahnarzt im Kalender, du bist aber in Hamburg. Soll ich ihn absagen?"
+
+
+QUOTES = ["Zahnarzt Dr. Meier am Fr 25.12.2026 um 10:00", "Am Freitag bin ich in Hamburg"]
+
+
+def _think(e, text=HINT, relevant=True, judge=None, quotes=QUOTES):
+    from stan.services.ahead import think
+    e.app.llm.steps = [{"action": "calendar_list", "args": {}}, *[{"action": "report", "belege": [{"quelle": "Kalender", "zitat": q} for q in quotes], "relevant": relevant, "text": text}] * (1 if quotes is QUOTES or not relevant else 2),
+                       {"problem": "x", "belegt": True, "geklaert": False, "lohnt": True, **(judge or {})}]
+    return think(e.app)
+
+
+def test_thinks_ahead_with_the_conversation_and_only_reads(e):
+    _talk(e, "Am Freitag bin ich in Hamburg")
+    n = len(e.app.llm.calls)
+    assert HINT in _think(e)
+    first = e.app.llm.calls[n]
+    offered = {v["properties"]["action"]["const"] for v in first[2]["oneOf"]}
+    assert "bin ich in Hamburg" in str(first[1]) and "calendar_list" in offered
+    assert "Zahnarzt" in str(first[1]) and "Dr. Keller" in str(first[1])  # Kalender und Posteingang liegen schon vor
+    assert not offered & {"mail_draft", "mail_send", "set_reminder", "calendar_add", "web_search", "web_open", "kairos_read", "kairos_capture"}
+    assert "Hamburg" in str(e.app.llm.calls[-1][1])  # der zweite Blick kennt das Gespräch
+
+
+def test_stays_silent_unless_it_is_worth_it(e):
+    _talk(e, "Am Freitag bin ich in Hamburg")
+    assert _think(e, relevant=False, text="", quotes=[]) is None
+    assert _think(e, quotes=["Zahnarzt Dr. Meier", "Abgabe bis 25.12."]) is None  # erfundener Beleg, auch nach Rückfrage
+    assert "stehen so nirgends" in str(e.app.llm.calls[-1][1])
+    assert all(_think(e, judge=j) is None for j in ({"belegt": False}, {"geklaert": True}, {"lohnt": False}))
+    assert _think(e, text="Du musst noch 999,99 Euro zahlen.") is None  # Betrag steht nirgends
+
+
+def test_thinks_ahead_once_a_day_and_can_be_switched_off(e, monkeypatch):
+    def count():
+        return e.app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='ahead'")["n"]
+    w = Worker(e.app)
+    e.app.cfg.agent.think_ahead_hour = 0
+    e.app.cfg.agent.think_ahead = False
+    w.schedule()
+    assert count() == 0
+
+    class Noon(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz).replace(hour=12)
+    monkeypatch.setattr("stan.services.worker.datetime", Noon)
+    e.app.cfg.agent.think_ahead = True
+    w.schedule()
+    w.schedule()
+    assert count() == 1

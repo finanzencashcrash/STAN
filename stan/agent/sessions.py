@@ -177,6 +177,12 @@ class SessionStore:
             (after, scope, role, iso(utcnow() - timedelta(days=days)), limit)).fetchall()
         return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in rows]
 
+    def tail(self, scope: str, role: str, limit: int) -> list[dict]:
+        """Die letzten Nachrichten über alle Kanäle dieser Rolle, älteste zuerst."""
+        rows = self.conn.execute("SELECT m.role, m.content FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
+                                 "WHERE c.scope=? AND c.role=? ORDER BY m.id DESC LIMIT ?", (scope, role, limit)).fetchall()
+        return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
     def newest(self, scope: str, role: str) -> str | None:
         """Zeitpunkt der letzten Nachricht."""
         r = self.conn.execute("SELECT MAX(m.created_at) t FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "

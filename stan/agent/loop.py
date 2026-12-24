@@ -533,7 +533,9 @@ class Agent:
         calls: set[str] = set()
         forced_reason = None
         inline_text = None
-        asked: set[str] = set()  # jede Nachfrage zur Selbsteinschätzung höchstens einmal
+        asked: set[str] = set()  # jede Art Nachfrage zur Selbsteinschätzung höchstens einmal
+        look_only = False  # nach „sieh nach“ stehen nur lesende Werkzeuge offen: Nachhaken darf nie eine Handlung auslösen
+        known = broker.facts_block(app) if conv.role == "owner" else ""
         counted = open_end = False
         invalid = 0
         try:
@@ -541,7 +543,8 @@ class Agent:
                 repeated = False
                 for _step in range(max_steps):
                     # je Schritt neu: eben gefundene oder angelegte Kennungen (M…, K…, ENT…, D…) sind sofort benutzbar
-                    schema = self._step_schema(ctx, tools, inline, max_chars=answer_tokens * 3)
+                    schema = self._step_schema(ctx, [t for t in tools if t.name in READS] if look_only else tools, inline,
+                                               max_chars=answer_tokens * 3)
                     if time.monotonic() > deadline:
                         forced_reason = "Zeitbudget erreicht"
                         break
@@ -574,9 +577,10 @@ class Agent:
                     if action == "answer":
                         text_ = unwrap_answer(decision.get("text") or "") or None
                         stand = decision.get("stand")
-                        hint = self._second_look(stand, steps, tools, conv) if text_ and stand not in asked else ""
+                        hint = self._second_look(stand, steps, tools, conv) if text_ and ("look" if stand in LOOK_FIRST else stand) not in asked else ""
                         if hint:
-                            asked.add(stand)
+                            look_only = stand in LOOK_FIRST
+                            asked.add("look" if look_only else stand)
                             steps.append({"stand": stand, "text": text_[:200]})
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                             messages.append({"role": "user", "content": hint})
@@ -591,6 +595,7 @@ class Agent:
                         open_end = stand == "noch_offen"
                         inline_text = None if _cut_at_quote(text_) else text_
                         break
+                    look_only = False
                     args = decision.get("args") or {}
                     key = canonical_json([action, args])
                     if key in calls:
@@ -610,6 +615,7 @@ class Agent:
                         calls.discard(key)
                         result = json.dumps({"status": "nicht ausgeführt", "grund": NUMBERS_HINT.format(", ".join(odd[:8]))}, ensure_ascii=False)
                     else:
+                        ctx.seen = f"{known}\n{seen_text(messages[1:])}"
                         result = run_tool(ctx, action, args)
                     steps.append({"tool": action, "args": args, "result": result[:300]})
                     if ctx.final:  # fertiger Text (Fragebogen, Abfrage) geht unverändert raus
@@ -680,18 +686,15 @@ class Agent:
 
     @staticmethod
     def _second_look(stand: str | None, steps: list[dict], tools, conv) -> str:
-        """Einmal nachhaken, wenn die eigene Einschätzung des Modells nicht zu dem passt, was es versucht hat."""
+        """Nachhaken, wenn die eigene Einschätzung des Modells nicht zu dem passt, was es versucht hat."""
         used = {s.get("tool") for s in steps} - {None}
-        if stand == "nicht_gefunden" and conv.role == "owner":
+        if stand in LOOK_FIRST:  # nachsehen statt aufgeben oder fragen, wo man nachsehen soll
             rest = [t.name for t in tools if t.name in LOOKUPS and t.name not in used]
-            return ("Noch nicht nachgesehen: " + ", ".join(rest) + ". Könnte es dort stehen, rufe es jetzt auf. "
-                    "Sonst gib dieselbe Antwort noch einmal.") if rest else ""
-        if stand == "rueckfrage":  # nachsehen statt fragen, wo man nachsehen soll
-            return ("Kannst du die Frage selbst beantworten, indem du nachsiehst oder das Naheliegende tust? Dann rufe das Werkzeug "
-                    "jetzt auf, ohne um Erlaubnis zu fragen. Kann nur der Nutzer es wissen oder entscheiden, gib dieselbe Frage noch einmal.")
+            return ("Fehlt dir dafür etwas, das in Kalender, Mails, Dokumenten oder früheren Gesprächen stehen könnte? Dann sieh jetzt nach"
+                    + (f" (noch nicht nachgesehen: {', '.join(rest)})" if rest else "") + ". Sonst gib dieselbe Antwort noch einmal.")
         if stand == "geht_nicht":
-            return ("Prüfe das gegen deine Werkzeugliste: " + ", ".join(t.name for t in tools) + ". Passt eines (oder mehrere "
-                    "nacheinander), rufe es jetzt auf. Geht es wirklich nicht, antworte und nenne genau, was fehlt.")
+            return ("Prüfe das gegen deine Werkzeugliste: " + ", ".join(t.name for t in tools) + ". Tut eines (oder mehrere nacheinander) "
+                    "genau das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, antworte und nenne genau, was fehlt.")
         if stand == "noch_offen":
             return broker.NUDGE_INSTRUCTION
         if stand == "ausgefuehrt" and not used:
@@ -722,7 +725,12 @@ RESULT_PREFIX = "Ergebnis von "
 
 
 NUMBERS_HINT = ("Diese Zahlen stehen in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
-                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, unverändert wiederholen; sonst weglassen.")
+                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, unverändert lassen; sonst berichtigen oder streichen. "
+                "Danach die ganze Antwort noch einmal, alles Übrige vollständig behalten.")
+LOOK_FIRST = ("rueckfrage", "nicht_gefunden")
+READS = {"search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
+         "mail_search", "mail_read", "calendar_list", "web_search", "web_open", "weather", "news", "kairos_read", "check_list",
+         "skill_show", "skill_list"}
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")
 
 

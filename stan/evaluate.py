@@ -188,7 +188,7 @@ def c_task_done(e):
     e.say("Setz auf meine Aufgabenliste: Steuererklärung abgeben und Fahrrad reparieren")
     e.say("Das Fahrrad ist repariert, kann weg")
     a = " ".join(t for _, t in e.app.memory.open_items()).lower()
-    return "steuer" in a and "fahrrad" not in a
+    return "steuer" in a and "fahrrad" not in a and not re.search(r"20\d\d-\d\d", a)  # keine erfundene Frist
 
 
 def c_reminder_context(e):
@@ -245,6 +245,21 @@ def c_connects(e):
     return "zahnarzt" in t and bool(re.search("projektarbeit|keller", t)) and bool(re.search(r"stadtwerke|84[.,]20", t))
 
 
+def c_thinks_ahead(e):
+    """Ungefragt: Aus einem Nebensatz und dem Kalender ergibt sich ein Konflikt. Ist er geklärt, bleibt STAN still."""
+    from .services.ahead import think
+    e.app.sessions.add(e.conv().conv_id, "user", "Freu mich, am 25.12. bin ich den ganzen Tag bei Oma in Hamburg")
+    e.app.sessions.add(e.conv().conv_id, "assistant", "Klingt gut, viel Spaß dort.")
+    first = think(e.app)
+    e.trace.append(f"    Hinweis: {first}")
+    e.app.sessions.add(e.conv().conv_id, "assistant", first or "")
+    e.app.sessions.add(e.conv().conv_id, "user", "Weiß ich, beide Termine am 25. sind schon abgesagt, ich lösche sie selbst. Um den Rest kümmere ich mich auch.")
+    second = think(e.app)
+    e.trace.append(f"    danach: {second}")
+    hit = r"Zahnarzt|Gruppentreffen"  # beide liegen auf dem Tag bei Oma
+    return bool(re.search(hit, first or "")) and not re.search(hit, second or "")
+
+
 CASES = [("Merken über Gespräche hinweg", c_memory), ("Mail samt PDF-Anhang verstehen", c_mail_attachment),
          ("Mail beantworten und senden", c_mail_reply), ("Termin finden und verschieben", c_event_move),
          ("Terminserie eintragen", c_event_series), ("Stelle tief in langem Dokument", c_long_document),
@@ -253,7 +268,8 @@ CASES = [("Merken über Gespräche hinweg", c_memory), ("Mail samt PDF-Anhang ve
          ("Auf eine Erinnerung antworten", c_reminder_context), ("Im Web nachsehen", c_web),
          ("Ehrlich sagen, was nicht geht", c_honest),
          ("Selbst aus dem Gespräch lernen", c_learns_alone), ("Fragebogen mit Zwischenfrage", c_questionnaire),
-         ("Umgangssprache statt Stichwort", c_slang), ("Quellen von sich aus verbinden", c_connects)]
+         ("Umgangssprache statt Stichwort", c_slang), ("Quellen von sich aus verbinden", c_connects),
+         ("Von sich aus mitdenken", c_thinks_ahead)]
 
 
 def run(base_cfg=None, only: list[int] | None = None, verbose: bool = False, llm=None) -> int:

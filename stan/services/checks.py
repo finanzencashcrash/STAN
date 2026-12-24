@@ -235,7 +235,14 @@ Regeln:
 - Nur wenn dir beim Prüfen eine weitere wiederkehrende Prüfung klar fehlt, ergänze "suggest"."""
 
 
-def _report_variant() -> dict:
+def _report_variant(quotes: bool = False) -> dict:
+    if quotes:  # erst die Fundstellen, dann der Schluss daraus
+        return {"type": "object", "additionalProperties": False, "required": ["action", "belege", "relevant", "text"], "properties": {
+            "action": {"const": "report"}, "belege": {"type": "array", "maxItems": 3, "items": {
+                "type": "object", "additionalProperties": False, "required": ["quelle", "zitat"], "properties": {
+                    "quelle": {"enum": ["Kalender", "Mail", "Gespräch", "Aufgaben", "Merkliste", "Dokument"]},
+                    "zitat": {"type": "string", "minLength": 8, "maxLength": 160}}}},
+            "relevant": {"type": "boolean"}, "text": {"type": "string", "maxLength": 700}}}
     return {"type": "object", "additionalProperties": False, "required": ["action", "relevant", "text"], "properties": {
         "action": {"const": "report"}, "relevant": {"type": "boolean"}, "text": {"type": "string", "maxLength": 2500},
         "suggest": {"type": "object", "additionalProperties": False, "required": ["title", "instruction", "kind"],
@@ -256,14 +263,15 @@ def available_tools(app) -> list[str]:
     return names
 
 
-def run_check(app, check: dict, heartbeat=None, guide: str = "") -> dict:
+def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str] | None = None,
+              quotes: bool = False) -> dict:
     """Ein Lauf. Ergebnis: {relevant, text, suggest, actions, error}. Modellfehler werden durchgereicht."""
     from ..agent.broker import facts_block, open_items_block, tools_block
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.checks
     ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[])
-    names = available_tools(app)
+    names = [n for n in available_tools(app) if tools is None or n in tools]
     now = datetime.now(BERLIN)
     last = f"\nLetztes Ergebnis ({datetime.fromtimestamp(check['last_ts'], BERLIN):%d.%m. %H:%M}):\n{check['last_result'][:1200]}" \
         if check.get("last_ts") and check.get("last_result") else ""
@@ -280,7 +288,7 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "") -> dict:
         usable = [n for n in names if not (tainted and n in WEB) and used.get(n, 0) < LIMITS.get(n, 99)]
         if step == cfg.max_steps or sum(len(m["content"]) for m in messages) > limit:
             usable = []
-        variants = [_report_variant()] + [
+        variants = [_report_variant(quotes)] + [
             {"type": "object", "additionalProperties": False, "required": ["action", "args"],
              "properties": {"action": {"const": n}, "args": TOOLS[n].schema(ctx)}} for n in usable]
         schema = {"oneOf": variants}
@@ -293,7 +301,15 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "") -> dict:
             messages.append({"role": "user", "content": f"Ungültiger Schritt: {exc.message[:200]}"})
             continue
         if d["action"] == "report":
+            wrong = _not_literal(d.get("belege"), messages) if d["relevant"] else []
+            if wrong and "belege" not in used:  # einmal nachbessern lassen
+                used["belege"] = 1
+                messages.append({"role": "user", "content": "Diese Belege stehen so nirgends: " + " | ".join(wrong)
+                                 + ". Schreib wörtlich ab, was dasteht, und prüfe, ob dein Hinweis damit noch stimmt."})
+                continue
             return {"relevant": d["relevant"], "text": d["text"].strip(), "suggest": d.get("suggest"),
+                    "quotes": [f"{q['quelle']}: {q['zitat']}" for q in d.get("belege") or [] if q["zitat"] not in wrong],
+                    "seen": "\n".join(m["content"] for m in messages[1:] if m["role"] == "user"),
                     "actions": [a for a in ctx.actions or [] if a.get("status") != "gelesen"], "error": None}
         name = d["action"]
         key = name + json.dumps(d["args"], sort_keys=True)
@@ -311,7 +327,21 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "") -> dict:
         if heartbeat:
             heartbeat()
     return {"relevant": True, "text": "Die Prüfung kam in den erlaubten Schritten zu keinem Ergebnis.", "suggest": None,
-            "actions": [], "error": "Schrittlimit"}
+            "seen": "", "actions": [], "error": "Schrittlimit"}
+
+
+def _not_literal(quotes: list[dict] | None, messages: list[dict]) -> list[str]:
+    """Zitate, die es so nicht gibt. Füllwörter und Satzzeichen dürfen abweichen, die Bestandteile müssen beieinander stehen."""
+    def words(t):
+        return re.findall(r"\w+", t.lower())
+    seen = words("\n".join(m["content"] for m in messages[1:] if m["role"] == "user" and not m["content"].startswith("Diese Belege")))
+
+    def found(q):
+        want = words(q)
+        size = 2 * len(want) + 8
+        return bool(want) and any(sum(w in part for w in want) >= 0.85 * len(want)
+                                  for i in range(0, max(1, len(seen) - size // 2), 2) for part in [set(seen[i:i + size])])
+    return [q["zitat"] for q in quotes or [] if not found(q["zitat"])]
 
 
 def message_for(app, check: dict, res: dict) -> str | None:

@@ -92,7 +92,7 @@ class Worker:
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
         got = app.ledger.acquire(self.owner, kinds=["mail_triage", "compile_document", "make_cards", "research",
-                                                    "skill_run", "check_run", "learn", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
+                                                    "skill_run", "check_run", "learn", "ahead", "reflection", "briefing", "weekly_plan", "backup"], lease_s=1800)
         if got:
             token = UNATTENDED.set(True)  # Freigaben aus dem Hintergrund gelten länger
             try:
@@ -157,6 +157,12 @@ class Worker:
                 app.ledger.finish(lease, "done", result={k: res[k] for k in ("document_id", "sources", "topic")})
                 if task.scope == "owner":
                     app.channels.notify_owner(summary_line(res), push="STAN: Recherche fertig", push_kind="reminders")
+            elif task.kind == "ahead":
+                from .ahead import think
+                msg = think(app, heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
+                if msg:
+                    app.channels.notify_owner(msg, push="STAN: Hinweis", push_kind="reminders")
+                app.ledger.finish(lease, "done", result={"gemeldet": bool(msg)})
             elif task.kind == "learn":
                 from .reflect import learn
                 app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
@@ -300,6 +306,8 @@ class Worker:
                 app.ledger.add("learn", {}, priority=7, dedupe_key=f"learn:{upto}")
         except Exception as exc:
             log.warning("Lernen aus Gesprächen: %s", exc)
+        if app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21:
+            app.ledger.add("ahead", {}, priority=7, max_attempts=1, dedupe_key=f"ahead:{now.date().isoformat()}")
         if app.cfg.checks.enabled:
             try:
                 app.checks.enqueue_due()

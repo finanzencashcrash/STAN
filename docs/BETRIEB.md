@@ -621,7 +621,18 @@ Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast
 - Das Gemerkte wirkt überall: im Gespräch, in Mailentwürfen, Prüfaufgaben und Skills.
 - Abschalten: `agent: {learn: false}` in `stan.yaml`.
 
-**Prüfen, ob alles wirklich funktioniert:** `stan eval` spielt 17 echte Aufträge mit deinem Modell durch (Mail mit
+## STAN denkt von sich aus mit
+
+Einmal am Tag (ab 16 Uhr) sieht STAN ungefragt in Kalender, Mails, Aufgaben und Dokumenten nach, verbindet das mit eurem
+letzten Gespräch und sucht nach etwas, das dir sonst entgeht: ein Konflikt, eine Zusage, die liegen blieb, etwas, das vor
+einem Termin noch fehlt. Ein zweiter, strenger Blick entscheidet, ob es eine Nachricht wert ist. Meist kommt keine.
+
+- Der Lauf liest nur. Er sendet, löscht und ändert nichts, nutzt kein Web und bietet höchstens etwas an („ja“ genügt dann).
+- Jeder Hinweis braucht mindestens zwei Zitate aus Kalender, Mails oder Gespräch. Der Code prüft, dass es sie wirklich gibt. Kairos-Daten bleiben außen vor.
+- Stört dich eine Art Hinweis, sag es ihm. Er merkt sich das. Zeit ändern oder abschalten:
+  `agent: {think_ahead_hour: 18}` bzw. `agent: {think_ahead: false}`.
+
+**Prüfen, ob alles wirklich funktioniert:** `stan eval` spielt 18 echte Aufträge mit deinem Modell durch (Mail mit
 Anhang verstehen und beantworten, Termin verschieben, PDF erstellen, Skill von GitHub lernen, Bewerbung bis zum
 Entwurf …). Postfach, Kalender, Web und GitHub sind dabei simuliert, deine Daten bleiben unberührt. Bewertet wird das
 Ergebnis. Einzelne Fälle: `stan eval 8 9`, Verlauf ansehen: `-v`.
