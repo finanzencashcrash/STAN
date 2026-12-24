@@ -577,6 +577,8 @@ class Agent:
                     if action == "answer":
                         text_ = unwrap_answer(decision.get("text") or "") or None
                         stand = decision.get("stand")
+                        if stand == "ausgefuehrt" and _only_pending(ctx):
+                            stand = "wartet"
                         hint = self._second_look(stand, steps, tools, conv) if text_ and ("look" if stand in LOOK_FIRST else stand) not in asked else ""
                         if hint:
                             look_only = stand in LOOK_FIRST
@@ -592,6 +594,8 @@ class Agent:
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
                             messages.append({"role": "user", "content": NUMBERS_HINT.format(", ".join(odd[:8]))})
                             continue
+                        if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet
+                            text_ = " "
                         open_end = stand == "noch_offen"
                         inline_text = None if _cut_at_quote(text_) else text_
                         break
@@ -664,6 +668,10 @@ class Agent:
         announce = open_end and not acted
         if announce:
             text += "\n\n(Hinweis: Ausgeführt ist damit noch nichts. Ein „mach“ genügt.)"
+        waiting = "\n".join(a.preview for a in ctx.pending_approvals or [])
+        for handle, (to, subject, body) in (ctx.drafts or {}).items():  # ob das Modell den Text nennt, ist egal: er ist zu sehen
+            if not any(_flat(body)[:200] in _flat(x) for x in (text, waiting)):
+                text += f"\n\nEntwurf {handle}\nAn: {to}\nBetreff: {subject}\n\n{body.strip()}"
         if ctx.pending_approvals:
             # Modelltext, der die Freigabe nur wiederholt, weglassen – sonst steht alles doppelt da
             if any(a.short_code in text for a in ctx.pending_approvals):
@@ -697,6 +705,9 @@ class Agent:
                     "genau das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, antworte und nenne genau, was fehlt.")
         if stand == "noch_offen":
             return broker.NUDGE_INSTRUCTION
+        if stand == "wartet":
+            return ("Davon ist noch nichts ausgeführt: Es wartet auf das „ja“ des Owners, die Freigabefrage steht automatisch darunter. "
+                    "Antworte noch einmal, ohne etwas als erledigt zu melden.")
         if stand == "ausgefuehrt" and not used:
             return ("In dieser Runde lief kein Werkzeug, ausgeführt ist also nichts. Rufe das passende Werkzeug jetzt auf. War es "
                     "schon vorher erledigt (steht im Verlauf), gib dieselbe Antwort noch einmal.")
@@ -732,6 +743,14 @@ READS = {"search", "list_documents", "read_document", "table_query", "describe_t
          "mail_search", "mail_read", "calendar_list", "web_search", "web_open", "weather", "news", "kairos_read", "check_list",
          "skill_show", "skill_list"}
 LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search")
+
+
+def _only_pending(ctx) -> bool:
+    return bool(ctx.pending_approvals) and not any(a["status"] in ("erledigt", "gestartet") for a in ctx.actions or [])
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
 
 
 def seen_text(messages: list[dict]) -> str:

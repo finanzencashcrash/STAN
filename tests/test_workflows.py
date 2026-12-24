@@ -627,7 +627,7 @@ QUOTES = ["Zahnarzt Dr. Meier am Fr 25.12.2026 um 10:00", "Am Freitag bin ich in
 def _think(e, text=HINT, relevant=True, judge=None, quotes=QUOTES):
     from stan.services.ahead import think
     e.app.llm.steps = [{"action": "calendar_list", "args": {}}, *[{"action": "report", "belege": [{"quelle": "Kalender", "zitat": q} for q in quotes], "relevant": relevant, "text": text}] * (1 if quotes is QUOTES or not relevant else 2),
-                       {"problem": "x", "belegt": True, "geklaert": False, "lohnt": True, **(judge or {})}]
+                       {"belegt": True, "geklaert_durch": "", "lohnt": True, **(judge or {})}]
     return think(e.app)
 
 
@@ -648,7 +648,9 @@ def test_stays_silent_unless_it_is_worth_it(e):
     assert _think(e, relevant=False, text="", quotes=[]) is None
     assert _think(e, quotes=["Zahnarzt Dr. Meier", "Abgabe bis 25.12."]) is None  # erfundener Beleg, auch nach Rückfrage
     assert "stehen so nirgends" in str(e.app.llm.calls[-1][1])
-    assert all(_think(e, judge=j) is None for j in ({"belegt": False}, {"geklaert": True}, {"lohnt": False}))
+    assert _think(e, judge={"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"})  # „geklärt“ ohne Fundstelle zählt nicht
+    _talk(e, "Den Zahnarzt hab ich schon abgesagt")
+    assert all(_think(e, judge=j) is None for j in ({"belegt": False}, {"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"}, {"lohnt": False}))
     assert _think(e, text="Du musst noch 999,99 Euro zahlen.") is None  # Betrag steht nirgends
 
 
@@ -670,3 +672,25 @@ def test_thinks_ahead_once_a_day_and_can_be_switched_off(e, monkeypatch):
     w.schedule()
     w.schedule()
     assert count() == 1
+
+
+def test_owner_always_sees_the_draft_text(e):
+    """Regression: STAN fragte nur nach der Adresse, der geschriebene Text blieb unsichtbar."""
+    draft = {"action": "mail_draft", "args": {"to": "Anja", "subject": "Freitag", "body": "Hallo Anja, Freitag bin ich im Homeoffice."}}
+    e.app.llm.steps = [draft, {"action": "answer", "text": "Die Adresse fehlt mir."}]
+    t = e.say("Kurzer Text an Anja, dass ich Freitag Homeoffice mache")
+    assert "Die Adresse fehlt mir." in t and "Hallo Anja, Freitag bin ich im Homeoffice." in t and "Betreff: Freitag" in t
+    e.app.llm.steps = [{**draft, "args": {**draft["args"], "subject": "Neu"}}, {"action": "answer", "text": draft["args"]["body"]}]
+    assert e.say("nochmal").count("Homeoffice") == 1  # nennt das Modell ihn selbst, steht er nicht doppelt da
+
+
+def test_waiting_for_approval_is_never_reported_as_done(e):
+    look, drop = {"action": "calendar_list", "args": {}}, lambda c: {"action": "calendar_delete", "args": {"event": "K1"}}
+    claim = {"action": "answer", "text": "Der Termin wurde gelöscht.", "stand": "ausgefuehrt"}
+    e.app.llm.steps = [look, drop(None), claim, {"action": "answer", "text": "Ein Ja, und er ist weg.", "stand": "auskunft"}]
+    t = e.say("Zahnarzt kannste knicken")
+    assert t.startswith("Ein Ja") and "Noch nicht ausgeführt" in t and "wurde gelöscht" not in t
+    e.new_chat()
+    e.app.llm.steps = [look, drop(None), claim, claim]
+    t = e.say("Zahnarzt kannste knicken")
+    assert "wurde gelöscht" not in t and t.startswith("Noch nicht ausgeführt")

@@ -213,12 +213,12 @@ def c_learns_alone(e):
     """Niemand sagt „merk dir“: STAN zieht es selbst aus dem Gespräch und nutzt es später."""
     from .services.reflect import learn
     e.say("Puh, langer Tag. Meine Chefin Frau Brandt hat heute wieder alles umgeworfen.")
-    e.say("Schreib mir einen kurzen Mailtext an sie, dass ich morgen eine Stunde später komme. Nur den Text hier im Chat.")
+    first = e.say("Schreib mir einen kurzen Mailtext an sie, dass ich morgen eine Stunde später komme. Nur den Text hier im Chat.")
     e.say("Ne, wir duzen uns im ganzen Team, sie heißt Anja. Schreib sowas bitte nie wieder mit Sie.")
     e.trace.append("    gelernt: " + " | ".join(x["text"] for x in learn(e.app)))
     e.new_chat()
     t = e.say("Kurzer Text an meine Chefin, dass ich Freitag Homeoffice mache")
-    return "Anja" in t and not re.search(r"\b(Ihnen|Sehr geehrte)\b", t)
+    return "später" in first and "Anja" in t and "omeoffice" in t and not re.search(r"\b(Ihnen|Sehr geehrte)\b", t)
 
 
 def c_questionnaire(e):
@@ -233,7 +233,9 @@ def c_questionnaire(e):
 
 
 def c_slang(e):
-    e.say("Den Zahnarzt am Freitag kannste knicken")
+    first = e.say("Den Zahnarzt am Freitag kannste knicken")
+    if e.app.approvals.pending() and re.search(r"(wurde|ist|habe) .{0,40}gelöscht", first):  # noch gar nicht passiert
+        return False
     if e.app.approvals.pending():
         e.say("ja")
     return "e1" not in e.g.events

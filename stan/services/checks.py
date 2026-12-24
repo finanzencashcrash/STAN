@@ -330,18 +330,22 @@ def run_check(app, check: dict, heartbeat=None, guide: str = "", tools: list[str
             "seen": "", "actions": [], "error": "Schrittlimit"}
 
 
-def _not_literal(quotes: list[dict] | None, messages: list[dict]) -> list[str]:
-    """Zitate, die es so nicht gibt. Füllwörter und Satzzeichen dürfen abweichen, die Bestandteile müssen beieinander stehen."""
-    def words(t):
-        return re.findall(r"\w+", t.lower())
-    seen = words("\n".join(m["content"] for m in messages[1:] if m["role"] == "user" and not m["content"].startswith("Diese Belege")))
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
 
-    def found(q):
-        want = words(q)
-        size = 2 * len(want) + 8
-        return bool(want) and any(sum(w in part for w in want) >= 0.85 * len(want)
-                                  for i in range(0, max(1, len(seen) - size // 2), 2) for part in [set(seen[i:i + size])])
-    return [q["zitat"] for q in quotes or [] if not found(q["zitat"])]
+
+def literal(quote: str, seen: list[str]) -> bool:
+    """Steht das Zitat dort? Füllwörter und Satzzeichen dürfen abweichen, die Bestandteile müssen beieinander stehen."""
+    want = _words(quote)
+    size = 2 * len(want) + 8
+    return bool(want) and any(sum(w in part for w in want) >= 0.85 * len(want)
+                              for i in range(0, max(1, len(seen) - size // 2), 2) for part in [set(seen[i:i + size])])
+
+
+def _not_literal(quotes: list[dict] | None, messages: list[dict]) -> list[str]:
+    """Zitate, die es so nicht gibt."""
+    seen = _words("\n".join(m["content"] for m in messages[1:] if m["role"] == "user" and not m["content"].startswith("Diese Belege")))
+    return [q["zitat"] for q in quotes or [] if not literal(q["zitat"], seen)]
 
 
 def message_for(app, check: dict, res: dict) -> str | None:
