@@ -66,6 +66,8 @@ def status_text(app) -> str:
     if s["llm_last"]:
         lines.append(f"  letzter Aufruf: {s['llm_last']}")
     lines += working_on(app)
+    if late := app.channels.undelivered():
+        lines.append(f"• Fertig, aber noch nicht zugestellt: {late}")
     lines.append(f"• Tasks: {s['tasks'] or 'keine'} · Outbox offen {s['outbox_pending']}, fehlerhaft {s['outbox_failed']}")
     lines.append(f"• Freigaben offen: {s['approvals_pending']}")
     lines.append(f"• Wissen: {s['documents']} Dokumente, {s['knowledge']} Knowledge, {s['events']} Events, "

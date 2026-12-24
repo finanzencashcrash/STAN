@@ -70,6 +70,10 @@ class Post:
         return [dict(r) for r in self._do("SELECT id, kanal, ziel, art, versuche, naechster, ts FROM ausgang WHERE (? IS NULL OR kanal=?) AND (? IS NULL OR ziel=?) ORDER BY id",
                                           (channel, channel, to, to))]
 
+    def move(self, channel: str, old: str, new: str) -> int:
+        with self._lock, self.conn:
+            return self.conn.execute("UPDATE ausgang SET ziel=?, naechster=0 WHERE kanal=? AND ziel=?", (new, channel, old)).rowcount
+
     def item(self, i: int) -> dict | None:
         r = self._do("SELECT * FROM ausgang WHERE id=?", (i,))
         return dict(r[0]) if r else None

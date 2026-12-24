@@ -125,6 +125,38 @@ def test_nothing_is_lost_or_reordered_while_whatsapp_is_down(e):
     assert hub.flush() == 3 and e.wa.texts == ["eins", "zwei"] and e.wa.files[0][0] == "p.pdf" and hub.flush() == 0
 
 
+def test_reports_go_to_the_chat_the_owner_writes_from(e):
+    """Antworten kamen an, der fertige Bericht nicht: Er ging an die eigene Nummer statt in den Chat (…@lid)."""
+    from stan.services import cockpit
+    e.app.cfg.whatsapp.owner_numbers = []
+    hub, sent = e.app.channels, []
+
+    def send(to, text):
+        if to == ME:
+            raise RuntimeError("keine Verbindung zu dieser Adresse")
+        sent.append((to, text))
+    e.wa.send_text = send
+    assert not hub.notify_owner("Bericht: drei Stellen passen")
+    assert "noch nicht zugestellt: 1" in cockpit.status_text(e.app) and "keine Verbindung" in cockpit.status_text(e.app)
+    hub.submit(Inbound("whatsapp", ME, "/status", message_id="s1", self_chat=True, reply_to="777@lid"), lambda t: None)
+    until(lambda: len(sent) >= 2)
+    assert sent[0] == ("777@lid", "Bericht: drei Stellen passen")  # das Liegengebliebene zuerst
+    assert hub.notify_owner("Nächster Bericht") and sent[-1] == ("777@lid", "Nächster Bericht")
+    assert not hub.undelivered()
+    e.app.cfg.whatsapp.self_chat = False  # zählt der Chat nicht mehr als Owner, geht nichts mehr dorthin
+    assert hub.owner_address() == ME
+
+
+def test_other_people_and_groups_never_become_the_address_for_reports(e):
+    e.app.cfg.whatsapp.shared_contacts = {"4915100000": "anna"}
+    e.app.cfg.whatsapp.allow_groups = ["g1@g.us"]
+    e.app.llm.steps = [{"action": "answer", "text": "Hallo"}] * 2
+    hub = e.app.channels
+    assert hub.submit(Inbound("whatsapp", "4915100000", "hi", message_id="a", reply_to="999@lid"), lambda t: None)
+    assert hub.submit(Inbound("whatsapp", ME, "hi", message_id="b", is_group=True, group_id="g1@g.us", reply_to="g1@g.us"), lambda t: None)
+    assert hub.owner_address() == ME
+
+
 def test_what_can_never_be_sent_does_not_block_the_rest(e):
     def media(*a, **k):
         raise Unsendable("zu groß")

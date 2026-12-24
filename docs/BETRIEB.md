@@ -487,6 +487,7 @@ und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran
 - **Nachrichten gehen nicht verloren.** Jede liegt auf der Platte, bis sie beantwortet ist. Startet STAN mittendrin neu, nimmt er sie danach wieder auf und weiß,
   was schon ausgeführt war. Was du schreibst, während der PC aus ist, holt er nach (bis drei Tage).
 - **Antworten auch nicht.** Ist WhatsApp getrennt, wartet alles im Ausgang und kommt in der richtigen Reihenfolge nach (bis vier Tage).
+  Berichte, Erinnerungen und Hinweise gehen in den Chat, aus dem du zuletzt geschrieben hast. Hängt etwas im Ausgang, sagt es `/status` mit Grund.
 - **Dazwischenreden geht.** Eine Nachricht, während er arbeitet, erreicht die laufende Arbeit beim nächsten Schritt. `/stop` und `/status` wirken sofort.
 - **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter. Mehrere wechseln sich ab.
   Dauert ein Auftrag länger, kommt nach 10 Minuten ein Zwischenstand, danach in wachsendem Abstand. `/status` zeigt jederzeit, woran er sitzt und wann zuletzt etwas passiert ist.

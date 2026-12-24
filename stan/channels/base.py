@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import random
@@ -73,6 +74,7 @@ class ChannelHub:
         self._busy: set[str] = set()
         self._lock = threading.Lock()
         self._out = threading.RLock()
+        self.stuck: dict[tuple[str, str], str] = {}  # wohin gerade nichts durchkommt und warum
 
     @cached_property
     def post(self):
@@ -124,6 +126,39 @@ class ChannelHub:
             c.execute("INSERT INTO meta(key, value) VALUES (?, '1')", (key,))
         return False
 
+    # ---------------- Wohin mit Meldungen ----------------
+    def _owner_wrote(self, msg: Inbound, ident: tuple[str, str]) -> None:
+        """Den Chat merken, aus dem der Owner schreibt: Dort kommen Antworten nachweislich an, also gehen auch Berichte und Erinnerungen dorthin.
+        Die eigene Nummer allein genügt nicht, WhatsApp führt den Chat mit sich selbst oft unter einer anderen Adresse (…@lid)."""
+        if msg.channel != "whatsapp" or ident[1] != "owner" or msg.is_group or not msg.reply_to:
+            return
+        try:
+            old = self.owner_address()
+            if old == msg.reply_to:
+                return
+            with self.app.db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('wa_owner_chat', ?)", (json.dumps({"chat": msg.reply_to, "peer": msg.peer, "self": msg.self_chat}),))
+            if old and (n := self.post.move("whatsapp", old, msg.reply_to)):
+                log.info("%d wartende Sendungen gehen jetzt in den Chat, aus dem der Owner schreibt", n)
+        except Exception as exc:  # die Nachricht selbst geht vor
+            log.warning("Chat des Owners nicht gemerkt: %s", exc)
+
+    def owner_address(self) -> str | None:
+        cfg, wa = self.app.cfg.whatsapp, self.get("whatsapp")
+        if row := self.app.db.one("SELECT value FROM meta WHERE key='wa_owner_chat'"):
+            d = json.loads(row["value"])
+            if d["peer"] in cfg.owner_numbers or d["self"] and cfg.self_chat:  # gilt nur, solange dieser Chat noch als Owner zählt
+                return d["chat"]
+        return wa.owner_target() if hasattr(wa, "owner_target") else (cfg.owner_numbers[:1] or [None])[0]
+
+    def undelivered(self) -> str:
+        """Was fertig ist, aber beim Owner noch nicht ankam."""
+        w = self.post.waiting("whatsapp")
+        if not w:
+            return ""
+        why = next((self.stuck[k] for x in w if (k := (x["kanal"], x["ziel"])) in self.stuck), "")
+        return f"{len(w)}, älteste von {datetime.fromtimestamp(w[0]['ts']):%d.%m. %H:%M}" + (f" ({why[:150]})" if why else "")
+
     # ---------------- Eingang ----------------
     def submit(self, msg: Inbound, reply_fn) -> bool:
         """Nachricht einreihen; Verarbeitung seriell je Absender in eigenem Thread."""
@@ -133,6 +168,7 @@ class ChannelHub:
             return False
         if self.dedupe(msg):
             return False
+        self._owner_wrote(msg, ident)
         item = Item(msg, ident, reply_fn, [self.post.put(msg.channel, {k: v for k, v in asdict(msg).items() if k != "attachments"}, msg.attachments)])
         key = f"{msg.channel}:{msg.group_id or msg.peer}"
         if ident[1] == "owner" and key in self._busy and not msg.attachments and AT_ONCE.match(msg.text):
@@ -346,9 +382,11 @@ class ChannelHub:
                 except Exception as exc:
                     log.warning("Zustellung später erneut: %s", exc)
                     self.post.failed(x["id"])
+                    self.stuck[dest] = str(exc)
                     stuck.add(dest)
                     continue
                 self.post.sent(x["id"])
+                self.stuck.pop(dest, None)
                 n += 1
         return n
 
@@ -384,8 +422,7 @@ class ChannelHub:
 
         Ist WhatsApp nicht erreichbar, wird die Meldung nachgereicht und ein neutraler Push versucht."""
         wa = self.get("whatsapp")
-        target = wa.owner_target() if wa and hasattr(wa, "owner_target") else \
-            (self.app.cfg.whatsapp.owner_numbers[:1] or [None])[0]
+        target = self.owner_address()
         delivered = False
         if wa and target:
             delivered = self.send("whatsapp", target, text=text)
