@@ -388,7 +388,7 @@ def register(ex) -> None:
     ex.register(Operation("event.amend", {
         "type": "object", "required": ["event_id", "changes"], "additionalProperties": False,
         "properties": {"event_id": STR, "changes": {"type": "object", "minProperties": 1}}},
-        _event_amend, roles={"owner", "runtime"}, approval="always", describe=_event_amend_describe,
+        _event_amend, roles={"owner", "runtime"}, approval=_untrusted, describe=_event_amend_describe,
         target_state=_event_target, side_effects=["events/<year>.yaml change"]))
     ex.register(Operation("decision.create", {
         "type": "object", "required": ["date", "domain", "title"], "additionalProperties": False,

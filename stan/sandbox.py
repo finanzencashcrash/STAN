@@ -26,6 +26,7 @@ class FakeGoogle:
     """Minimaler Gmail-/Kalender-Server im Speicher."""
 
     def __init__(self):
+        self.calendars: list[dict] = []  # weitere Kalender neben dem eigenen
         self.messages, self.drafts, self.events = {}, {}, {}
         self.sent, self.trashed = [], []
         self.files: dict[str, bytes] = {}
@@ -97,7 +98,10 @@ class FakeGoogle:
                 for a in msg.iter_attachments()]
             return ok({"id": m.group(1), "message": {"payload": {"mimeType": "multipart/mixed", "parts": parts, "headers": [
                 {"name": k, "value": str(v)} for k, v in msg.items()]}}})
+        if path.endswith("/calendarList"):
+            return ok({"items": [{"id": "ich@example.org", "primary": True, "selected": True}, *self.calendars]})
         if "/calendar/v3/" in path:
+            cal = path.split("/calendars/")[1].split("/")[0]
             m = re.search(r"/events/(\w+)$", path)
             if req.method == "POST":
                 eid = f"neu{len(self.events) + 1}"
@@ -118,7 +122,7 @@ class FakeGoogle:
                 s = e["start"]
                 return datetime.fromisoformat(s["dateTime"]) if "dateTime" in s else \
                     datetime.fromisoformat(s["date"]).replace(tzinfo=BERLIN)
-            return ok({"items": sorted((e for e in self.events.values() if lo <= at(e) < hi and q in e["summary"].lower()), key=at)})
+            return ok({"items": sorted((e for e in self.events.values() if e.get("_cal", "primary") == cal and lo <= at(e) < hi and q in e["summary"].lower()), key=at)})
         return httpx.Response(404, json={"error": {"message": f"unbekannt {path}"}})
 
     def mail(self, draft_id: str):

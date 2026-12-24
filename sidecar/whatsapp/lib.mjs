@@ -1,6 +1,6 @@
 // Reine Entscheidungslogik des Sidecars (ohne Netzwerk) – getrennt, damit sie testbar ist.
 
-export const OUTBOUND_TTL_MS = 20 * 60_000;
+export const OUTBOUND_TTL_MS = 3 * 86_400_000; // so lange kann nach einer Pause noch Nachgereichtes kommen
 
 export function jidToPhone(jid) {
   if (!jid || !jid.endsWith("@s.whatsapp.net")) return null;
@@ -20,7 +20,52 @@ export function unwrap(message) {
 
 export function textOf(m) {
   return m?.conversation || m?.extendedTextMessage?.text || m?.imageMessage?.caption ||
-    m?.documentMessage?.caption || m?.videoMessage?.caption || "";
+    m?.documentMessage?.caption || m?.videoMessage?.caption || extraText(m);
+}
+
+// Standort, Kontaktkarte, Umfrage: als Text weitergeben statt stillschweigend fallen zu lassen
+export function extraText(m) {
+  const loc = m?.locationMessage || m?.liveLocationMessage;
+  if (loc) {
+    const place = [loc.name, loc.address].filter(Boolean).join(", ");
+    return `[Standort] ${place ? place + " " : ""}(${loc.degreesLatitude}, ${loc.degreesLongitude})`;
+  }
+  const cards = m?.contactMessage ? [m.contactMessage] : m?.contactsArrayMessage?.contacts || [];
+  if (cards.length) {
+    return cards.map((c) => {
+      const lines = [...String(c.vcard || "").matchAll(/^(?:item\d+\.)?(TEL|EMAIL|ORG|BDAY|ADR)[^:]*:(.+)$/gim)].map((x) => `${x[1]}: ${x[2].trim()}`);
+      return `[Kontakt] ${c.displayName || ""}${lines.length ? "\n" + lines.join("\n") : ""}`;
+    }).join("\n");
+  }
+  const poll = m?.pollCreationMessage || m?.pollCreationMessageV2 || m?.pollCreationMessageV3;
+  if (poll) return `[Umfrage] ${poll.name}: ${(poll.options || []).map((o) => o.optionName).join(" / ")}`;
+  return "";
+}
+
+// Eingehendes hält hier, bis STAN es angenommen hat: Während eines Updates oder Neustarts geht nichts verloren.
+export class Relay {
+  constructor(deliver, { wait = 3000 } = {}) {
+    Object.assign(this, { deliver, wait, queue: [], running: false });
+  }
+  push(item) {
+    this.queue.push(item);
+    return this.run();
+  }
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    let wait = this.wait;
+    while (this.queue.length) {
+      if (await this.deliver(this.queue[0])) {
+        this.queue.shift();
+        wait = this.wait;
+      } else {
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(wait * 2, 60_000);
+      }
+    }
+    this.running = false;
+  }
 }
 
 export function quotedOf(m) {
@@ -54,9 +99,9 @@ export function isSelfChat(me, remote, remoteAlt) {
 }
 
 export class OutboundCache {
-  constructor(ttl = OUTBOUND_TTL_MS) {
+  constructor(ttl = OUTBOUND_TTL_MS, known = []) {
     this.ttl = ttl;
-    this.map = new Map();
+    this.map = new Map(known);
   }
   remember(id, now = Date.now()) {
     if (!id) return;
@@ -72,11 +117,12 @@ export class OutboundCache {
 }
 
 // Entscheidung für eine eingehende Nachricht: null = ignorieren, sonst {selfChat}
-export function classify({ key, text, upsertType, timestampMs, connectedAt, me, outbound, selfPrefix }) {
+export function classify({ key, text, upsertType, timestampMs, connectedAt, since, me, outbound, selfPrefix }) {
   const remote = key?.remoteJid || "";
   if (!remote || remote === "status@broadcast" || remote.endsWith("@newsletter") || remote.endsWith("@broadcast")) return null;
   if (upsertType !== "notify" && upsertType !== "append") return null;
-  if (upsertType === "append" && timestampMs < connectedAt - 60_000) return null;
+  // „append“ ist Nachgereichtes: alles seit dem letzten Mal online, auch wenn der PC nachts aus war, aber kein alter Verlauf
+  if (upsertType === "append" && timestampMs < Math.min(connectedAt - 60_000, since || Infinity)) return null;
   const isGroup = remote.endsWith("@g.us");
   if (!key.fromMe) return { selfChat: false, isGroup };
   if (isGroup || !isSelfChat(me, remote, key.remoteJidAlt)) return null; // an andere geschrieben

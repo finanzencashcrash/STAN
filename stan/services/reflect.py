@@ -17,7 +17,7 @@ from ..util import iso, utcnow
 
 log = logging.getLogger("stan.reflect")
 QUIET_MIN, BATCH, FIRST_DAYS = 10, 60, 30
-OWN_CHARS = 600         # längere Nachrichten sind meist eingefügte fremde Texte
+OWN_CHARS, SPOKEN_CHARS = 600, 4000  # längere getippte Nachrichten sind meist eingefügte fremde Texte, Gesprochenes ist immer von ihm
 PER_PASS, BEFORE = 12, 6   # eigene Nachrichten je Durchgang; so viele davor zum Verstehen
 KEEP_FREE = 30          # so viele Plätze der Merkliste bleiben für „merk dir …“
 SYSTEM = """Du bist das Gedächtnis von STAN, dem persönlichen Assistenten von {owner}. Lies das Gespräch und halte fest, was STAN beim
@@ -68,6 +68,10 @@ def due(app) -> int | None:
     return rows[-1]["id"]
 
 
+def _limit(r: dict) -> int:
+    return SPOKEN_CHARS if r["meta"].get("spoken") else OWN_CHARS
+
+
 def _own(r: dict) -> bool:
     t = r["content"].strip()
     return r["role"] == "user" and len(t) > 12 and not t.startswith(("/", "!", "[")) and not r["meta"].get("quoted_only")
@@ -100,11 +104,11 @@ def learn(app) -> list[dict]:
     for r in before + rows:
         text, mine = r["content"].strip(), r["role"] == "user"
         name = ""
-        if r["id"] >= first and _own(r) and len(text) <= OWN_CHARS:
+        if r["id"] >= first and _own(r) and len(text) <= _limit(r):
             name = f"n{len(said) + 1}"
             said[name] = text
-        talk.append((f"[{name}] " if name else "") + f"{owner if mine else 'STAN'}: {text[:OWN_CHARS if mine else 300]}"
-                    + (" […eingefügter langer Text]" if mine and len(text) > OWN_CHARS else ""))
+        talk.append((f"[{name}] " if name else "") + f"{owner if mine else 'STAN'}: {text[:_limit(r) if mine else 300]}"
+                    + (" […eingefügter langer Text]" if mine and len(text) > _limit(r) else ""))
     entries = []
     if said:
         known = "\n".join(f"{f['id']}: {f['text']}" for f in app.memory.facts()) or "(leer)"

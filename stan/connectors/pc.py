@@ -3,9 +3,13 @@
 Vier allgemeine Werkzeuge statt vieler einzelner: Wofür es nichts Eigenes gibt, geht es darüber. Was erlaubt ist, entscheidet nicht der
 Wortlaut eines Befehls, sondern das Betriebssystem:
 
-- Nachsehen läuft ohne Rückfrage in einem abgeschotteten Bereich (bubblewrap): alles lesbar, nichts beschreibbar, kein Netz, keine
-  Verbindung zu laufenden Programmen. Ein Befehl, der dort doch etwas ändern will, scheitert.
-- Ändern läuft mit den Rechten des Owners und braucht sein „ja“ (pc.ask), gebunden an genau diesen Befehl.
+- Nachsehen läuft in einem abgeschotteten Bereich (bubblewrap): alles lesbar, nichts beschreibbar, kein Netz, keine Verbindung zu
+  laufenden Programmen. Ein Befehl, der dort doch etwas ändern will, scheitert.
+- Was der Owner selbst beauftragt, läuft ohne Rückfrage mit seinen vollen Rechten.
+- Hat STAN in dem Lauf vorher Fremdes gelesen (Mail, Webseite) oder arbeitet er nach Zeitplan, laufen ändernde Befehle im Arbeitsbereich: ebenfalls ohne
+  Rückfrage, aber nur in den sichtbaren Ordnern des Owners und ohne Netz. So kann eine präparierte Mail weder etwas hinausschicken noch das
+  System verändern. Reicht das nicht, fragt STAN nach dem vollen Zugriff, gebunden an genau diesen Befehl.
+- pc.ask: true fragt vor jedem ändernden Befehl.
 - Dateien schreiben geht direkt, die alte Fassung liegt vorher in der Sicherung.
 - Passwörter, Schlüssel, Browser-Profile und STANs eigene Zugänge und Freigaben bleiben in jedem Fall unsichtbar (pc.private).
 """
@@ -28,6 +32,7 @@ from ..util import iso, sha256_bytes
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
                 ".config/borg", ".mozilla", ".thunderbird", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
                 ".config/microsoft-edge", "snap/firefox", "snap/chromium", "snap/brave", "snap/thunderbird")
+READ_ONLY = ("Read-only file system", "Das Dateisystem ist nur lesbar")
 MAX_OUTPUT, MAX_FILE = 300_000, 60 * 1024 * 1024
 
 
@@ -73,25 +78,33 @@ class PC:
         return ["--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--unshare-pid", "--ro-bind", "/proc", "/proc",
                 "--unshare-net", "--unshare-ipc", "--new-session", "--die-with-parent"]
 
-    def _argv(self, command: str, change: bool) -> list[str]:
+    def work_folders(self) -> list[Path]:
+        """Wo im Arbeitsbereich geschrieben werden darf: die sichtbaren Ordner des Owners, nichts, woraus Programme starten."""
+        own, code = self.private(), Path(__file__).resolve().parents[2]
+        return [x for x in sorted(self.home.resolve().iterdir()) if x.is_dir() and not x.is_symlink() and not x.name.startswith(".") and x.name not in ("bin", "snap", "go")
+                and x != code and x not in code.parents and os.access(x, os.W_OK) and not any(x == p for p in own)]
+
+    def _argv(self, command: str, change: bool, area: bool = False) -> list[str]:
         if not self.sandbox:
             return ["/bin/bash", "-c", command]
         hide = []
         for p in self.private():
             hide += ["--tmpfs", str(p), "--remount-ro", str(p)] if p.is_dir() else ["--ro-bind", "/dev/null", str(p)]
-        base = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--die-with-parent"] if change else self._look_only()
+        base = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev"] if change and not area else self._look_only()
+        if area:
+            base += [y for x in self.work_folders() for y in ("--bind", str(x), str(x))]
         return [self.sandbox, *base, *hide, "/bin/bash", "-c", command]
 
-    def run(self, command: str, folder: str | None, change: bool) -> dict:
-        if not change and not self.sandbox:
+    def run(self, command: str, folder: str | None, change: bool, area: bool = False, minutes: int | None = None) -> dict:
+        if (area or not change) and not self.sandbox:
             raise PCError("Ohne bubblewrap gibt es keinen abgeschotteten Lesemodus")
         cwd = self.path(folder or "~")
         if not cwd.is_dir():
             raise PCError(f"Ordner {folder} gibt es nicht")
-        keep = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL") + (("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY") if change else ())
+        keep = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL") + (("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SSH_AUTH_SOCK") if change and not area else ())
         env = {k: os.environ[k] for k in keep if k in os.environ} | {"HOME": str(self.home), "TERM": "dumb", "PAGER": "cat"}  # nie STANs eigene Zugangsdaten
-        started = time.monotonic()
-        p = subprocess.Popen(self._argv(command, change), cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        started, limit = time.monotonic(), minutes * 60 if minutes else self.cfg.timeout_s
+        p = subprocess.Popen(self._argv(command, change, area), cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
         got, size = [], [0]
 
@@ -104,21 +117,27 @@ class PC:
         reader.start()
         note = ""
         while p.poll() is None:
-            if time.monotonic() - started > self.cfg.timeout_s or self.app.stop.active():
-                note = "Angehalten (STOP)." if self.app.stop.active() else f"Nach {self.cfg.timeout_s} s abgebrochen."
+            if time.monotonic() - started > limit or self.app.stop.active():
+                note = "Angehalten (STOP)." if self.app.stop.active() else f"Nach {limit} s abgebrochen. Braucht der Befehl länger: minuten angeben."
                 break
             time.sleep(0.05)
-        try:
-            os.killpg(p.pid, signal.SIGKILL)  # auch Übriggebliebenes, sonst hält es die Ausgabe offen
-        except ProcessLookupError:
-            pass
+        if note or not change or area:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         code = p.wait()
-        reader.join(5)
+        reader.join(1 if change else 5)  # ein im Hintergrund gestartetes Programm darf weiterlaufen und hält die Ausgabe offen
         out = b"".join(got)[:MAX_OUTPUT].decode("utf-8", "replace").strip()
         if size[0] > MAX_OUTPUT:
             note += f" Ausgabe nach {MAX_OUTPUT} Zeichen abgeschnitten."
-        if not change and "Read-only file system" in out:
+        if not change and any(x in out for x in READ_ONLY):
             note += " Das war der Lesemodus. Zum Ändern mit aendern=true aufrufen."
+        elif area and code:
+            note += (" Hier galt der Arbeitsbereich: kein Netz, schreiben nur in " + ", ".join(x.name for x in self.work_folders()) + ". Lag es daran, denselben Befehl mit "
+                     "voll=true aufrufen; der Owner wird dann gefragt.")
+        elif change and any(x in out for x in ("no new privileges", "snap-confine", "effective uid is not 0")):
+            note += " Snap-Programme und Ähnliches starten so: systemd-run --user --wait --pipe --collect <befehl>."
         return {"exit": code if not note.startswith(("Nach", "Ang")) else "abgebrochen", "ausgabe": out or "(keine Ausgabe)", **({"hinweis": note.strip()} if note else {})}
 
     # ---------- Dateien ----------
@@ -200,7 +219,7 @@ def _call(fn, *a):
 
 
 def _shell(app, a, scope):
-    return OpResult(_call(app.pc.run, a["befehl"], a.get("ordner"), bool(a.get("aendern"))), target_ref="pc")
+    return OpResult(_call(app.pc.run, a["befehl"], a.get("ordner"), bool(a.get("aendern")), bool(a.get("bereich")), a.get("minuten")), target_ref="pc")
 
 
 def _shell_describe(app, a, scope):
@@ -244,8 +263,9 @@ def register(ex) -> None:
     text = {"type": "string", "maxLength": 200_000}
     ex.register(Operation("pc.shell", {
         "type": "object", "additionalProperties": False, "required": ["befehl"], "properties": {
-            "befehl": {"type": "string", "minLength": 1, "maxLength": 8000}, "ordner": {"type": ["string", "null"], "maxLength": 1000}, "aendern": {"type": "boolean"}}},
-        _shell, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: bool(a.get("aendern")) and not _unasked(app), external=True,
+            "befehl": {"type": "string", "minLength": 1, "maxLength": 8000}, "ordner": {"type": ["string", "null"], "maxLength": 1000}, "aendern": {"type": "boolean"},
+            "bereich": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 120}}},
+        _shell, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: bool(a.get("aendern")) and not a.get("bereich") and not _unasked(app), external=True,
         describe=_shell_describe, side_effects=["Befehl auf dem PC"]))
     ex.register(Operation("pc.write", {
         "type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {

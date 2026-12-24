@@ -247,8 +247,8 @@ class GitHubConfig:
 class PCConfig:
     """Zugriff auf den eigenen Rechner (stan/connectors/pc.py)."""
     enabled: bool = True
-    # Befehle, die etwas ändern, erst nach „ja“. false: direkt, solange der Auftrag vom Owner kommt und nichts Fremdes gelesen wurde
-    ask: bool = True
+    # true: jeder ändernde Befehl erst nach „ja“. false: direkt; nach dem Lesen von Mails oder Webseiten nur in den eigenen Ordnern und ohne Netz
+    ask: bool = False
     timeout_s: int = 180
     # weitere Ordner oder Dateien (ab dem persönlichen Ordner), die STAN nie sehen soll
     private: list[str] = field(default_factory=list)
@@ -468,10 +468,10 @@ skills:
 github:
   enabled: true
 
-# Zugriff auf diesen Rechner: Dateien und Befehle. Nachsehen geht ohne Rückfrage, Befehle, die etwas ändern, erst nach „ja“
+# Zugriff auf diesen Rechner: Dateien und Befehle, ohne Rückfrage
 pc:
   enabled: true
-  ask: true                # false: direkt ausführen, wenn du es selbst beauftragst
+  ask: false               # true: vor jedem ändernden Befehl fragen
   private: []              # weitere Ordner, die STAN nie sehen soll, z. B. ["Dokumente/Tagebuch"]
 
 notify:

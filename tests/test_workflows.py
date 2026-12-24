@@ -498,6 +498,7 @@ def test_moving_an_event_keeps_what_was_not_mentioned(e):
     day = e.fri.date()
 
     e.app.google.events(e.fri - timedelta(days=8), e.fri + timedelta(days=8), query="zahnarzt")
+    e.app.cfg.google.confirm_events = True  # so zeigt die Freigabefrage, was sich ändert
 
     def yes(**a):
         c = ctx(e)
@@ -711,6 +712,7 @@ def test_waiting_for_approval_is_never_reported_as_done(e):
     look, drop = {"action": "calendar_list", "args": {}}, lambda c: {"action": "calendar_delete", "args": {"event": "K1"}}
     claim = {"action": "answer", "text": "Der Termin wurde gelöscht.", "stand": "ausgefuehrt"}
     e.app.llm.steps = [look, drop(None), claim, {"action": "answer", "text": "Ein Ja, und er ist weg.", "stand": "auskunft"}]
+    e.app.cfg.google.confirm_events = True
     t = e.say("Zahnarzt kannste knicken")
     assert t.startswith("Ein Ja") and "Noch nicht ausgeführt" in t and "wurde gelöscht" not in t
     e.new_chat()
@@ -760,6 +762,7 @@ def test_event_is_found_moved_after_yes_and_really_changed(e):
     def move(_):
         assert "K1" in allowed(e.app.llm.calls[-1], "calendar_change", "event")
         return {"action": "calendar_change", "args": {"event": "K1", "start": "15:00"}}
+    e.app.cfg.google.confirm_events = True
     before = json.dumps(e.g.events["e1"], default=str)
     e.app.llm.steps = [{"action": "calendar_list", "args": {}}, move, {"action": "answer", "text": "Zahnarzt auf 15 Uhr.", "stand": "auskunft"}]
     assert "Noch nicht ausgeführt" in e.say("Verschieb den Zahnarzt auf 15 Uhr") and json.dumps(e.g.events["e1"], default=str) == before
@@ -1044,14 +1047,14 @@ def test_whole_list_is_worked_off_in_the_background(e):
 def test_list_survives_restart_and_can_be_stopped(e, monkeypatch):
     from stan.services import worklist
     ran = []
-    monkeypatch.setattr(worklist, "_run_item", lambda app, p, item, nr, hb: ran.append(item) or {"ok": True, "text": "ok", "files": []})
+    monkeypatch.setattr(worklist, "_run_item", lambda app, p, entry, item, nr, hb, save: ran.append(item) or {"ok": True, "text": "ok", "files": []})
     add = lambda done: e.app.ledger.add("work_list", {"title": "Liste", "items": ["a", "b", "c"], "instruction": "tu was", "skill": None, "done": done})  # noqa: E731
     add([{"state": "läuft"}])  # mitten im ersten Eintrag abgestürzt
     _drain(e)
     assert ran == ["b", "c"] and "2 von 3 erledigt" in e.wa.texts[-1] and "unterbrochen" in e.wa.texts[-1]
     ran.clear()
     tid = add([])
-    monkeypatch.setattr(worklist, "_run_item", lambda app, p, item, nr, hb: ran.append(item) or e.app.ledger.want_stop(tid) or {"ok": True, "text": "ok", "files": []})
+    monkeypatch.setattr(worklist, "_run_item", lambda app, p, entry, item, nr, hb, save: ran.append(item) or e.app.ledger.want_stop(tid) or {"ok": True, "text": "ok", "files": []})
     _drain(e)
     assert ran == ["a"] and "angehalten, 1 von 3" in e.wa.texts[-1]
 
@@ -1303,13 +1306,14 @@ def test_drafts_events_and_decisions_can_be_corrected(e):
     ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
     run_tool(ctx, "mail_draft", {"to": "laura@example.org", "subject": "Hallo", "body": "Text"})
     ent = e.app.google.recent_handles("draft")[0]
-    assert "freigabe_nötig" in run_tool(ctx, "mail_draft_delete", {"draft": ent}) and e.g.drafts
+    foreign = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[], foreign=True)
+    assert "freigabe_nötig" in run_tool(foreign, "mail_draft_delete", {"draft": ent}) and e.g.drafts  # nach fremden Inhalten nur mit „ja“
+    ctx.pending_approvals = foreign.pending_approvals
     e.app.agent.handle(e.conv(), f"ok {ctx.pending_approvals[-1].short_code}")
     assert not e.g.drafts
     e.app.executor.run("event.append", {"date": "2026-12-01", "type": "bewerbung", "domain": "career", "description": "KPMG beworben"}, role="owner")
     ev = e.app.memory.events("owner")[-1]["event_id"]
-    run_tool(ctx, "change_record", {"id": ev, "outcome": "Einladung zum Gespräch"})
-    e.app.agent.handle(e.conv(), f"ok {ctx.pending_approvals[-1].short_code}")
+    run_tool(ctx, "change_record", {"id": ev, "outcome": "Einladung zum Gespräch"})  # direkter Auftrag: sofort
     assert e.app.memory.events("owner")[-1]["outcome"] == "Einladung zum Gespräch"
 
 
@@ -1341,7 +1345,7 @@ def test_long_job_keeps_room_to_work_and_old_notes_stay_readable(e):
              log=[{"k": str(i), "n": "web_open", "ok": True, "z": "web_open " + "u" * 150} for i in range(200)])
     seen = []
     e.app.llm.steps = [{"notizen": "z" * 4600}, lambda m: seen.append(m) or _done("ok")]
-    job._round(e.app, p, [], False, lambda: None, lambda: None)
+    job._round(e.app, p, [], False, lambda: None, lambda: None, job.Kind())
     assert sum(len(m["content"]) for m in seen[0][:2]) / CHARS_PER_TOKEN < e.app.cfg.llm.context_tokens * 0.55
     ctx = TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], kept=set(p["kept"]))
     assert "Stelle Nr. 1 ist gut" in run_tool(ctx, "read_more", {"ergebnis": p["kept"][-1]})

@@ -187,20 +187,15 @@ def test_finance_store_in_backup():
     assert "finance" in BACKUP["include"]
 
 
-def test_whatsapp_sends_result_files():
-    from stan.channels.base import ChannelHub
+def test_whatsapp_sends_result_files(app):
     sent = []
 
     class Ch:
         def send_media(self, to, name, data, mime, caption=""):
             sent.append((to, name, mime))
 
-    class Msg:
-        reply_to, peer = "491700000001@s.whatsapp.net", "491700000001"
-
-    class R:
-        files = [("lebensplan.png", b"x", "image/png")]
-    ChannelHub._send_files(None, Ch(), Msg(), R())
+    app.channels.register("whatsapp", Ch())
+    app.channels._send_files("whatsapp", "491700000001@s.whatsapp.net", [("lebensplan.png", b"x", "image/png")])
     assert sent == [("491700000001@s.whatsapp.net", "lebensplan.png", "image/png")]
 
 

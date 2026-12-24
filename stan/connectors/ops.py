@@ -20,13 +20,18 @@ from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResul
 from ..util import BERLIN, payload_hash
 from .google import GoogleError, build_times, fmt_when
 
-# True nur während eines Chat-Auftrags des Owners ohne fremde Inhalte: dann braucht ein NEUER Termin keine Freigabe.
-# Mailwächter, Skills und Prüfaufgaben setzen das nie – dort bleibt die Freigabe.
+# True nur während eines Auftrags, den der Owner selbst erteilt hat, solange keine fremden Inhalte gelesen wurden: dann läuft alles außer Senden
+# und Mails löschen ohne Freigabe. Mailwächter und Prüfaufgaben setzen das nie – dort bleibt die Freigabe.
 DIRECT_EVENT: ContextVar[bool] = ContextVar("stan_direct_event", default=False)
 
 
-def _create_needs_approval(app, a, scope, role):
-    return app.cfg.google.confirm_events or not DIRECT_EVENT.get()
+def _untrusted(app, a, scope, role):
+    return role != "owner" and not DIRECT_EVENT.get()
+
+
+def _event_approval(app, a, scope, role):
+    """Direkt vom Owner beauftragt und nichts Fremdes gelesen: sofort. Sonst könnte es aus einer eingeschleusten Anweisung stammen."""
+    return app.cfg.google.confirm_events or role != "owner" and not DIRECT_EVENT.get()
 
 
 STAGES = ["disconnected", "read_only", "drafts", "confirmed_writes"]
@@ -132,13 +137,7 @@ def _trash_describe(app, a, scope):
 
 def _trash(app, a, scope):
     _need(app, "confirmed_writes")
-    done, failed = [], []
-    for h in a["mails"]:
-        try:
-            _call(app.google.mail_trash, h)
-            done.append(h)
-        except OperationError as exc:
-            failed.append(f"{h}: {exc}")
+    done, failed = _call(app.google.mails_trash, a["mails"])
     if not done and failed:
         raise OperationError(failed[0])
     return OpResult({"im_papierkorb": len(done), "fehler": failed}, target_ref="gmail:trash")
@@ -285,18 +284,40 @@ def _moved(cur: dict, a: dict) -> dict | None:
     return t
 
 
-def _update_describe(app, a, scope):
+DAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+
+def _target(app, a: dict) -> tuple[dict, dict | None, dict]:
+    """(betroffener Termin, neue Zeiten, zusätzliche Felder). Mit serie=true ist es der Grundtermin: Wird der genannte Termin um zwei Tage verschoben,
+    verschiebt sich die ganze Serie um zwei Tage."""
     cur = _call(app.google.event_get, a["event"])
+    times = _moved(cur, a)
+    if not (a.get("serie") and cur["series"]):
+        return cur, times, {}
+    main, more = _call(app.google.series, cur), {}
+    if times:
+        shift = (date.fromisoformat(times["date"]) - datetime.fromisoformat(cur["start"]).astimezone(BERLIN).date()).days
+        day = datetime.fromisoformat(main["start"]).astimezone(BERLIN).date() + timedelta(days=shift)
+        if len(times.get("end") or "") == 10:  # mehrtägig: Enddatum mitschieben
+            times["end"] = (day + (date.fromisoformat(times["end"]) - date.fromisoformat(times["date"]))).isoformat()
+        times["date"] = day.isoformat()
+        if shift % 7:  # steht der Wochentag in der Regel, muss er mit
+            more["recurrence"] = [re.sub(r"BYDAY=([A-Z,]+)", lambda m: "BYDAY=" + ",".join(DAYS[(DAYS.index(d) + shift) % 7] for d in m.group(1).split(",") if d in DAYS), r)
+                                  for r in main["recurrence"]]
+    return main, times, more
+
+
+def _update_describe(app, a, scope):
+    cur, times, _ = _target(app, a)
     changes = {k: v for k, v in a.items() if k != "event"}
     new_when = ""
-    times = _moved(cur, a)
     if times:
         try:
             _, t = _event_body({"title": cur["title"], **times})
             new_when = _when_text(t)
         except ValueError as exc:
             raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
-    lines = [f"Termin {a['event']}: {cur['title']} ({cur['when']})"]
+    lines = [f"Termin {a['event']}: {cur['title']} ({cur['when']})" + (", ganze Serie" if a.get("serie") and cur["recurrence"] else "")]
     if new_when:
         lines.append(f"Neu: {new_when}")
     for k in ("title", "location", "description"):
@@ -312,15 +333,13 @@ def _event_state(app, a, scope):
 
 def _update(app, a, scope):
     _need(app, "confirmed_writes")
-    cur = _call(app.google.event_get, a["event"])
-    body: dict = {}
+    cur, times, body = _target(app, a)
     if a.get("title"):
         body["summary"] = a["title"]
     if "location" in a:
         body["location"] = a["location"]
     if "description" in a:
         body["description"] = a["description"]
-    times = _moved(cur, a)
     if times:
         try:
             b, _ = _event_body({"title": cur["title"], **times})
@@ -330,19 +349,24 @@ def _update(app, a, scope):
         body["start"], body["end"] = ({"date": None, "dateTime": None, **b[k]} for k in ("start", "end"))
     if not body:
         raise OperationError("Keine Änderung angegeben")
-    info = _call(app.google.event_patch, a["event"], body)
+    info = _call(app.google.event_patch, cur["handle"], body)
     return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]}, target_ref=f"gcal:{a['event']}")
 
 
 def _delete_describe(app, a, scope):
-    cur = _call(app.google.event_get, a["event"])
-    return f"Termin löschen: {cur['title']} ({cur['when']})", f"Löschen: {cur['title']}\nWann: {cur['when']}"
+    cur, whole = _call(app.google.event_get, a["event"]), ""
+    if a.get("serie") and cur["series"]:
+        whole = ", ganze Serie"
+    return f"Termin löschen: {cur['title']} ({cur['when']}{whole})", f"Löschen: {cur['title']}\nWann: {cur['when']}{whole}"
 
 
 def _delete(app, a, scope):
     _need(app, "confirmed_writes")
-    _call(app.google.event_delete, a["event"])
-    return OpResult({"gelöscht": a["event"]}, target_ref=f"gcal:{a['event']}")
+    cur = _call(app.google.event_get, a["event"])
+    gone = _call(app.google.series, cur) if a.get("serie") else cur
+    _call(app.google.event_delete, gone["handle"])
+    return OpResult({"gelöscht": a["event"], "titel": cur["title"], "wann": cur["when"], **({"umfang": "ganze Serie"} if gone is not cur else
+                                                                                            {"umfang": "nur dieser eine Termin der Serie"} if cur["series"] else {})}, target_ref=f"gcal:{a['event']}")
 
 
 # ---------------- Websuche ----------------
@@ -398,7 +422,7 @@ def register(ex) -> None:
         target_state=_send_state, side_effects=["externe E-Mail"]))
     ex.register(Operation("mail.draft_delete", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
-        _draft_delete, roles={"owner", "runtime"}, approval="always", external=True, describe=_draft_delete_describe,
+        _draft_delete, roles={"owner", "runtime"}, approval=_untrusted, external=True, describe=_draft_delete_describe,
         side_effects=["Gmail-Entwurf löschen"]))
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
@@ -422,16 +446,16 @@ def register(ex) -> None:
         "repeat": {"enum": list(REPEAT_DE)}, "repeat_until": DATE}
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
-                          _create, roles={"owner", "runtime", "system"}, approval=_create_needs_approval, external=True,
+                          _create, roles={"owner", "runtime", "system"}, approval=_event_approval, external=True,
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: v for k, v in ev.items()
-                                                                                         if k not in ("repeat", "repeat_until", "reminder_min")}}},
-                          _update, roles={"owner", "runtime"}, approval="always", external=True,
+                                                                                         if k not in ("repeat", "repeat_until", "reminder_min")}, "serie": {"type": "boolean"}}},
+                          _update, roles={"owner", "runtime"}, approval=_event_approval, external=True,
                           describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
     ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],
-                                              "properties": {"event": HANDLE}},
-                          _delete, roles={"owner", "runtime"}, approval="always", external=True,
+                                              "properties": {"event": HANDLE, "serie": {"type": "boolean"}}},
+                          _delete, roles={"owner", "runtime"}, approval=_event_approval, external=True,
                           describe=_delete_describe, target_state=_event_state, side_effects=["Google-Kalender löschen"]))
     ex.register(Operation("web.search", {"type": "object", "additionalProperties": False, "required": ["query"],
                                          "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 300},

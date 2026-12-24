@@ -22,6 +22,7 @@ from datetime import datetime
 import jsonschema
 
 from ..agent.numbers import unsupported
+from ..llm.client import LLMBusy, LLMUnavailable
 from ..util import BERLIN, atomic_write_text, clip, iso
 
 log = logging.getLogger("stan.skills")
@@ -282,8 +283,9 @@ def _resolve_input(app, scope: str, text: str, documents: list[str], limit: int)
 
 
 def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] | None = None,
-              conv=None, heartbeat=None) -> dict:
-    """Skill Schritt für Schritt ausführen. Liefert Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern."""
+              conv=None, heartbeat=None, state: dict | None = None, save=None) -> dict:
+    """Skill Schritt für Schritt ausführen. Liefert Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern.
+    state + save: Stand nach jedem Schritt festhalten. Mit demselben state geht es nach einem Neustart oder belegtem Modell dort weiter."""
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.skills
@@ -294,8 +296,13 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
         raise SkillError(f"{name} ist eine Anleitung, kein Ablauf")
     n_ctx = app.cfg.llm.context_tokens
     ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False)
-    values: dict[str, str] = {"eingabe": _resolve_input(app, scope, user_input, documents or [], cfg.doc_chars)}
-    outputs: list[dict] = []
+    st_, save = state if state is not None else {}, save or (lambda: None)
+    if "eingabe" not in st_:
+        st_.update(eingabe=_resolve_input(app, scope, user_input, documents or [], cfg.doc_chars), outputs=[], actions=[], approvals=[], zweifel=[], laeuft=0)
+        save()
+    outputs: list[dict] = st_["outputs"]
+    values: dict[str, str] = {"eingabe": st_["eingabe"], **{f"schritt{o['n']}": o["text"] for o in outputs}}
+    ctx.actions, ctx.foreign = [*st_["actions"]], "<seite " in st_["eingabe"]
     now = datetime.now(BERLIN)
     system = SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {now.day}. {MONTHS[now.month - 1]} {now.year}"
     from ..agent.broker import facts_block
@@ -303,9 +310,14 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     if facts:  # Vorlieben und Korrekturen gelten auch hier
         system += f"\n\n{facts}\nBeachte davon, was diesen Schritt betrifft."
     error = None
-    doubt: list[str] = []
+    doubt: list[str] = st_["zweifel"]
     n = len(sk["steps"])
     for i, st in enumerate(sk["steps"], 1):
+        if i <= len(outputs):
+            continue
+        if st_["laeuft"] == i:  # mitten in einem Werkzeugschritt neu gestartet: Ein zweiter Versuch könnte etwas doppelt anlegen
+            error = f"Schritt {i} ({st['title']}): durch einen Neustart unterbrochen. Sieh nach, ob das Ergebnis schon da ist"
+            break
         uses = st.get("uses") or (["eingabe"] + ([f"schritt{i - 1}"] if i > 1 else []))
         # Budget: Slot minus Antwort und Gerüst, gleichmäßig auf die genannten Daten verteilt
         budget_chars = max(3000, (n_ctx - cfg.step_tokens - 1200) * 3 - len(facts))
@@ -351,6 +363,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                         args[k] = _doc_ids(app, scope, ref, values)
                     else:
                         args[k] = values.get(ref, "")
+                st_["laeuft"] = i
+                save()
                 out = run_tool(ctx, st["tool"], args)
                 try:
                     parsed = json.loads(out) if out.startswith("{") else {}
@@ -373,12 +387,20 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                     doubt += [x for x in unsupported(out, seen, long_ints=True) if x not in doubt]
                 if not out:
                     raise SkillError("leere Antwort des Modells")
+        except (LLMBusy, LLMUnavailable) as exc:
+            if state is not None:
+                raise  # später genau hier weiter
+            error = f"Schritt {i} ({st['title']}): {exc}"
+            break
         except Exception as exc:
             error = f"Schritt {i} ({st['title']}): {exc}"
             log.warning("Skill %s: %s", name, error)
             break
         values[f"schritt{i}"] = out
         outputs.append({"n": i, "title": st["title"], "tool": st.get("tool"), "text": out})
+        st_.update(laeuft=0, actions=[{k: v for k, v in a.items() if isinstance(v, (str, int, float, bool))} for a in ctx.actions or []],
+                   approvals=list(dict.fromkeys([*st_["approvals"], *(a.approval_id for a in ctx.pending_approvals or [])])))
+        save()
         if heartbeat:
             heartbeat()
     text_steps = [o for o in outputs if not o["tool"]]
@@ -386,8 +408,20 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     final = "\n\n".join(o["text"] for o in shown) if shown else text_steps[-1]["text"] if text_steps else ""
     doc_id = _archive(app, scope, sk, user_input, outputs, error)
     return {"skill": name, "title": sk["title"], "final": final, "outputs": outputs, "error": error,
-            "files": ctx.files or [], "actions": ctx.actions or [], "approvals": ctx.pending_approvals or [], "document_id": doc_id,
+            "files": _made(app, scope, outputs, ctx.files or []), "actions": ctx.actions or [], "document_id": doc_id,
+            "approvals": [a for i in dict.fromkeys([*st_["approvals"], *(a.approval_id for a in ctx.pending_approvals or [])]) if (a := app.approvals.get(i)) and a.decision == "pending"],
             "steps_total": n, "doubt": doubt}
+
+
+def _made(app, scope: str, outputs: list[dict], files: list) -> list:
+    """Erstellte Dateien, auch die aus der Zeit vor einem Neustart."""
+    from ..documents.make import mime_of
+    out = {f[0]: f for f in files}
+    for o in outputs:
+        if o["tool"] == "create_file" and (m := re.search(r'"document_id":\s*"(D\d+)"', o["text"])):
+            name, data = app.documents.original(scope, m.group(1))
+            out.setdefault(name, (name, data, mime_of(name)))
+    return list(out.values())
 
 
 def _archive(app, scope: str, sk: dict, user_input: str, outputs: list[dict], error: str | None) -> str | None:

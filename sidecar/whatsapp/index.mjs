@@ -20,7 +20,7 @@ import makeWASocket, {
 } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
-import { OutboundCache, classify, isSelfChat as isSelfChatFor, jidToPhone, quotedOf, selfIdsOf, textOf, unwrap } from "./lib.mjs";
+import { OutboundCache, Relay, classify, isSelfChat as isSelfChatFor, jidToPhone, quotedOf, selfIdsOf, textOf, unwrap } from "./lib.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.STAN_WA_PORT || 8790);
@@ -41,9 +41,26 @@ let state = "starting";
 let lastQr = null;
 let retry = 0;
 let connectedAt = 0;
+// Wann der Sidecar zuletzt online war und alles an STAN übergeben hatte: Ab da wird nach einem Neustart nachgeholt (höchstens 3 Tage)
+const LAST_FILE = path.join(AUTH_DIR, "..", "whatsapp-last.json");
+let since = null;
+let sent = [];
+try {
+  const last = JSON.parse(fs.readFileSync(LAST_FILE, "utf8"));
+  since = Math.max(last.ts, Date.now() - 3 * 86_400_000) - 60_000;
+  sent = last.sent || [];
+} catch {}
+const outbound = new OutboundCache(undefined, sent); // eigene gesendete message-ids (Echo-Schutz im Self-Chat), auch nach einem Neustart
+let lastTs = since || 0;
+function remember(ts) {
+  lastTs = ts;
+  const tmp = `${LAST_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ ts, sent: [...outbound.map].slice(-500) }), { mode: 0o600 });
+  fs.renameSync(tmp, LAST_FILE);
+}
+const sentKeys = new Map(); // Kennung einer Sendung -> message-id (Wiederholung erkennen)
 const seen = new Map(); // message-id -> ts (Dedupe bei Reconnect)
 const SELF_PREFIX = process.env.STAN_WA_SELF_PREFIX ?? "STAN: ";
-const outbound = new OutboundCache(); // eigene gesendete message-ids (Echo-Schutz im Self-Chat)
 const selfIds = () => selfIdsOf(sock?.user);
 const isSelfChat = (remote, alt) => isSelfChatFor(selfIds(), remote, alt);
 async function resolvePhone(candidates) {
@@ -67,7 +84,7 @@ function extFor(mime) {
   const map = {
     "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
     "audio/ogg; codecs=opus": ".ogg", "audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
-    "text/csv": ".csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "video/mp4": ".mp4", "text/csv": ".csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
   };
   return map[mime] || "";
@@ -79,12 +96,21 @@ async function forward(payload) {
       method: "POST",
       headers: { "content-type": "application/json", "x-stan-token": TOKEN },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(120_000),
     });
     if (!res.ok) logger.warn({ status: res.status }, "STAN hat Nachricht abgelehnt");
+    return res.ok || (res.status >= 400 && res.status < 500 && res.status !== 401); // 401/5xx: STAN ist noch nicht so weit
   } catch (err) {
-    logger.error({ err: String(err) }, "STAN nicht erreichbar");
+    logger.warn({ err: String(err) }, "STAN nicht erreichbar, neuer Versuch folgt");
+    return false;
   }
 }
+const relay = new Relay(forward);
+setInterval(() => {
+  if (state !== "open" || relay.queue.length) return;
+  since = null; // das Nachholen ist durch
+  remember(Date.now());
+}, 60_000).unref();
 
 async function onMessage(msg, upsertType) {
   if (!msg?.message) return;
@@ -92,7 +118,7 @@ async function onMessage(msg, upsertType) {
   const remote = msg.key?.remoteJid || "";
   const m0 = unwrap(msg.message);
   const ts = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) * 1000;
-  const c = classify({ key: msg.key, text: textOf(m0), upsertType, timestampMs: ts, connectedAt, me: selfIds(),
+  const c = classify({ key: msg.key, text: textOf(m0), upsertType, timestampMs: ts, connectedAt, since, me: selfIds(),
                        outbound, selfPrefix: SELF_PREFIX });
   if (!c) return;
   const { selfChat, isGroup } = c;
@@ -109,7 +135,7 @@ async function onMessage(msg, upsertType) {
   const m = m0;
   const text = textOf(m);
   let media = null;
-  const mediaMsg = m.documentMessage || m.imageMessage || m.audioMessage;
+  const mediaMsg = m.documentMessage || m.imageMessage || m.audioMessage || m.videoMessage;
   if (mediaMsg) {
     const size = Number(mediaMsg.fileLength || 0);
     if (size && size > MAX_MEDIA) {
@@ -117,21 +143,24 @@ async function onMessage(msg, upsertType) {
     } else {
       try {
         const buf = await downloadMediaMessage(msg, "buffer", {}, { logger, reuploadRequest: sock.updateMediaMessage });
-        if (buf.length <= MAX_MEDIA) {
+        if (buf.length > MAX_MEDIA) {
+          media = { filename: mediaMsg.fileName || "datei", too_large: true };
+        } else {
           const mime = mediaMsg.mimetype || "";
-          const fallback = (m.audioMessage ? "sprachnachricht" : m.imageMessage ? "bild" : "datei") + extFor(mime);
+          const fallback = (m.audioMessage ? "sprachnachricht" : m.imageMessage ? "bild" : m.videoMessage ? "video" : "datei") + extFor(mime);
           media = { filename: mediaMsg.fileName || fallback, mimetype: mime, data_b64: buf.toString("base64"),
                     voice: Boolean(m.audioMessage?.ptt), image: Boolean(m.imageMessage) };
         }
       } catch (err) {
         logger.warn({ err: String(err) }, "Medien-Download fehlgeschlagen");
+        media = { filename: mediaMsg.fileName || "Der Anhang", failed: true };
       }
     }
   }
   if (!text && !media) return;
   // Lesebestätigung nur außerhalb des Self-Chats (wie OpenClaw)
   if (!selfChat && !isGroup && id) sock.readMessages([msg.key]).catch(() => {});
-  await forward({
+  relay.push({
     message_id: id, from, reply_jid: remote, chat_id: remote, is_group: isGroup, self_chat: selfChat,
     push_name: msg.pushName || null, text, media, quoted: quotedOf(m),
   });
@@ -200,9 +229,15 @@ function isSelfTarget(jid) {
   return isSelfChat(jid, null);
 }
 
-async function sendTracked(jid, content) {
+async function sendTracked(jid, content, key) {
+  if (key && sentKeys.has(key)) return { key: { id: sentKeys.get(key) } }; // kam schon an, nur die Bestätigung nicht
   const r = await sock.sendMessage(jid, content);
   outbound.remember(r?.key?.id);
+  if (lastTs) remember(lastTs);
+  if (key) {
+    sentKeys.set(key, r?.key?.id || null);
+    if (sentKeys.size > 2000) for (const k of [...sentKeys.keys()].slice(0, 500)) sentKeys.delete(k);
+  }
   return r;
 }
 
@@ -212,7 +247,7 @@ function readBody(req) {
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
-      if (size > 24 * 1024 * 1024) {
+      if (size > 1.4 * MAX_MEDIA + 1024 * 1024) { // base64 braucht ein Drittel mehr
         reject(new Error("zu groß"));
         req.destroy();
       } else chunks.push(c);
@@ -245,7 +280,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.text) return send(400, { error: "text fehlt" });
       const jid = toJid(body.to);
       const text = isSelfTarget(jid) && SELF_PREFIX ? SELF_PREFIX + String(body.text) : String(body.text);
-      const r = await sendTracked(jid, { text });
+      const r = await sendTracked(jid, { text }, body.key);
       return send(200, { ok: true, id: r?.key?.id || null });
     }
     if (req.method === "POST" && req.url === "/send_voice") {
@@ -267,7 +302,7 @@ const server = http.createServer(async (req, res) => {
       const content = String(body.mimetype).startsWith("image/")
         ? { image: buf, mimetype: body.mimetype, caption: cap }
         : { document: buf, mimetype: body.mimetype, fileName: body.filename || "datei", caption: cap };
-      const r = await sendTracked(jid, content);
+      const r = await sendTracked(jid, content, body.key);
       return send(200, { ok: true, id: r?.key?.id || null });
     }
     if (req.method === "GET" && req.url === "/self") return send(200, { state, ...selfIds() });

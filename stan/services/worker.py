@@ -15,8 +15,8 @@ from datetime import datetime
 
 from ..llm.client import LLMBusy, LLMError, LLMUnavailable
 from ..ops.approvals import UNATTENDED
-from ..ops.ledger import KINDS, LeaseLost
-from ..util import BERLIN, iso
+from ..ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL, LeaseLost
+from ..util import BERLIN, clip, iso
 
 log = logging.getLogger("stan.worker")
 IGNORE_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".swp", "~")
@@ -36,9 +36,11 @@ class Worker:
         self._thread: threading.Thread | None = None
         self._timer: threading.Thread | None = None
         self._inbox_state: dict[str, tuple[int, float, int]] = {}
+        self._last_round: str | None = None  # Aufgabe, die gerade eine Runde hatte: Danach sind erst die anderen dran
         self.owner = f"worker-{id(self):x}"
 
     def start(self) -> None:
+        self.app.ledger.release_all()  # was beim letzten Mal mittendrin war, geht sofort weiter
         self._thread = threading.Thread(target=self._run, args=(self.jobs,), name="stan-worker", daemon=True)
         self._thread.start()
         # eigener Faden: Erinnerungen und Mailabruf warten nicht, bis ein minutenlanger Ablauf fertig ist
@@ -68,9 +70,11 @@ class Worker:
     def timers(self) -> None:
         """Alles mit Uhrzeit: Zeitplan, Erinnerungen, Eingangsordner, Mail- und Kalenderabruf."""
         app = self.app
+        app.channels.flush()  # was vorhin nicht zugestellt werden konnte
         self.schedule()
         if app.stop.active():
             return
+        self.watch()
         try:
             app.reminders.deliver()
         except Exception as exc:
@@ -82,6 +86,8 @@ class Worker:
         """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
         app = self.app
         app.outbox.process()
+        if app.stop.active():
+            return
         if not getattr(self, "_revived", False):
             self._revived = True
             app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
@@ -95,7 +101,10 @@ class Worker:
             return
         if getattr(app.__dict__.get("vision"), "busy", 0):
             return  # Bildanalyse läuft: CPU nicht zusätzlich mit Hintergrund-LLM-Jobs belasten
-        got = app.ledger.acquire(self.owner, kinds=KINDS, lease_s=1800)
+        # Ohne Modell nur, was ohne auskommt: Alles andere würde nur Fehlversuche sammeln
+        kinds = KINDS if app.llm.health().get("ok") else WITHOUT_MODEL
+        got = app.ledger.acquire(self.owner, kinds=kinds, lease_s=1800, after=self._last_round)
+        self._last_round = got[0].task_id if got and got[0].kind in ROUNDS else None
         if got:
             token = UNATTENDED.set(True)  # Freigaben aus dem Hintergrund gelten länger
             try:
@@ -118,7 +127,7 @@ class Worker:
         app = self.app
         try:
             if app.stop.active():
-                app.ledger.finish(lease, "ready", error="STOP aktiv")
+                app.ledger.finish(lease, "ready", error="STOP aktiv", uncounted=True)
                 return
             if task.kind == "compile_document":
                 ok, why = app.resources.admit_heavy()
@@ -178,12 +187,11 @@ class Worker:
                 # zwischen zwei Einträgen kommen auch andere Aufgaben an die Reihe
                 app.ledger.finish(lease, "ready" if more else "done", uncounted=more)
             elif task.kind == "check_run":
-                from .checks import execute
-                msg = execute(app, task.payload["check_id"], manual=bool(task.payload.get("manual")),
-                              heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
-                app.ledger.finish(lease, "done", result={"notified": bool(msg)})
+                from .checks import step
+                more, msg, files = step(app, task.payload, lambda: app.ledger.heartbeat(lease, 1800), lambda: app.ledger.save_payload(lease, task.payload))
+                app.ledger.finish(lease, "ready" if more else "done", result=None if more else {"notified": bool(msg)}, uncounted=more)
                 if msg:
-                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders",
+                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders", files=files,
                                               remember=not _known_conv(app, task.payload["check_id"]))
             elif task.kind == "weekly_plan":
                 from .weekly import build_week
@@ -218,23 +226,38 @@ class Worker:
             # nur belegt: ohne Fehlversuch-Grenze später erneut, nie „blockiert“
             app.ledger.finish(lease, "retry_wait", error="wartet, bis das Modell frei ist", retry_after_s=180, uncounted=True)
         except (LLMUnavailable, LLMError) as exc:
-            status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
-            app.ledger.finish(lease, status, error=str(exc), retry_after_s=120 * task.attempts)
+            if app.stop.active() or not app.llm.health().get("ok"):  # angehalten oder Modell weg: nicht die Schuld der Aufgabe
+                app.ledger.finish(lease, "retry_wait", error=str(exc), retry_after_s=60, uncounted=True)
+            else:
+                self.failed(task, lease, str(exc), 120)
         except Exception as exc:
             log.exception("Task %s fehlgeschlagen", task.task_id)
-            status = "blocked" if task.attempts >= task.max_attempts else "retry_wait"
-            app.ledger.finish(lease, status, error=f"{type(exc).__name__}: {exc}", retry_after_s=60 * task.attempts)
+            self.failed(task, lease, f"{type(exc).__name__}: {exc}", 60)
+
+    def failed(self, task, lease, error: str, wait_s: int) -> None:
+        """Noch einmal versuchen oder hängen lassen. Was der Owner selbst beauftragt hat, verschwindet dabei nie wortlos."""
+        app = self.app
+        final = task.attempts >= task.max_attempts
+        app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
+        names = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten"}
+        if final and task.kind in names and task.scope == "owner":
+            p = task.payload
+            what = p.get("title") or p.get("goal") or p.get("topic") or p.get("name") or p.get("document_id") or ""
+            notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
+            again = "Ich versuche es in ein paar Stunden von selbst noch einmal." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll."
+            app.channels.notify_owner(f"{names[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}")
 
     def run_skill(self, task, lease) -> None:
-        """Skill-Lauf: Schritte nacheinander, Lease-Heartbeat je Schritt, Ergebnis an Owner und in den Chatverlauf.
-        Kein automatischer Neustart (max_attempts=1): sonst entstünden doppelte Mailentwürfe."""
+        """Skill-Lauf: Schritte nacheinander, Ergebnis an Owner und in den Chatverlauf. Der Stand liegt nach jedem Schritt in der Aufgabe,
+        nach einem Neustart geht es dort weiter; ein angefangener Werkzeugschritt wird nicht wiederholt."""
         from .skills import SkillError, report, run_skill
         app = self.app
         p = task.payload
         conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
         try:
             res = run_skill(app, task.scope, p["name"], p.get("input", ""), p.get("documents"), conv=conv,
-                            heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
+                            heartbeat=lambda: app.ledger.heartbeat(lease, 1800),
+                            state=p.setdefault("run", {}), save=lambda: app.ledger.save_payload(lease, p))
         except SkillError as exc:
             app.ledger.finish(lease, "done", result={"error": str(exc)})
             if task.scope == "owner":
@@ -271,6 +294,41 @@ class Worker:
         if due(app, "slot_save", app.cfg.llm.slot_save_minutes):
             from ..llm.warm import save_all
             save_all(app, wait_s=1)
+
+    # ---------------- Ausfälle ----------------
+    OUTAGE_MIN = 10
+
+    def watch(self) -> None:
+        """Merken, wenn etwas dauerhaft ausfällt, und es einmal sagen. Sonst fällt es erst auf, wenn wochenlang keine Mail mehr geprüft wurde."""
+        from .mailwatch import due
+        app = self.app
+        if not due(app, "watch", 1):
+            return
+        down = {}
+        if not app.llm.health().get("ok"):
+            down["modell"] = "Das Sprachmodell ist nicht erreichbar. Auf dem PC hilft meist: systemctl --user restart stan-llm"
+        wa = app.channels.get("whatsapp")
+        if wa and hasattr(wa, "connected") and not wa.connected():
+            down["whatsapp"] = "WhatsApp ist nicht verbunden. Was ich dir schicken wollte, reiche ich nach. Bleibt es dabei, in der Web-Oberfläche neu koppeln."
+        if app.cfg.google.enabled and getattr(app.google, "expired", False):
+            down["google"] = ("Die Google-Anmeldung ist abgelaufen, ich sehe gerade weder Mails noch Kalender. Bitte auf dem PC einmal ausführen: ~/.local/share/stan/venv/bin/stan "
+                              "google login\nPassiert das jede Woche, steht die App in der Google Cloud Console noch auf „Testen“; dort auf „In Produktion“ stellen.")
+        now = datetime.now(BERLIN)
+        for key in ("modell", "whatsapp", "google"):
+            row = app.db.one("SELECT value FROM meta WHERE key=?", (f"ausfall:{key}",))
+            if key not in down:
+                if row:
+                    with app.db.tx() as c:
+                        c.execute("DELETE FROM meta WHERE key=?", (f"ausfall:{key}",))
+                continue
+            since, _, told = (row["value"] if row else now.isoformat()).partition("|")
+            tell = not told and (now - datetime.fromisoformat(since)).total_seconds() >= (0 if key == "google" else self.OUTAGE_MIN * 60)
+            if not row or tell:
+                with app.db.tx() as c:
+                    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"ausfall:{key}", since + ("|gemeldet" if tell else "")))
+            if tell:
+                log.warning("Ausfall: %s", down[key])
+                app.channels.notify_owner(down[key], push={"modell": "STAN: Sprachmodell aus", "whatsapp": "STAN: WhatsApp getrennt", "google": "STAN: Google-Anmeldung abgelaufen"}[key])
 
     # ---------------- Connectoren (je eigener Takt, Fehler bleiben lokal) ----------------
     def connectors(self) -> None:

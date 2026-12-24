@@ -101,28 +101,27 @@ def recent_talk(app, limit: int = 30, chars: int = 6000) -> list[tuple[str, str]
 def overview(app) -> str:
     """Die Grundlage liegt immer schon auf dem Tisch: Ohne sie rät ein Modell, statt nachzusehen."""
     from datetime import date, timedelta
-    from ..agent.tools import TOOLS as ALL, TurnContext, run_tool
-    from .checks import available_tools
+    from ..agent.tools import TurnContext, run_tool, tools_for
     ctx = TurnContext(app, None, "owner", "runtime", 1800, touched_docs=[], can_continue=False)
     today = date.today()
     asks = {"calendar_list": {"from": today.isoformat(), "to": (today + timedelta(days=14)).isoformat()},
             "mail_search": {"query": "in:inbox newer_than:14d", "max": 12}, "list_reminders": {}}
-    names = [n for n in asks if n in available_tools(app) and n in ALL]
+    names = [t.name for t in tools_for(app, "owner") if t.name in asks]
     return "\n\n".join(f"<{n}>\n{run_tool(ctx, n, asks[n])}\n</{n}>" for n in names)
 
 
 def think(app, heartbeat=None) -> str | None:
     """Ein Durchgang. Gibt die Nachricht an den Owner zurück oder None."""
     from ..agent.numbers import unsupported
-    from .checks import run_check
+    from .checks import look
     lines = recent_talk(app)
     talk = "\n".join(f"{who}: {text}" for who, text in lines)
     base = overview(app)
     row = app.db.one("SELECT value FROM meta WHERE key='ahead_last'")
     last = json.loads(row["value"]) if row else {}
-    res = run_check(app, {"title": "Mitdenken", "instruction": TASK, "last_ts": last.get("ts"), "last_result": last.get("text")},
-                    heartbeat=heartbeat, guide=f"{base}\n\n<gespraech>\n{talk}\n</gespraech>", tools=TOOLS, quotes=True,
-                    evidence="\n".join([base, *(text for who, text in lines if who == "Owner")]))
+    res = look(app, {"title": "Mitdenken", "instruction": TASK, "last_ts": last.get("ts"), "last_result": last.get("text")}, TOOLS,
+               heartbeat=heartbeat, guide=f"{base}\n\n<gespraech>\n{talk}\n</gespraech>",
+               evidence="\n".join([base, *(text for who, text in lines if who == "Owner")]))
     if res["error"] or not res["relevant"] or not res["text"]:
         return None
     if len(res["quotes"]) < 2:  # verbinden heißt: mindestens zwei echte Fundstellen

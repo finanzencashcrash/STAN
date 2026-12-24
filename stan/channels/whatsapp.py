@@ -8,7 +8,7 @@ import re
 
 import httpx
 
-from .base import Inbound
+from .base import Inbound, Unsendable
 
 log = logging.getLogger("stan.whatsapp")
 CHUNK = 3500
@@ -38,6 +38,8 @@ def split_message(text: str, size: int = CHUNK) -> list[str]:
 
 
 class WhatsAppChannel:
+    keyed = True  # der Sidecar erkennt eine Wiederholung an ihrer Kennung und schickt nichts doppelt
+
     def __init__(self, app):
         self.app = app
         self.cfg = app.cfg.whatsapp
@@ -46,12 +48,19 @@ class WhatsAppChannel:
         self._self_phone: str | None = None
 
     def self_phone(self) -> str | None:
-        """Eigene Nummer des gekoppelten WhatsApp-Kontos (für den Self-Chat)."""
+        """Eigene Nummer des gekoppelten WhatsApp-Kontos (für den Self-Chat). Gemerkt, damit Meldungen auch bei getrennter Verbindung ein Ziel haben."""
         if self._self_phone is None:
+            db = self.app.db
             try:
                 self._self_phone = self._http.get("/self", timeout=3).json().get("phone") or None
             except Exception:
-                return None
+                pass
+            if self._self_phone:
+                with db.tx() as c:
+                    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('wa_self', ?)", (self._self_phone,))
+            else:
+                row = db.one("SELECT value FROM meta WHERE key='wa_self'")
+                return row["value"] if row else None
         return self._self_phone
 
     def owner_target(self) -> str | None:
@@ -65,29 +74,32 @@ class WhatsAppChannel:
         except Exception:
             return "Sidecar nicht erreichbar"
 
+    def connected(self) -> bool:
+        return self.status() == "open"
+
     def qr(self) -> dict:
         return self._http.get("/qr", timeout=5).json()
 
-    def send_text(self, to: str, text: str) -> None:
-        for part in split_message(to_whatsapp(text)):
-            try:
-                r = self._http.post("/send", json={"to": to, "text": part})
-            except httpx.TimeoutException as exc:
-                raise TimeoutError("Sidecar-Timeout beim Senden – Zustellung unklar") from exc
-            if r.status_code >= 400:
-                raise RuntimeError(f"Senden fehlgeschlagen: {r.text[:200]}")
+    def _post(self, path: str, body: dict, key: str | None, timeout: float) -> None:
+        try:
+            r = self._http.post(path, json={**body, **({"key": key} if key else {})}, timeout=timeout)
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("Sidecar-Timeout beim Senden – Zustellung unklar") from exc
+        if r.status_code in (400, 413):
+            raise Unsendable(r.text[:200])
+        if r.status_code >= 400:
+            raise RuntimeError(f"Senden fehlgeschlagen: {r.text[:200]}")
+
+    def send_text(self, to: str, text: str, key: str | None = None) -> None:
+        for n, part in enumerate(split_message(to_whatsapp(text))):
+            self._post("/send", {"to": to, "text": part}, key and f"{key}-{n}", 30)
 
     def send_voice(self, to: str, ogg: bytes) -> None:
-        r = self._http.post("/send_voice", json={"to": to, "ogg_b64": base64.b64encode(ogg).decode()}, timeout=60)
-        if r.status_code >= 400:
-            raise RuntimeError(f"Sprachnachricht fehlgeschlagen: {r.text[:200]}")
+        self._post("/send_voice", {"to": to, "ogg_b64": base64.b64encode(ogg).decode()}, None, 60)
 
-    def send_media(self, to: str, filename: str, data: bytes, mime: str, caption: str = "") -> None:
+    def send_media(self, to: str, filename: str, data: bytes, mime: str, caption: str = "", key: str | None = None) -> None:
         """Bild (inline) oder Dokument (PDF) senden."""
-        r = self._http.post("/send_media", json={"to": to, "b64": base64.b64encode(data).decode(), "mimetype": mime,
-                                                  "filename": filename, "caption": caption}, timeout=60)
-        if r.status_code >= 400:
-            raise RuntimeError(f"Datei senden fehlgeschlagen: {r.text[:200]}")
+        self._post("/send_media", {"to": to, "b64": base64.b64encode(data).decode(), "mimetype": mime, "filename": filename, "caption": caption}, key, 180)
 
     def progress(self, to: str, text: str) -> None:
         """Zwischenmeldung bei langen Turns; danach wieder „schreibt …“."""
@@ -103,14 +115,26 @@ class WhatsAppChannel:
         except Exception:
             pass
 
+    def replier(self, to: str):
+        def reply(text: str) -> None:
+            self.typing(to, False)
+            self.send_text(to, text)
+        return reply
+
     def handle_inbound(self, payload: dict) -> bool:
         """Vom Sidecar gemeldete Nachricht verarbeiten (Aufruf aus dem Web-Endpoint)."""
-        attachments = []
+        attachments, problem = [], None
         media = payload.get("media") or {}
+        name = media.get("filename") or "datei"
+        too_large = f"„{name}“ ist zu groß für WhatsApp (über {self.cfg.max_media_mb} MB). Leg die Datei auf dem PC ab und sag mir, wo sie liegt."
         if media.get("data_b64"):
             data = base64.b64decode(media["data_b64"])
             if len(data) <= self.cfg.max_media_mb * 1024 * 1024:
-                attachments.append((media.get("filename") or "datei", data))
+                attachments.append((name, data))
+            else:
+                problem = too_large
+        elif media:
+            problem = too_large if media.get("too_large") else f"„{name}“ ließ sich von WhatsApp nicht abrufen. Bitte noch einmal schicken."
         peer = "".join(ch for ch in str(payload.get("from", "")) if ch.isdigit())
         quoted = payload.get("quoted") or {}
         is_group = bool(payload.get("is_group"))
@@ -120,13 +144,8 @@ class WhatsAppChannel:
                       group_id=payload.get("chat_id") if is_group else None,
                       quoted=(quoted.get("text") or None) if isinstance(quoted, dict) else None,
                       self_chat=bool(payload.get("self_chat")) and not is_group,
-                      voice=bool(media.get("voice")) and bool(attachments), reply_to=reply_to)
-
-        def reply(text: str) -> None:
-            self.typing(reply_to, False)
-            self.send_text(reply_to, text)
-
-        accepted = self.app.channels.submit(msg, reply)
+                      voice=bool(media.get("voice")) and bool(attachments), reply_to=reply_to, problem=problem)
+        accepted = self.app.channels.submit(msg, self.replier(reply_to))
         if accepted:
             self.typing(reply_to, True)
         return accepted

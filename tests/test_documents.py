@@ -160,8 +160,6 @@ def test_t19_table_edit_snapshot_delta_new_version(app):
     r = app.executor.run("table.edit", args, role="runtime")
     assert r.status == "approval_required"
     assert "B5: 2.3 -> 2.0" in r.approval.preview
-    # auch Owner braucht für persönliche Tabellen eine explizite Delta-Bestätigung
-    assert app.executor.run("table.edit", args, role="owner").status == "approval_required"
     app.approvals.decide(r.approval.approval_id, approve=True, actor_id="o", channel="web_session")
     r2 = app.executor.run("table.edit", args, role="runtime", approval_id=r.approval.approval_id)
     assert r2.ok, r2.message

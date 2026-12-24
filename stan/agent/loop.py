@@ -32,7 +32,7 @@ from ..util import canonical_json, clip, compact_ids, truncate_tokens
 from . import broker
 from .numbers import FORMAL_HINT, formal, unsupported
 from .router import Route, route
-from .tools import TOOLS, TurnContext, run_tool, tools_for
+from .tools import TOOLS, TurnContext, direct, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
 QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
@@ -43,6 +43,8 @@ CONFIRM_YES = re.compile(r"^\s*(?i:ja|jo|ok|okay|passt|freigeben|genau|bestätig
 CONFIRM_NO = re.compile(r"^\s*(nein|nee|ne|nö|doch nicht|abbrechen|ablehnen|lass es|stopp?)[\s.!]*$", re.I)
 OK_CODE = re.compile(r"^\s*(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$", re.I)
 SHORT_NO = re.compile(r"^\s*(nein|ne|nö|ablehnen|lass es|stopp?)\W*$", re.I)
+
+ALL_AT_ONCE = "gilt für alle"
 
 HELP = """STAN-Befehle:
 • kurz: / schnell: / detail: – Antwortlänge
@@ -75,6 +77,14 @@ class Reply:
     handed_over: bool = False  # arbeitet im Hintergrund weiter
 
 
+@dataclass
+class Live:
+    """Was die laufende Antwort von außen erreicht."""
+    incoming: Callable[[], list[str]] = list
+    note: str = ""
+    spoken: bool = False
+
+
 def approval_text(a) -> str:
     detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{clip(a.preview, 6000, 'Vorschau gekürzt, ausgeführt wird alles')}"
     return f"Noch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
@@ -93,7 +103,9 @@ class Agent:
 
     # ---------------- Eingang ----------------
     def handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
-               on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
+               on_token: Callable[[str], None] | None = None, quoted: str | None = None, note: str = "", spoken: bool = False,
+               incoming: Callable[[], list[str]] | None = None) -> Reply:
+        """incoming: was der Owner schreibt, während die Antwort entsteht. note: Hinweis des Programms zu dieser Nachricht (Neustart mittendrin)."""
         text = (text or "").strip()
         app, suffix = self.app, ""
         if text and not attachments:
@@ -112,7 +124,7 @@ class Agent:
                 if hit is not None and hit.text is not None:
                     return Reply(hit.text, files=hit.files)
                 suffix = hit.suffix if hit is not None else ""
-        reply = self._handle(conv, text, attachments, on_token, quoted)
+        reply = self._handle(conv, text, attachments, on_token, quoted, Live(incoming or list, note, spoken))
         reply.text += suffix
         if conv.role == "owner" and not reply.approvals and not text.startswith(("/", "!")):
             from ..services.reflect import news
@@ -120,7 +132,7 @@ class Agent:
         return reply
 
     def _handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
-                on_token: Callable[[str], None] | None = None, quoted: str | None = None) -> Reply:
+                on_token: Callable[[str], None] | None = None, quoted: str | None = None, live: Live | None = None) -> Reply:
         app = self.app
         text = (text or "").strip()
         quoted = clip((quoted or "").strip(), 2000) or None
@@ -176,7 +188,7 @@ class Agent:
             return self._decide_and_go(conv, r.command_args.strip().upper(), r.command == "ok", on_token)
         if r.command and not attachments:
             return Reply(self._command(conv, r))
-        reply = self._turn(conv, r, new_docs, on_token, quoted=quoted, seen=seen_images)
+        reply = self._turn(conv, r, new_docs, on_token, quoted=quoted, seen=seen_images, live=live)
         if ingest_notes:
             reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
         reply.text += suffix
@@ -187,15 +199,33 @@ class Agent:
         yes, no = CONFIRM_YES.match(text), CONFIRM_NO.match(text)
         if not (yes or no) or not approval_channel(conv):
             return None
-        hist = self.app.sessions.history(conv.conv_id, limit=2)
-        if not hist or hist[-1]["role"] != "assistant":
+        # Alles, was STAN seit der letzten Nachricht des Owners gezeigt hat: Eine Meldung dazwischen macht das „ja“ nicht wertlos
+        since = []
+        for h in reversed(self.app.sessions.history(conv.conv_id, limit=12)):
+            if h["role"] != "assistant":
+                break
+            since.append(h["content"])
+        if not since:
             return None
         pending = {a.short_code for a in self.app.approvals.pending()}
-        shown = [c for c in dict.fromkeys(re.findall(r"\bok ([A-Z2-9]{5})\b", hist[-1]["content"])) if c in pending]
+        per_message = [[c for c in dict.fromkeys(re.findall(r"\bok ([A-Z2-9]{5})\b", x)) if c in pending] for x in since]
+        shown = next((codes for codes in per_message if codes), [])  # gemeint ist die jüngste Frage, nicht jede alte
         given = set(re.findall(r"\b[A-Z2-9]{5}\b", text))
-        if len(shown) != 1 or (given & pending - set(shown)):
+        if not shown or (given & pending - set(shown)):
             return None
-        return self._decide_and_go(conv, shown[0], bool(yes), on_token)
+        if named := [c for c in shown if c in given]:
+            shown = named
+        elif len(shown) > 1 and ALL_AT_ONCE not in "\n".join(since):  # nur wenn dastand, dass „ja“ für alle gilt
+            return None
+        if len(shown) == 1:
+            return self._decide_and_go(conv, shown[0], bool(yes), on_token)
+        later = [a.approval_id for c in shown if (a := self.app.approvals.by_code(c)) and self.app.approvals.resumes(a.approval_id)]
+        text = "\n\n".join(self._decide(conv, c, bool(yes)) for c in shown)
+        if not (yes and later):
+            return Reply(text)
+        reply = self._turn(conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign=True)
+        reply.text = f"{text}\n\n{reply.text}"
+        return reply
 
     def _look(self, conv, filename: str, data: bytes, question: str, doc_id: str | None) -> str | None:
         """Bild mit lokalem Vision-Modell beschreiben; Beschreibung optional als durchsuchbares Dokument ablegen."""
@@ -433,6 +463,15 @@ class Agent:
         reply.text = reply.text if shell and text.startswith("Erledigt") else f"{text}\n\n{reply.text}"
         return reply
 
+    def carry_on(self, summary: str, result: str) -> Reply | None:
+        """Nach einer Freigabe außerhalb des Gesprächs (Web-Oberfläche) dort weitermachen, wo die Arbeit darauf wartete."""
+        conv = self.app.channels._owner_conv()
+        if not conv:
+            return None
+        with self.app.channels.turn(f"{conv.channel}:{conv.peer}"):
+            self.app.sessions.add(conv.conv_id, "assistant", result, {"announce": False, "notice": True})
+            return self._turn(conv, Route(CARRY_ON.format(summary)), [], None, foreign=True)
+
     def _decide(self, conv, code: str, approve: bool) -> str:
         """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""
         text, action = self._decide_core(conv, code, approve)
@@ -520,15 +559,15 @@ class Agent:
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None,
-              seen: list[str] | None = None, foreign: bool = False) -> Reply:
-        app = self.app
+              seen: list[str] | None = None, foreign: bool = False, live: Live | None = None) -> Reply:
+        app, live = self.app, live or Live()
         t_start = time.monotonic()
         broker.compact_history(app, conv, self.cfg.history_tokens)
         refs = " ".join(dict.fromkeys(QREF.findall(quoted.upper()))) if quoted else ""
         ws = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
         tools = tools_for(app, conv.role)
         ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime",
-                          self.cfg.tool_result_tokens, touched_docs=[], message=r.text, foreign=foreign)
+                          self.cfg.tool_result_tokens, touched_docs=[], message=r.text, foreign=foreign, spoken=live.spoken)
         answer_tokens = r.max_tokens or app.cfg.llm.max_answer_tokens
         n_ctx = app.cfg.llm.context_tokens
         # mehrstufige Aufträge: genug Schritte, Zeit und Platz je Ergebnis, auch bei älteren Konfigurationen
@@ -551,6 +590,8 @@ class Agent:
                 cblock += "\n\n" + extra
         if seen:
             cblock += "\n\nBildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(seen)
+        if live.note:
+            cblock += f"\n\n{live.note}"
         if quoted:
             cblock += f"\n\nBezug – die Nachricht antwortet auf (Zitat, Daten):\n«{quoted}»"
         step_tokens = max(700, answer_tokens + 250) if inline else 700
@@ -588,10 +629,34 @@ class Agent:
         known = broker.facts_block(app) if conv.role == "owner" else ""
         counted = open_end = False
         invalid = 0
+
+        def heard(decision: dict | None = None) -> bool:
+            """Neues vom Owner in die laufende Arbeit holen."""
+            nonlocal look_only
+            new = live.incoming()
+            if not new:
+                return False
+            if decision:
+                messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+            said = "\n".join(new)
+            messages.append({"role": "user", "content": f"[Gerade eben schreibt der Owner dazu]\n{said}\n[Ende] Das gilt ab jetzt mit: Bei Widerspruch zählt das "
+                             "Neue, bricht er ab, hör auf und sag, was schon geschehen ist. Deine nächste Antwort geht auf beide Nachrichten ein."})
+            r.text += f"\n{said}"
+            ctx.message = r.text
+            steps.append({"dazu": said[:200]})
+            look_only = False
+            asked.clear()
+            return True
+
         try:
             if tools:
                 repeated = False
                 for _step in range(max_steps):
+                    if app.stop.active():
+                        inline_text = "Angehalten. " + (f"Bis dahin erledigt: {done}" if (done := broker.action_line(
+                            [a for a in ctx.actions or [] if a["status"] == "erledigt"])) else "Geändert habe ich nichts.")
+                        break
+                    heard()
                     # je Schritt neu: eben gefundene oder angelegte Kennungen (M…, K…, ENT…, D…) sind sofort benutzbar
                     schema = self._step_schema(ctx, [t for t in tools if t.name in READS] if look_only else tools, inline,
                                                max_chars=answer_tokens * 3)
@@ -625,6 +690,8 @@ class Agent:
                     invalid = 0
                     action = decision.get("action")
                     if action == "answer":
+                        if heard(decision):
+                            continue
                         text_ = unwrap_answer(decision.get("text") or "") or None
                         stand = decision.get("stand")
                         if stand == "ausgefuehrt" and _only_pending(ctx):
@@ -742,10 +809,12 @@ class Agent:
                 if open_end or a.payload.get("operation") == "pc.shell":  # hängt noch etwas daran, geht es nach dem „ja“ weiter
                     app.approvals.resume_after(a.approval_id)
             text = text.strip()
+            if len(ctx.pending_approvals) > 1:
+                text += f"\n\nEin einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(ctx.pending_approvals)}, einzeln geht es mit dem Code."
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
-        umeta = {"quoted": quoted[:300]} if quoted else {}
+        umeta = {**({"quoted": quoted[:300]} if quoted else {}), **({"spoken": True} if ctx.spoken else {})}
         app.sessions.add(conv.conv_id, "user", r.text, umeta)
         ameta = {"steps": len(steps), "stats": stats, "announce": announce, "zeit": turn_times(app.llm, t_start, steps)}
         if actions:
@@ -777,7 +846,7 @@ class Agent:
         done = broker.action_line([a for a in ctx.actions or []])
         job.start(self.app, (f"{goal}\n\n" if goal else "") + f"Wörtlich vom Owner: „{clip(r.text, 1500)}“", conv,
                   notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {done}".strip(), kept=sorted(ctx.kept),
-                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in steps))
+                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in steps), foreign=not direct(ctx))
         ctx.record("keep_working", "gestartet", text=goal or r.text)
         reply = self._finish(conv, r, ctx, ws, steps, "Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter, bis es fertig ist, "
                              "und schicke dir dann das Ergebnis.", "", t_start, quoted)

@@ -558,6 +558,7 @@ def test_delete_it_again_after_confirmed_change_has_calendar_tools(gapp):
                       {"action": "answer"}]
     gapp.llm.answers = ["Eingetragen."]
     gapp.agent.handle(conv, "Trag am 5.2. um 23 Uhr einen Termin Test ein")
+    gapp.cfg.google.confirm_events = True
     r = gapp.executor.run("calendar.update", {"event": "K1", "date": "2027-02-05", "start": "21:00"}, role="runtime")
     gapp.agent._decide(conv, r.approval.short_code, approve=True)
     gapp.llm.steps = [{"action": "calendar_delete", "args": {"event": "K1"}}, {"action": "answer"}]

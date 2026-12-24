@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..memory.ops import _untrusted
 from ..ops.executor import Operation, OperationError, OpResult
 
 CARD = {"type": "string", "pattern": r"^C\d{1,8}$"}
@@ -65,7 +66,7 @@ def register(ex) -> None:
         _review, roles=allr, side_effects=["Lernfortschritt"]))
     ex.register(Operation("learning.remove", {
         "type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}}},
-        _remove, roles={"owner", "runtime"}, approval="always", describe=_remove_describe, side_effects=["Lernkarten löschen"]))
+        _remove, roles={"owner", "runtime"}, approval=_untrusted, describe=_remove_describe, side_effects=["Lernkarten löschen"]))
     ex.register(Operation("learning.flag", {
         "type": "object", "additionalProperties": False, "required": ["card_id"],
         "properties": {"card_id": CARD, "reason": {"type": "string", "maxLength": 200}}},

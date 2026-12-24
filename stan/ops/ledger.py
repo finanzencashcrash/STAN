@@ -22,6 +22,12 @@ KINDS = ["mail_triage", "compile_document", "make_cards", "research", "skill_run
          "weekly_plan", "backup", "work_list", "job"]
 
 
+# Arbeiten in Runden mit gespeichertem Stand: Dazwischen kommt immer etwas anderes dran
+ROUNDS = {"job", "work_list", "check_run"}
+# Kommen ohne Sprachmodell aus und laufen auch, wenn es gerade nicht erreichbar ist
+WITHOUT_MODEL = ["reflection", "briefing", "backup"]
+
+
 class LeaseLost(Exception):
     pass
 
@@ -87,8 +93,9 @@ class Ledger:
     def counts(self) -> dict[str, int]:
         return {r["status"]: r["n"] for r in self.db.query("SELECT status, COUNT(*) n FROM tasks GROUP BY status")}
 
-    def acquire(self, owner: str, kinds: list[str] | None = None, lease_s: int = 300) -> tuple[Task, Lease] | None:
-        """Nimmt die nächste fällige ready-Task, vergibt neuen Fencing-Token."""
+    def acquire(self, owner: str, kinds: list[str] | None = None, lease_s: int = 300, after: str | None = None) -> tuple[Task, Lease] | None:
+        """Nimmt die nächste fällige ready-Task, vergibt neuen Fencing-Token. after: die Aufgabe, die gerade eine Runde hatte. Dann ist dran,
+        wer am längsten wartet, und sie selbst nur, wenn sonst nichts da ist."""
         now = utcnow()
         with self.db.tx() as c:
             # retry_wait mit abgelaufenem not_before wieder bereitstellen
@@ -104,7 +111,11 @@ class Ledger:
             if kinds:
                 q += f" AND kind IN ({','.join('?' * len(kinds))})"
                 params += kinds
-            q += " ORDER BY priority, created_at LIMIT 1"
+            if after:
+                q += " ORDER BY task_id=?, updated_at LIMIT 1"
+                params.append(after)
+            else:
+                q += " ORDER BY priority, created_at LIMIT 1"
             r = c.execute(q, params).fetchone()
             if not r:
                 return None
@@ -147,6 +158,12 @@ class Ledger:
             if uncounted:
                 c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1) WHERE task_id=?", (lease.task_id,))
             c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
+
+    def release_all(self) -> int:
+        """Beim Start: Was beim letzten Mal mittendrin war, gehört niemandem mehr. Sonst läge es bis zu einer halben Stunde fest."""
+        with self.db.tx() as c:
+            c.execute("DELETE FROM leases")
+            return c.execute("UPDATE tasks SET status='ready', attempts=MAX(0, attempts-1), updated_at=? WHERE status='running'", (iso(),)).rowcount
 
     def save_payload(self, lease: Lease, payload: dict) -> None:
         """Zwischenstand einer laufenden Aufgabe festhalten."""

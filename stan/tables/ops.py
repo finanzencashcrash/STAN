@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 
+from ..memory.ops import _untrusted
 from ..ops.executor import Operation, OperationError, OpResult
 from ..paths import safe_read_bytes, safe_write_bytes
 from ..util import new_id, sha256_bytes
@@ -94,6 +95,6 @@ def register(ex) -> None:
                 "type": "object", "required": ["cell", "value"], "additionalProperties": False,
                 "properties": {"cell": {"type": "string", "pattern": CELL_RE},
                                "value": {"type": ["string", "number", "null", "boolean"]}}}}}},
-        _edit, roles={"owner", "runtime"}, approval="always", describe=_describe, target_state=_target,
+        _edit, roles={"owner", "runtime"}, approval=_untrusted, describe=_describe, target_state=_target,
         side_effects=["documents/snapshots", "neue Dokumentversion"]))
 

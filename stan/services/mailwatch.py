@@ -64,15 +64,13 @@ def poll(app) -> int:
     g = app.google
     if not (g.connected() and app.cfg.google.mail_watch):
         return 0
+    # Erst die Liste (eine Anfrage), dann nur zu neuen Mails die Angaben. Auch nach einem vollen Tag ohne PC bleibt keine liegen
+    new = [i for i in g.mail_ids(app.cfg.google.mail_query, 200) if not app.db.one("SELECT 1 FROM tasks WHERE dedupe_key=?", (f"mail:{i}",))]
     n = 0
-    for m in g.mail_list(app.cfg.google.mail_query, 15):
-        if "SENT" in m["labels"] or "DRAFT" in m["labels"]:
-            continue
-        key = f"mail:{m['id']}"
-        if app.db.one("SELECT 1 FROM tasks WHERE dedupe_key=?", (key,)):
-            continue
-        app.ledger.add("mail_triage", {"mail": m["handle"]}, priority=4, dedupe_key=key)
-        n += 1
+    for m in g.mail_infos(new):
+        own = "SENT" in m["labels"] or "DRAFT" in m["labels"]
+        app.ledger.add("mail_triage", {"mail": m["handle"]}, priority=4, dedupe_key=f"mail:{m['id']}", status="done" if own else "ready")
+        n += not own
     return n
 
 

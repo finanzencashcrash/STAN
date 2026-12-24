@@ -8,7 +8,8 @@ Rechte (minimal für die gewünschten Funktionen):
 - gmail.readonly  – Mails lesen
 - gmail.modify    – Mails in den Papierkorb verschieben (nie endgültig löschen)
 - gmail.compose   – Entwürfe anlegen und (nur nach Freigabe) senden
-- calendar.events – Termine lesen und (nur nach Freigabe) anlegen/ändern/löschen
+- calendar.events – Termine lesen, anlegen, ändern, löschen
+- calendar.calendarlist.readonly – welche Kalender es gibt (Familie, Uni, Feiertage). Fehlt es (ältere Anmeldung), zählt nur der Hauptkalender
 
 Kurz-IDs: Mails M1, M2 …, Entwürfe ENT1 …, Termine K1 … Das Modell sieht nur diese Kurz-IDs und kann
 deshalb keine fremden IDs erfinden (Enums im Werkzeugschema).
@@ -20,21 +21,26 @@ import base64
 import hashlib
 import html
 import json
+import logging
 import os
 import re
 import secrets
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from ..util import atomic_write_text, clip, iso
 from .web import page_links
 
+log = logging.getLogger("stan.google")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -42,7 +48,8 @@ CAL = "https://www.googleapis.com/calendar/v3"
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
           "https://www.googleapis.com/auth/gmail.compose",
           "https://www.googleapis.com/auth/gmail.modify",
-          "https://www.googleapis.com/auth/calendar.events"]
+          "https://www.googleapis.com/auth/calendar.events",
+          "https://www.googleapis.com/auth/calendar.calendarlist.readonly"]
 TZ = ZoneInfo("Europe/Berlin")
 WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 
@@ -137,6 +144,9 @@ class Google:
         self.client_file = app.cfg.config_dir / "google_client.json"
         self.token_file = app.cfg.config_dir / "google_token.json"
         self._lock = threading.Lock()
+        self._client_for: tuple | None = None  # eine Verbindung für alles: Sonst kostet jede Mail einen neuen Verbindungsaufbau
+        self._calendars: tuple[float, list[dict]] | None = None
+        self.expired = False  # Anmeldung abgelaufen: worker.watch sagt dem Owner Bescheid
         with app.db.tx() as c:
             for stmt in REFS_SCHEMA:
                 c.execute(stmt)
@@ -242,6 +252,7 @@ class Google:
                               "von STAN entfernen und erneut anmelden")
         tok["expires_at"] = time.time() + tok.get("expires_in", 3600)
         self._save_token(tok)
+        self.expired, self._calendars = False, None
         return {"scopes": tok.get("scope", "").split()}
 
     def logout(self) -> None:
@@ -265,23 +276,45 @@ class Google:
                                              "refresh_token": tok["refresh_token"], "grant_type": "refresh_token"})
             if r.status_code != 200:
                 if "invalid_grant" in r.text:
+                    self.expired = True
                     raise GoogleNotConnected("Google-Anmeldung abgelaufen oder widerrufen – `stan google login` erneut "
                                              "ausführen (bei App-Status „Testen“ laufen Tokens nach 7 Tagen ab)")
                 raise GoogleError(f"Token-Erneuerung fehlgeschlagen ({r.status_code})")
             new = r.json()
+            self.expired = False
             tok.update(access_token=new["access_token"], expires_at=time.time() + new.get("expires_in", 3600))
             self._save_token(tok)
             return tok["access_token"]
 
+    def _http(self):
+        t = self.app.http_transport
+        with self._lock:
+            if not self._client_for or self._client_for[0] is not t:
+                self._client_for = (t, self.app.http(timeout=30))
+            return self._client_for[1]
+
+    RETRY_WAIT = 1.5
+
     def _req(self, method: str, url: str, **kw):
         if not self.cfg.enabled:
             raise GoogleNotConnected("Google ist in stan.yaml nicht aktiviert (google.enabled: true)")
-        for attempt in (0, 1):
-            with self.app.http(timeout=30) as h:
-                r = h.request(method, url, headers={"Authorization": f"Bearer {self._access_token(force=attempt == 1)}"}, **kw)
-            if r.status_code == 401 and attempt == 0:
-                continue
-            break
+        renewed, wait = False, self.RETRY_WAIT
+        for attempt in range(4):
+            try:
+                r = self._http().request(method, url, headers={"Authorization": f"Bearer {self._access_token(force=renewed)}"}, **kw)
+            except httpx.TransportError as exc:
+                if method != "GET" or attempt == 3:  # beim Schreiben ist unklar, ob es schon ankam
+                    raise GoogleError(f"Google nicht erreichbar: {exc}") from exc
+            else:
+                if r.status_code == 401 and not renewed:
+                    renewed = True
+                    continue
+                # zu viele Anfragen: nichts ist passiert, gleich noch einmal. Störung bei Google: nur beim Lesen wiederholen
+                busy = r.status_code == 429 or r.status_code == 403 and "ateLimitExceeded" in r.text or r.status_code >= 500 and method == "GET"
+                if not busy or attempt == 3:
+                    break
+            time.sleep(wait)
+            wait *= 2
         if r.status_code >= 400:
             try:
                 msg = r.json().get("error", {}).get("message", r.text[:200])
@@ -309,16 +342,27 @@ class Google:
         info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"]})
         return info
 
+    HEADERS = ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id", "Precedence", "Message-ID", "References")
+
+    def _each(self, fn, items: list) -> list:
+        """Viele Abfragen nebeneinander, Ergebnisse in der alten Reihenfolge."""
+        if len(items) < 2:
+            return [fn(x) for x in items]
+        with ThreadPoolExecutor(8) as pool:
+            return list(pool.map(fn, items))
+
+    def _meta(self, ids: list[str], headers=HEADERS) -> list[dict]:
+        ask = [("format", "metadata"), *[("metadataHeaders", h) for h in headers]]
+        return self._each(lambda i: self._req("GET", f"{GMAIL}/messages/{i}", params=ask), ids)
+
     def mail_list(self, query: str | None = None, max_results: int = 10) -> list[dict]:
-        data = self._req("GET", f"{GMAIL}/messages", params={"q": query or "in:inbox", "maxResults": min(max_results, 25)})
-        out = []
-        for it in data.get("messages", []):
-            m = self._req("GET", f"{GMAIL}/messages/{it['id']}", params=[
-                ("format", "metadata"), *[("metadataHeaders", h) for h in
-                                          ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id",
-                                           "Precedence", "Message-ID", "References")]])
-            out.append(self._summary(m))
-        return out
+        return [self._summary(m) for m in self._meta(self._ids(query or "in:inbox", min(max_results, 100)))]
+
+    def mail_ids(self, query: str, limit: int) -> list[str]:
+        return self._ids(query, limit)
+
+    def mail_infos(self, ids: list[str]) -> list[dict]:
+        return [self._summary(m) for m in self._meta(ids)]
 
     ADS_QUERY = "in:inbox -is:starred -is:important (category:promotions OR category:social OR unsubscribe)"
 
@@ -339,9 +383,7 @@ class Google:
         """Werbe-Kandidaten nach Absender gruppieren (nur lesen)."""
         groups: dict[str, dict] = {}
         ids = self._ids(self.ADS_QUERY, limit)
-        for mid in ids:
-            m = self._req("GET", f"{GMAIL}/messages/{mid}", params=[
-                ("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject")])
+        for m in self._meta(ids, ("From", "Subject")):
             hd = self._headers(m.get("payload", {}))
             name, addr = parseaddr(hd.get("from", ""))
             addr = addr.lower() or "unbekannt"
@@ -363,6 +405,17 @@ class Google:
         """In den Papierkorb (30 Tage rückholbar) – kein endgültiges Löschen."""
         ext, _ = self.resolve(handle, "mail")
         self._req("POST", f"{GMAIL}/messages/{ext}/trash")
+
+    def mails_trash(self, handles: list[str]) -> tuple[list[str], list[str]]:
+        """Mehrere auf einmal. (erledigt, Fehler)"""
+        def one(h):
+            try:
+                self.mail_trash(h)
+            except GoogleError as exc:
+                return f"{h}: {exc}"
+        failed = [x for x in self._each(one, handles) if x]
+        bad = {x.split(":")[0] for x in failed}
+        return [h for h in handles if h not in bad], failed
 
     def _walk(self, part: dict, texts: dict, atts: list) -> None:
         mime = part.get("mimeType", "")
@@ -514,7 +567,31 @@ class Google:
         return {"message_id": d.get("id"), "thread_id": d.get("threadId")}
 
     # ---------------- Kalender ----------------
-    def _event_info(self, e: dict) -> dict:
+    def calendars(self) -> list[dict]:
+        """Alle eingeblendeten Kalender (id, name, main). Ohne die Berechtigung dafür nur der eingestellte."""
+        if self._calendars and time.time() - self._calendars[0] < 3600:
+            return self._calendars[1]
+        main = {"id": self.cfg.calendar_id, "name": "", "main": True}
+        out = [main]
+        try:
+            for c in self._req("GET", f"{CAL}/users/me/calendarList").get("items", []):
+                if c.get("primary") and self.cfg.calendar_id == "primary" or c["id"] == self.cfg.calendar_id:
+                    continue
+                if c.get("selected") and "#weather" not in c["id"]:
+                    out.append({"id": c["id"], "name": c.get("summaryOverride") or c.get("summary", ""), "main": False})
+        except GoogleNotConnected:
+            raise
+        except GoogleError as exc:
+            log.info("Nur der Hauptkalender: %s", exc)
+        self._calendars = (time.time(), out)
+        return out
+
+    def _event_url(self, handle: str) -> tuple[str, dict]:
+        eid, data = self.resolve(handle, "event")
+        cal = data.get("calendar") or {"id": self.cfg.calendar_id, "name": "", "main": True}
+        return f"{CAL}/calendars/{urllib.parse.quote(cal['id'])}/events/{urllib.parse.quote(eid)}", cal
+
+    def _event_info(self, e: dict, cal: dict | None = None) -> dict:
         st, en = e.get("start", {}), e.get("end", {})
         all_day = bool(st.get("date"))
         if all_day:
@@ -528,37 +605,63 @@ class Google:
             when = fmt_when(s) + (f" – {e_dt.astimezone(TZ).strftime('%H:%M')}" if e_dt else "")
         info = {"id": e["id"], "title": e.get("summary", "(ohne Titel)"), "when": when, "start": s.isoformat(),
                 "end": (e_dt or s + timedelta(hours=1)).isoformat(), "all_day": all_day, "location": e.get("location", ""), "description": (e.get("description") or "")[:500],
-                "etag": e.get("etag", "")}
-        info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"]})
+                "etag": e.get("etag", ""), "series": e.get("recurringEventId"), "recurrence": e.get("recurrence") or [], "calendar": "" if not cal or cal["main"] else cal["name"]}
+        info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"], **({"calendar": cal} if cal and not cal["main"] else {})})
         return info
 
-    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 100) -> list[dict]:
+    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 250) -> list[dict]:
+        """Termine aus allen Kalendern, nach Beginn sortiert."""
         params = {"timeMin": start.astimezone(TZ).isoformat(), "timeMax": end.astimezone(TZ).isoformat(),
                   "singleEvents": "true", "orderBy": "startTime", "maxResults": max_results, "timeZone": "Europe/Berlin"}
         if query:
             params["q"] = query
-        cal = urllib.parse.quote(self.cfg.calendar_id)
-        data = self._req("GET", f"{CAL}/calendars/{cal}/events", params=params)
-        return [self._event_info(e) for e in data.get("items", []) if e.get("status") != "cancelled"]
+
+        def read(cal: dict) -> list[tuple[dict, dict]]:
+            got, more = [], {}
+            while len(got) < max_results:
+                try:
+                    data = self._req("GET", f"{CAL}/calendars/{urllib.parse.quote(cal['id'])}/events", params={**params, **more})
+                except GoogleNotConnected:
+                    raise
+                except GoogleError as exc:
+                    if cal["main"]:
+                        raise
+                    log.warning("Kalender %s nicht lesbar: %s", cal["name"], exc)
+                    break
+                got += [(e, cal) for e in data.get("items", []) if e.get("status") != "cancelled"]
+                if not data.get("nextPageToken"):
+                    break
+                more = {"pageToken": data["nextPageToken"]}
+            return got
+        out, seen = [], set()
+        for e, cal in (x for part in self._each(read, self.calendars()) for x in part):
+            info = self._event_info(e, cal)
+            key = (e.get("iCalUID") or e["id"], info["start"])
+            if key not in seen:  # Einladungen stehen oft in mehreren Kalendern
+                seen.add(key)
+                out.append(info)
+        return sorted(out, key=lambda x: datetime.fromisoformat(x["start"]))[:max_results]
 
     def event_get(self, handle: str) -> dict:
-        eid, _ = self.resolve(handle, "event")
-        cal = urllib.parse.quote(self.cfg.calendar_id)
-        return self._event_info(self._req("GET", f"{CAL}/calendars/{cal}/events/{eid}"))
+        url, cal = self._event_url(handle)
+        return self._event_info(self._req("GET", url), cal)
+
+    def series(self, info: dict) -> dict:
+        """Der Grundtermin einer Serie: Änderungen daran gelten für alle Termine."""
+        if not info.get("series"):
+            return info
+        url, cal = self._event_url(info["handle"])
+        return self._event_info(self._req("GET", f"{url.rsplit('/', 1)[0]}/{urllib.parse.quote(info['series'])}"), cal)
 
     def event_create(self, body: dict) -> dict:
-        cal = urllib.parse.quote(self.cfg.calendar_id)
-        return self._event_info(self._req("POST", f"{CAL}/calendars/{cal}/events", json=body))
+        return self._event_info(self._req("POST", f"{CAL}/calendars/{urllib.parse.quote(self.cfg.calendar_id)}/events", json=body))
 
     def event_patch(self, handle: str, body: dict) -> dict:
-        eid, _ = self.resolve(handle, "event")
-        cal = urllib.parse.quote(self.cfg.calendar_id)
-        return self._event_info(self._req("PATCH", f"{CAL}/calendars/{cal}/events/{eid}", json=body))
+        url, cal = self._event_url(handle)
+        return self._event_info(self._req("PATCH", url, json=body), cal)
 
     def event_delete(self, handle: str) -> None:
-        eid, _ = self.resolve(handle, "event")
-        cal = urllib.parse.quote(self.cfg.calendar_id)
-        self._req("DELETE", f"{CAL}/calendars/{cal}/events/{eid}")
+        self._req("DELETE", self._event_url(handle)[0])
 
     def today_and_tomorrow(self) -> list[dict]:
         now = datetime.now(TZ)

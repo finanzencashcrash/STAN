@@ -18,9 +18,9 @@ from ..util import iso, new_id, payload_hash, utcnow
 from .db import Database
 
 OWNER_CHANNELS = {"web_session", "whatsapp_owner", "cli_local"}
-DEFAULT_TTL_MIN = 60
-# Vorschläge aus dem Hintergrund (Terminvorschlag aus einer Mail) liest der Owner oft erst Stunden später
-UNATTENDED_TTL_MIN = 24 * 60
+# Eine Freigabe gilt genau für das Gezeigte; er liest sie oft erst Stunden später
+DEFAULT_TTL_MIN = 24 * 60
+UNATTENDED_TTL_MIN = 48 * 60
 UNATTENDED: ContextVar[bool] = ContextVar("stan_unattended", default=False)
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 

@@ -87,6 +87,8 @@ def cmd_serve(args) -> int:
     app.warm_done = False
     worker = Worker(app)
     worker.start()
+    if n := app.channels.resume():
+        logging.info("%s unbeantwortete Nachricht(en) von vor dem Neustart wieder aufgenommen", n)
     import threading
     from .llm import warm
     threading.Thread(target=warm.startup, args=(app,), name="stan-warmup", daemon=True).start()

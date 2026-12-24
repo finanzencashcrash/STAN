@@ -40,6 +40,8 @@ class TurnContext:
     drafts: dict[str, tuple[str, str, str]] | None = None
     # fremde Inhalte gelesen (z. B. eine Anleitung von GitHub): danach braucht Schreibendes ein „ja“
     foreign: bool = False
+    # Kein Gespräch, aber ein Auftrag, den der Owner selbst erteilt hat (Hintergrundauftrag)
+    ordered: bool = False
     # Gespräch und bisherige Ergebnisse: Belegstelle für Angaben, die das Modell macht
     seen: str = ""
     # Kann in diesem Ablauf mit read_more weitergelesen werden?
@@ -48,6 +50,8 @@ class TurnContext:
     kept: set[str] = field(default_factory=set)
     # Kann hier jemand eine Freigabe erteilen? Wiederkehrende Prüfungen sehen nur nach
     can_ask: bool = True
+    # Gesprochen statt getippt: Auch ein langer Text ist dann von ihm selbst und nicht eingefügt
+    spoken: bool = False
 
     def record(self, op: str, status: str, code: str | None = None, text: str = "") -> None:
         a = {"op": op, "status": status}
@@ -96,7 +100,12 @@ def brief(data) -> str:
 
 
 def _exec(ctx, op: str, args: dict) -> str:
-    r = ctx.app.executor.run(op, args, scope=ctx.scope, role=ctx.role)
+    from ..connectors.ops import DIRECT_EVENT
+    token = DIRECT_EVENT.set(direct(ctx))
+    try:
+        r = ctx.app.executor.run(op, args, scope=ctx.scope, role=ctx.role)
+    finally:
+        DIRECT_EVENT.reset(token)
     if r.status == "approval_required":
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
@@ -228,20 +237,10 @@ def t_add_task(ctx, a):
     return f"{out}\n{note}" if note else out
 
 
-def _direct(ctx) -> bool:
+def direct(ctx) -> bool:
     """Auftrag kommt unmittelbar vom Owner, ohne dass vorher fremde Inhalte gelesen wurden."""
-    return (ctx.conv is not None and ctx.role != "shared" and not ctx.foreign
-            and getattr(ctx.conv, "channel", "") in ("whatsapp", "web", "cli")
-            and not any(x.get("op") in UNTRUSTED for x in ctx.actions or []))
-
-
-def _exec_direct(ctx, op: str, args: dict) -> str:
-    from ..connectors.ops import DIRECT_EVENT
-    token = DIRECT_EVENT.set(_direct(ctx))
-    try:
-        return _exec(ctx, op, args)
-    finally:
-        DIRECT_EVENT.reset(token)
+    return (ctx.role != "shared" and not ctx.foreign and not any(x.get("op") in UNTRUSTED for x in ctx.actions or [])
+            and (getattr(ctx.conv, "channel", "") in ("whatsapp", "web", "cli") if ctx.conv is not None else ctx.ordered))
 
 
 def t_task_done(ctx, a):
@@ -255,11 +254,11 @@ def _fact_ids(ctx) -> list[str]:
 
 
 def t_remember(ctx, a):
-    return _exec_direct(ctx, "fact.add", {k: a[k] for k in ("text", "replace") if a.get(k)})
+    return _exec(ctx, "fact.add", {k: a[k] for k in ("text", "replace") if a.get(k)})
 
 
 def t_forget(ctx, a):
-    return _exec_direct(ctx, "fact.remove", {"id": a["id"]})
+    return _exec(ctx, "fact.remove", {"id": a["id"]})
 
 
 def _attach(ctx, document_id: str) -> str:
@@ -299,13 +298,17 @@ def t_send_file(ctx, a):
 
 
 def t_pc_shell(ctx, a):
+    a, pc = {k: v for k, v in a.items() if v is not None}, ctx.app.pc
+    full = a.pop("voll", False)
     if a.get("aendern") and not ctx.can_ask:
         return _fmt({"fehler": "In diesem Lauf nur nachsehen (aendern=false)"})
-    if not a.get("aendern") and not ctx.app.pc.sandbox:  # ohne abgeschotteten Lesemodus gilt jeder Befehl als ändernd
+    if not a.get("aendern") and not pc.sandbox:  # ohne abgeschotteten Lesemodus gilt jeder Befehl als ändernd
         if not ctx.can_ask:
             return _fmt({"fehler": "Ohne bubblewrap gibt es keinen Lesemodus. pc_read liest Dateien und Ordner."})
-        a = {**a, "aendern": True}
-    out = _exec_direct(ctx, "pc.shell", a)
+        a["aendern"] = True
+    if a["aendern"] and not full and not direct(ctx) and pc.sandbox and not pc.cfg.ask:
+        a["bereich"] = True  # Fremdes gelesen oder unbeaufsichtigt: ohne Frage, aber nur in den eigenen Ordnern und ohne Netz
+    out = _exec(ctx, "pc.shell", a)
     r = json.loads(out)
     if r.get("status") != "erledigt":
         return out
@@ -342,11 +345,11 @@ def t_pc_read(ctx, a):
 
 
 def t_pc_write(ctx, a):
-    return _exec_direct(ctx, "pc.write", {k: v for k, v in a.items() if v is not None})
+    return _exec(ctx, "pc.write", {k: v for k, v in a.items() if v is not None})
 
 
 def t_remove_document(ctx, a):
-    return _exec_direct(ctx, "document.hide", {"document_id": a["document_id"]})
+    return _exec(ctx, "document.hide", {"document_id": a["document_id"]})
 
 
 def t_add_event(ctx, a):
@@ -511,7 +514,8 @@ def t_cal_list(ctx, a):
         datetime.now(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
     end = datetime.fromisoformat(a["to"]).replace(tzinfo=BERLIN) + timedelta(days=1) if a.get("to") else start + timedelta(days=7)
     evs = ctx.app.google.events(start, end, a.get("query"))
-    return _fmt({"termine": [{"id": e["handle"], "titel": e["title"], "wann": e["when"], "ort": e["location"]}
+    return _fmt({"termine": [{"id": e["handle"], "titel": e["title"], "wann": e["when"], "ort": e["location"], **({"kalender": e["calendar"]} if e["calendar"] else {}),
+                              **({"serie": True} if e["series"] else {})}
                              for e in evs], "zeitraum": f"{start.date()} bis {(end - timedelta(days=1)).date()}"})
 
 
@@ -546,7 +550,7 @@ def _on_weekday(a: dict) -> dict:
 
 
 def t_cal_add(ctx, a):
-    return _exec_direct(ctx, "calendar.create", _on_weekday(a))
+    return _exec(ctx, "calendar.create", _on_weekday(a))
 
 
 def t_cal_change(ctx, a):
@@ -554,7 +558,7 @@ def t_cal_change(ctx, a):
 
 
 def t_cal_delete(ctx, a):
-    return _exec(ctx, "calendar.delete", {"event": a["event"]})
+    return _exec(ctx, "calendar.delete", {k: v for k, v in a.items() if v})
 
 
 # ---------------- Web / Wetter / News ----------------
@@ -647,11 +651,11 @@ def _slug(name: str) -> str:
 
 
 def t_project_write(ctx, a):
-    return _exec_direct(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a["content"]})
+    return _exec(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a["content"]})
 
 
 def t_save_contact(ctx, a):
-    return _exec_direct(ctx, "contact.upsert", {"contact_id": _slug(a["name"]), "data": {k: v for k, v in a.items() if v}})
+    return _exec(ctx, "contact.upsert", {"contact_id": _slug(a["name"]), "data": {k: v for k, v in a.items() if v}})
 
 
 def t_list_reminders(ctx, a):
@@ -711,12 +715,12 @@ def t_skill_show(ctx, a):
 
 def t_skill_write(ctx, a):
     """Eigene Anleitung schreiben oder ersetzen („so macht man das“)."""
-    return _exec_direct(ctx, "skill.save_guide", {"guide": {"name": a["name"], "title": a["title"], "goal": a["purpose"],
+    return _exec(ctx, "skill.save_guide", {"guide": {"name": a["name"], "title": a["title"], "goal": a["purpose"],
                                                             "text": a["text"]}})
 
 
 def t_skill_delete(ctx, a):
-    return _exec_direct(ctx, "skill.delete", {"name": a["name"]})
+    return _exec(ctx, "skill.delete", {"name": a["name"]})
 
 
 def t_skill_learn(ctx, a):
@@ -886,9 +890,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
              "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=2600),
     Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, sortieren, "
-         "verschieben, Programme, Systemzustand. aendern=false: nur nachsehen, ohne Netz, sofort. aendern=true: darf alles, der Owner bestätigt.",
+         "verschieben, Programme, Netz, Systemzustand. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
+         "minuten = Zeitgrenze (sonst 3). Programme, die offen bleiben sollen: systemd-run --user --collect …",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["befehl", "aendern"], "properties": {
-             "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500}}},
+             "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500},
+             "voll": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 120}}},
          t_pc_shell, owner_only=True, arg_tokens=1600),
     Tool("pc_read", "Datei oder Ordner auf dem PC lesen (Text, PDF, Word, Excel; Ordner = Inhalt). schicken = Datei in den Chat, ablegen = als Dokument D… übernehmen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {
@@ -925,7 +931,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["key", "value"], "properties": {
              "key": {"type": "string", "pattern": r"^[a-z_][a-z0-9_.]{0,80}$"}, "value": {}}}, t_identity,
          owner_only=True),
-    Tool("edit_table", "Zellen einer Excel ändern (Snapshot + neue Version, braucht Owner-Freigabe).",
+    Tool("edit_table", "Zellen einer Excel ändern (die alte Fassung bleibt erhalten).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id", "sheet", "edits"],
                     "properties": {"document_id": {"enum": _doc_ids(c)}, "sheet": S, "note": {"type": "string"},
                                    "edits": {"type": "array", "minItems": 1, "maxItems": 50, "items": {
@@ -960,10 +966,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("ads_scan", "Posteingang nach Werbung/Newsletter durchsuchen, gruppiert nach Absender (bis 500 Mails, löscht nichts).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "max": {"type": "integer", "minimum": 20, "maximum": 500}}}, t_ads_scan, owner_only=True),
-    Tool("mail_draft_delete", "Mail-Entwurf (ENT…) löschen, braucht Owner-Freigabe.",
+    Tool("mail_draft_delete", "Mail-Entwurf (ENT…) löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"enum": _handles(c, "draft")}}},
          t_draft_delete, owner_only=True),
-    Tool("change_record", "Festgehaltenes Ereignis oder Entscheidung berichtigen oder ergänzen (Ergebnis, Datum …), braucht Owner-Freigabe. id aus memory (events, decisions).",
+    Tool("change_record", "Festgehaltenes Ereignis oder Entscheidung berichtigen oder ergänzen (Ergebnis, Datum …). id aus memory (events, decisions).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": list(_records(c)) or ["-"]}, **{k: {"type": "string", "maxLength": 1000} for k in
                                                             ("description", "outcome", "lessons", "title", "reason", "result")},
@@ -989,15 +995,15 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "reminder_min": {"type": "integer", "minimum": 0},
              "repeat": {"enum": ["daily", "weekdays", "weekly", "biweekly", "monthly", "yearly"]}, "repeat_until": DATE}},
          t_cal_add, owner_only=True),
-    Tool("calendar_change", "Termin ändern (K…), braucht Owner-Freigabe. Nur angeben, was sich ändert; Tag, Uhrzeit und Dauer bleiben sonst.",
+    Tool("calendar_change", "Termin ändern (K…). Nur angeben, was sich ändert; Tag, Uhrzeit und Dauer bleiben sonst. serie=true ändert alle Termine der Serie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
              "event": {"enum": _handles(c, "event")}, "title": {"type": "string"}, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
              "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
-             "description": {"type": "string"}}}, t_cal_change, owner_only=True),
-    Tool("calendar_delete", "Termin löschen (K…), braucht Owner-Freigabe.",
+             "description": {"type": "string"}, "serie": {"type": "boolean"}}}, t_cal_change, owner_only=True),
+    Tool("calendar_delete", "Termin löschen (K…). serie=true löscht die ganze Serie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
-             "event": {"enum": _handles(c, "event")}}}, t_cal_delete, owner_only=True),
+             "event": {"enum": _handles(c, "event")}, "serie": {"type": "boolean"}}}, t_cal_delete, owner_only=True),
     Tool("web_search", "Im Internet suchen (SearXNG). Liefert Titel, URL und kurze Auszüge; Einzelheiten danach mit web_open lesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": {"type": "string", "minLength": 2, "maxLength": 300}, "max": {"type": "integer", "minimum": 1, "maximum": 20},
@@ -1029,7 +1035,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "id": {"enum": [r["id"] for r in c.app.reminders.list(c.scope)] or ["R0"]}, "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE,
              "weekday": WEEKDAY, "time": HHMM, "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
              "recur": {"enum": ["once", "daily", "weekdays", "weekly", "monthly"]}}}, t_change_reminder, owner_only=True),
-    Tool("cards_delete", "Lernkarten eines Dokuments löschen (braucht Owner-Freigabe).",
+    Tool("cards_delete", "Lernkarten eines Dokuments löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_cards_delete, owner_only=True),
     Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv).",
@@ -1503,7 +1509,8 @@ def t_keep_working(ctx, a):
         ctx.record("keep_working", "erledigt", text=f"ergänzt: {a['auftrag']}")
         return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab der nächsten Runde."})
     said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
-    job.start(app, said, ctx.conv, kept=sorted(ctx.kept), private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []))
+    job.start(app, said, ctx.conv, kept=sorted(ctx.kept), private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
+              foreign=not direct(ctx))
     ctx.record("keep_working", "gestartet", text=a["auftrag"])
     return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})
 

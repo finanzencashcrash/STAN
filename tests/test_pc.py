@@ -67,6 +67,7 @@ def test_secrets_and_own_store_stay_invisible(e, monkeypatch):
 @needs_bwrap
 def test_change_waits_for_yes_then_stan_goes_on_by_himself(e):
     """Bisher war nach dem „ja“ Schluss, auch wenn noch Arbeit daran hing."""
+    e.app.cfg.pc.ask = True
     e.app.llm.steps = [step("pc_shell", befehl="mkdir Archiv && mv Dokumente/liste.md Archiv/ && ls Archiv", aendern=True), step("answer", text="Verschiebe ich nach deinem Ja.")]
     assert "mkdir Archiv" in e.say("Räum die Liste ins Archiv und sag mir, was drinsteht") and not (e.home / "Archiv").exists()
     e.app.llm.steps = [step("pc_read", pfad="Archiv/liste.md"), step("answer", text="Verschoben. Drin steht: eins.")]
@@ -75,18 +76,33 @@ def test_change_waits_for_yes_then_stan_goes_on_by_himself(e):
 
 
 @needs_bwrap
-def test_without_questions_only_for_direct_orders(e):
-    e.app.cfg.pc.ask = False
+def test_direct_orders_run_at_once_and_after_foreign_text_only_in_the_work_area(e):
     c = ctx(e)
     run_tool(c, "pc_shell", {"befehl": "touch direkt", "aendern": True})
-    assert (e.home / "direkt").exists()
-    run_tool(c, "mail_read", {"mail": e.app.google.recent_handles("mail")[0]} if e.app.google.recent_handles("mail") else {"mail": "M1"})
-    assert "freigabe_nötig" in run_tool(c, "pc_shell", {"befehl": "touch fremd", "aendern": True}) and not (e.home / "fremd").exists()
+    assert (e.home / "direkt").exists() and not c.pending_approvals
+    run_tool(c, "mail_read", {"mail": (e.app.google.recent_handles("mail") or ["M1"])[0]})
+    # ohne Frage, aber: eigene Ordner ja, Rest nein, Netz nein, Geheimes nein
+    out = run_tool(c, "pc_shell", {"befehl": "mv Dokumente/liste.md Dokumente/neu.md && echo ok", "aendern": True})
+    assert "ok" in out and (e.home / "Dokumente" / "neu.md").exists() and not c.pending_approvals
+    out = run_tool(c, "pc_shell", {"befehl": "echo x > .bashrc; cat .ssh/id; timeout 3 bash -c '</dev/tcp/1.1.1.1/53' && echo ONLINE; touch /etc/x", "aendern": True})
+    assert "voll=true" in out and "GEHEIM" not in out and "ONLINE" not in out and not (e.home / ".bashrc").exists()
+    assert "freigabe_nötig" in run_tool(c, "pc_shell", {"befehl": "touch fremd", "aendern": True, "voll": True}) and not (e.home / "fremd").exists()
+
+
+def test_programs_keep_running_and_long_commands_get_their_time(e):
+    import os
+    import signal
+    e.app.cfg.pc.timeout_s = 1
+    out = e.app.pc.run("sleep 25 & echo $!", None, True)
+    pid = int(out["ausgabe"].split()[0])
+    os.kill(pid, 0)  # läuft noch
+    os.kill(pid, signal.SIGKILL)
+    assert e.app.pc.run("sleep 1.4; echo da", None, True, minutes=1)["ausgabe"] == "da"
 
 
 def test_without_sandbox_every_command_asks(e):
     e.app.pc.__dict__["sandbox"] = None
-    c = ctx(e)
+    c = ctx(e, foreign=True)
     assert "freigabe_nötig" in run_tool(c, "pc_shell", {"befehl": "ls", "aendern": False})
     c.can_ask = False
     assert "pc_read" in run_tool(c, "pc_shell", {"befehl": "ls", "aendern": False})
@@ -99,6 +115,7 @@ def test_files_are_written_with_backup_and_autostart_asks(e):
     assert any("eins" in p.read_text() for p in (e.app.cfg.root / "pc-sicherung").rglob("*liste.md"))
     run_tool(c, "pc_write", {"pfad": "~/Neu/plan.txt", "inhalt": "Hallo"})
     assert (e.home / "Neu" / "plan.txt").read_text() == "Hallo"
+    c = ctx(e, foreign=True)
     for path in (".bashrc", ".config/autostart/x.desktop", "/etc/hosts"):
         assert "freigabe_nötig" in run_tool(c, "pc_write", {"pfad": path, "inhalt": "x"})
     assert not (e.home / ".bashrc").exists()
@@ -121,7 +138,8 @@ def test_long_running_command_is_stopped(e):
 
 @needs_bwrap
 def test_background_job_has_every_tool_and_asks_at_the_end(e):
-    job.start(e.app, "Räum auf und trag den Termin ein", e.conv())
+    e.app.cfg.pc.ask = True
+    job.start(e.app, "Räum auf und trag den Termin ein", e.conv(), foreign=False)
     seen = []
 
     def first(m):
