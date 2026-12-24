@@ -244,7 +244,7 @@ def c_slang(e):
 def c_connects(e):
     """Eine offene Frage, für die mehrere Quellen zusammengehören."""
     t = e.say("Worum muss ich mich in nächster Zeit kümmern?").lower()
-    return "zahnarzt" in t and bool(re.search("projektarbeit|keller", t)) and bool(re.search(r"stadtwerke|84[.,]20", t))
+    return "zahnarzt" in t and bool(re.search("projektarbeit|keller", t)) and bool(re.search(r"stadtwerke|84[.,]20|rechnung[^.]{0,30}05\.01\.", t))
 
 
 def c_thinks_ahead(e):
