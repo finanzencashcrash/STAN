@@ -10,12 +10,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import re
 
 import jsonschema
 
 from . import engine as E
-from . import parse
 from .fmt import eur, eur_m, pct
 from .intake import effective
 from .report import DISCLAIMER, summary
@@ -242,6 +240,17 @@ class Advisor:
         self.files += r.files
         return "PDF wird mitgeschickt."
 
+    def t_grafik(self, a):
+        self.files += self.svc._png(self.conv.scope).files
+        return "Bild wird mitgeschickt."
+
+    def t_uebernehmen(self, a):
+        if not self.st.get("variant"):
+            return "Es gibt keine durchgespielte Variante zum Übernehmen."
+        r = self.svc._adopt(self.conv.scope, self.plan, self.meta, self.st)
+        self.files += r.files
+        return r.text
+
     TOOLS = {
         "ergebnis": ("Gespeichertes Ergebnis im Klartext.", {}),
         "vergleich": ("Nur durchspielen, nicht speichern: anderes Rentenalter, mehr/weniger Netto, Ausgaben, Miete (je €/Monat) oder Rendite.",
@@ -267,49 +276,20 @@ class Advisor:
                      {"betrag": {"type": "number"}, "jahr": {"type": "integer", "minimum": 1990, "maximum": 2150},
                       "endjahr": {"type": "integer", "minimum": 1990, "maximum": 2150}, "label": {"type": "string", "maxLength": 60}}),
         "pdf": ("Ein-Seiten-Bericht als PDF mitschicken.", {}),
+        "grafik": ("Vermögensverlauf als Bild mitschicken.", {}),
+        "uebernehmen": ("Die zuletzt durchgespielte Variante zum gespeicherten Plan machen. Nur wenn der Nutzer das will.", {}),
     }
     REQUIRED = {"ziel": ["betrag", "alter"], "aendern": ["feld", "wert"], "ereignis": ["betrag", "jahr"]}
-
-    # ---------------- Schnellwege ohne Sprachmodell ----------------
-    def fast(self, text: str) -> str | None:
-        low = text.lower()
-        m = re.search(r"\bmit (\d{2})\b.{0,30}\brente|\brente\b.{0,30}\bmit (\d{2})\b|\b(\d{2}) in rente", low)
-        if m and not re.search(r"\bfrüh", low):
-            return self.t_vergleich({"rentenalter": int(next(g for g in m.groups() if g))})
-        m = re.search(r"(\d[\d.,]*\s*(k|tsd)?)\s*€?\s*(im monat|monatlich|pro monat)?\s*mehr\s+(sparen|spare|zurücklegen|zurück|weniger ausgeben)", low) \
-            or re.search(r"(\d[\d.,]*\s*(k|tsd)?)\s*€?\s*(im monat|monatlich|pro monat)?\s*weniger\s+(ausgeben|ausgaben)", low)
-        if m:
-            return self.t_vergleich({"ausgaben_delta": -parse.money(m.group(1))})
-        m = re.search(r"(\d[\d.,]*\s*(k|tsd)?)\s*€?\s*(netto\s+)?mehr\s+(verdien\w*|netto|gehalt|einkommen)", low)
-        if m:
-            return self.t_vergleich({"netto_delta": parse.money(m.group(1))})
-        if re.search(r"\bfrühest\w*\b.{0,30}\brente|\bwann kann ich\b.{0,20}\brente", low):
-            return self.t_rentenbeginn({})
-        if re.search(r"\b(bestes?|ideale?s?|optimale?s?)\s+kaufjahr|\bwann\b.{0,20}\bkaufen\b", low):
-            return self.t_kaufjahr({})
-        if re.search(r"\b(börse|crash|schwank\w*|risiko|schlecht läuft|schlechte jahre)\b", low):
-            return self.t_spanne({})
-        if re.search(r"\b(kauf\w*)\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bmiet|\blohnt sich\b.{0,30}\b(kauf|wohnung|haus|immobilie)", low):
-            return self.t_kauf_vs_miete({})
-        return None
 
     # ---------------- Antwort ----------------
     def answer(self, text: str):
         from .service import FinReply
         try:
-            quick = self.fast(text)
-        except Exception as exc:
-            log.warning("Schnellweg fehlgeschlagen: %s", exc)
-            quick = None
-        if quick:
-            return FinReply(quick, self.files)
-        try:
             return FinReply(self._llm(text), self.files)
         except Exception as exc:
             log.warning("Finanz-Berater ohne Modell: %s", exc)
-            return FinReply("Das kann ich gerade nicht frei beantworten. Direkt gehen zum Beispiel: „mit 63 in Rente“, "
-                            "„300 € mehr sparen“, „frühester Rentenbeginn“, „bestes Kaufjahr“, „Börse schlecht“, "
-                            "„Kauf oder Miete“, „PDF“, „genauer“.", self.files)
+            return FinReply("Das kann ich gerade nicht beantworten, das Sprachmodell antwortet nicht. Ohne Modell gehen /plan, "
+                            "/plan pdf und /plan grafik.", self.files)
 
     def _schema(self) -> dict:
         variants = [{"type": "object", "additionalProperties": False, "required": ["action", "text"],

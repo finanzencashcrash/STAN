@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import re
 
-DONT_KNOW = re.compile(r"\b(wei(ß|ss) (ich )?nicht|wei(ß|ss) nicht|keine ahnung|k\.?\s?a\.?|egal|standard|"
-                       r"überspring\w*|skip|unklar|kein plan|mir egal|schätz\w*|nimm (einen|den) (standard|richtwert)\w*)\b|^\s*\?+\s*$", re.I)
 YES = re.compile(r"^\s*(ja|jo|jep|jup|yes|klar|genau|stimmt|richtig|passt|korrekt|j|y|auf jeden fall|sicher|gerne?)\b", re.I)
 NO = re.compile(r"^\s*(nein|nee|ne|nö|no|n|nicht|keine?n?|nix|nichts|null|gar nicht|eher nicht)\b", re.I)
 ZERO = re.compile(r"^\s*(0(?![.,]\d)|null|nix|nichts|keine?n?|gar nichts?|nada)\b", re.I)
@@ -94,7 +92,3 @@ def yesno(text: str) -> bool | None:
     if NO.match(text):
         return False
     return None
-
-
-def dont_know(text: str) -> bool:
-    return bool(DONT_KNOW.search(text))

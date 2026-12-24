@@ -1,11 +1,10 @@
-"""Freier Modus: keine Stichwörter, kein Abfangen – das Modell sieht immer alle Werkzeuge und entscheidet."""
+"""Keine Stichwörter, kein Abfangen – das Modell sieht immer alle Werkzeuge und entscheidet."""
 
 import pytest
 
 
 @pytest.fixture
 def free(app):
-    app.cfg.agent.free_mode = True
     return app
 
 

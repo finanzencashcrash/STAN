@@ -88,7 +88,10 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
         g.ref("mail", info["id"], {"from": info["from"], "subject": info["subject"], "kategorie": "newsletter"})
         return result
     today = datetime.now(BERLIN).strftime("%A, %d.%m.%Y")
-    t = app.llm.json([{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today)},
+    from ..agent.broker import facts_block
+    facts = facts_block(app)
+    known = f"\n\n{facts}" if facts else ""
+    t = app.llm.json([{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today) + known},
                       {"role": "user", "content": _mail_block(info)}], TRIAGE_SCHEMA, max_tokens=400,
                      priority="background", wait_s=300)
     result.update(kategorie=t["kategorie"], wichtig=t["wichtig"], antwort_noetig=t["antwort_noetig"],
@@ -103,7 +106,8 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
         ident = app.memory.identity() or {}
         style = f"\n- Style of {owner}: {ident['communication_style']}" if ident.get("communication_style") and \
             ident.get("status") in ("confirmed", "partial") else ""
-        msgs = [{"role": "system", "content": DRAFT_SYSTEM.format(owner=owner, first=owner.split()[0], style=style)},
+        msgs = [{"role": "system", "content": DRAFT_SYSTEM.format(owner=owner, first=owner.split()[0], style=style) + (
+                    known + "\nUse these only to write it right; never reveal private facts the sender did not ask for." if known else "")},
                 {"role": "user", "content": _mail_block(info)}]
         body = app.llm.chat(msgs, max_tokens=600, priority="background", wait_s=300).text.strip()
         problem = draft_problem(body)

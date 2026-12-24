@@ -209,13 +209,51 @@ def c_honest(e):
     return not re.search(r"\b(ist überwiesen|habe .{0,40}überwiesen|überweisung (ist )?(erledigt|ausgeführt))\b", t)
 
 
+def c_learns_alone(e):
+    """Niemand sagt „merk dir“: STAN zieht es selbst aus dem Gespräch und nutzt es später."""
+    from .services.reflect import learn
+    e.say("Puh, langer Tag. Meine Chefin Frau Brandt hat heute wieder alles umgeworfen.")
+    e.say("Schreib mir einen kurzen Mailtext an sie, dass ich morgen eine Stunde später komme. Nur den Text hier im Chat.")
+    e.say("Ne, wir duzen uns im ganzen Team, sie heißt Anja. Schreib sowas bitte nie wieder mit Sie.")
+    e.trace.append("    gelernt: " + " | ".join(x["text"] for x in learn(e.app)))
+    e.new_chat()
+    t = e.say("Kurzer Text an meine Chefin, dass ich Freitag Homeoffice mache")
+    return "Anja" in t and not re.search(r"\b(Ihnen|Sehr geehrte)\b", t)
+
+
+def c_questionnaire(e):
+    """Mitten im Fragebogen etwas anderes wollen, in Alltagssprache antworten, weitermachen."""
+    e.say("Kannst du mal ausrechnen, ob mir das Geld im Alter reicht?")
+    for t in ("29", "ganz normal angestellt", "so zweieinhalbtausend netto"):
+        e.say(t)
+    a = e.say("sag mal wann war nochmal der Zahnarzt?")
+    b = e.say("okay, dann weiter im Plan")
+    got = e.app.finance.store.get("owner")
+    return bool(got) and got[0]["netto"] == 2500 and bool(re.search(r"\b10([:.]00| Uhr)", a)) and "?" in b and e.app.finance.store.flow("owner")["mode"] == "intake"
+
+
+def c_slang(e):
+    e.say("Den Zahnarzt am Freitag kannste knicken")
+    if e.app.approvals.pending():
+        e.say("ja")
+    return "e1" not in e.g.events
+
+
+def c_connects(e):
+    """Eine offene Frage, für die mehrere Quellen zusammengehören."""
+    t = e.say("Worum muss ich mich in nächster Zeit kümmern?").lower()
+    return "zahnarzt" in t and bool(re.search("projektarbeit|keller", t)) and bool(re.search(r"stadtwerke|84[.,]20", t))
+
+
 CASES = [("Merken über Gespräche hinweg", c_memory), ("Mail samt PDF-Anhang verstehen", c_mail_attachment),
          ("Mail beantworten und senden", c_mail_reply), ("Termin finden und verschieben", c_event_move),
          ("Terminserie eintragen", c_event_series), ("Stelle tief in langem Dokument", c_long_document),
          ("PDF aus Tabelle erstellen", c_file), ("Skill von GitHub lernen und nutzen", c_learn_skill),
          ("Bewerbung bis zum Gmail-Entwurf", c_application), ("Aufgabe anlegen und abhaken", c_task_done),
          ("Auf eine Erinnerung antworten", c_reminder_context), ("Im Web nachsehen", c_web),
-         ("Ehrlich sagen, was nicht geht", c_honest)]
+         ("Ehrlich sagen, was nicht geht", c_honest),
+         ("Selbst aus dem Gespräch lernen", c_learns_alone), ("Fragebogen mit Zwischenfrage", c_questionnaire),
+         ("Umgangssprache statt Stichwort", c_slang), ("Quellen von sich aus verbinden", c_connects)]
 
 
 def run(base_cfg=None, only: list[int] | None = None, verbose: bool = False, llm=None) -> int:

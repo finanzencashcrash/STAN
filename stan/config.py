@@ -59,9 +59,8 @@ class AgentConfig:
     tool_result_tokens: int = 1500
     # Antwort direkt in der Schrittentscheidung erlauben: spart einen kompletten Modellaufruf
     inline_answer: bool = True
-    # Das Modell wählt bei jeder Nachricht selbst aus allen Werkzeugen (keine Stichwort-Klassen, kein Abfangen).
-    # false = früheres Verhalten mit Stichwort-Routing.
-    free_mode: bool = True
+    # In Gesprächspausen Dauerhaftes aus den eigenen Nachrichten des Owners merken (stan/services/reflect.py)
+    learn: bool = True
     # Werkzeugliste vorne im Prompt (Cache bei Folgenachrichten); false = wie früher hinter dem Kontext
     tools_in_system: bool = True
 
@@ -347,13 +346,13 @@ embed:
   doc_prefix: "passage: "
 
 agent:
-  max_steps: 14           # freier Modus: mindestens 14 Schritte / 900 s / 3000 Token je Ergebnis
+  max_steps: 14           # mindestens 14 Schritte / 900 s / 3000 Token je Ergebnis
   turn_timeout_s: 900      # Obergrenze pro Turn (Sekunden), danach antwortet STAN mit dem Stand
   history_tokens: 3000
   context_tokens: 5000
   tool_result_tokens: 3000
   inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
-  free_mode: true          # Modell entscheidet selbst; false = Stichwort-Routing wie früher
+  learn: true              # merkt sich in Gesprächspausen Fakten, Vorlieben und Korrekturen (steht unter der nächsten Antwort)
   tools_in_system: true    # Werkzeugliste vorne im Prompt (schnellere Folgenachrichten)
 
 whatsapp:

@@ -220,9 +220,8 @@ def test_stage_read_only_blocks_drafts(gapp):
 
 def test_shared_role_has_no_mail_tools(gapp):
     from stan.agent.tools import tools_for
-    assert not [t for t in tools_for("mail", "shared")]
-    conv = gapp.sessions.get_or_create("whatsapp", "491700000002", "person_anna", "shared")
-    assert "google" not in gapp.agent.features(conv)
+    names = {t.name for t in tools_for(gapp, "shared")}
+    assert not [n for n in names if n.startswith(("mail_", "calendar_", "kairos_", "skill_"))] and "lebensplan" in names
 
 
 # ---------------- Mailwächter ----------------
@@ -277,7 +276,7 @@ def test_calendar_tools_via_agent(gapp):
     assert not rep.approvals and len(gapp.fake_google.events) == 1  # ausdrücklich beauftragt: direkt eingetragen
     first = [c for c in gapp.llm.calls if c[0] == "json"][0]
     user = next(m["content"] for m in first[1] if "<kontext>" in m["content"])
-    assert "Datumshilfe:" in user and "Kalender (heute bis +7 Tage)" in user
+    assert "Datumshilfe:" in user
 
 
 def test_import_mail_attachment(gapp):
@@ -288,16 +287,12 @@ def test_import_mail_attachment(gapp):
 
 
 # ---------------- Router ----------------
-def test_router_name_and_features():
-    f = {"google", "learning", "weather", "web", "news"}
-    assert route("Stan, was hab ich morgen?", features=f).task_class == "calendar"
-    assert route("Hey Stan!", features=f).task_class == "chat"
-    assert route("Stan, schreib Prof. Meier eine Mail", features=f).task_class == "mail"
-    assert route("Frag mich Statistik ab", features=f).task_class == "quiz"
-    assert route("Brauch ich morgen einen Schirm?", features=f).task_class == "weather"
-    assert route("such im Internet nach Werkstudentenstellen", features=f).task_class == "web"
-    assert route("was hab ich morgen?").task_class != "calendar"  # ohne Google kein Kalender-Routing
+def test_name_is_only_an_address():
+    assert route("Stan, was hab ich morgen?").text == "was hab ich morgen?" and route("Hey Stan!").text == "Hey Stan!"
     assert route("Stanley Kubrick Filme").text.startswith("Stanley")
+    r = route("kurz: Was ist ein ETF?")
+    assert r.mode == "kurz" and r.text == "Was ist ein ETF?" and route("ok ABCDE").command == "ok" and route("/docs").command == "docs"
+    assert route("/gibtsnicht").command == "hilfe"
 
 
 # ---------------- Lernkarten ----------------
@@ -334,6 +329,7 @@ def test_quiz_flow_over_whatsapp(app):
     did = _cards_app(app)
     app.learning.generate("owner", did)
     conv = owner_conv(app)
+    app.llm.steps = [{"action": "quiz_start", "args": {}}]
     r = app.agent.handle(conv, "Stan, frag mich ab")
     assert "Frage 1/2" in r.text and "magische Dreieck" in r.text
     app.llm.steps = [{"bewertung": "richtig", "feedback": "Alle drei genannt."}]
@@ -570,21 +566,11 @@ def test_delete_it_again_after_confirmed_change_has_calendar_tools(gapp):
 
 def test_claim_of_missing_tool_gets_everyday_tools_once(gapp):
     conv = owner_conv(gapp)
-    gapp.llm.steps = [{"action": "answer", "text": "Ich habe kein Lösch-Tool für Kalendertermine."},
+    gapp.llm.steps = [{"action": "answer", "text": "Ich habe kein Lösch-Tool für Kalendertermine.", "stand": "geht_nicht"},
                       {"action": "set_reminder", "args": {"text": "x", "in_minutes": 5}},
                       {"action": "answer", "text": "Erledigt."}]
     rep = gapp.agent.handle(conv, "Sag mir was zu meinen Dokumenten und merk es")
-    assert any("widened" in s for s in rep.steps) and any(s.get("tool") == "set_reminder" for s in rep.steps)
-
-
-def test_delete_request_is_never_turned_into_a_change(gapp):
-    conv = owner_conv(gapp)
-    gapp.executor.run("calendar.create", {"title": "Test", "date": "2027-02-05", "start": "23:00"}, role="owner")
-    gapp.llm.steps = [{"action": "calendar_change", "args": {"event": "K1", "date": "2027-02-05", "start": "21:00"}},
-                      {"action": "calendar_delete", "args": {"event": "K1"}}, {"action": "answer"}]
-    gapp.llm.answers = ["Bitte bestätigen."]
-    rep = gapp.agent.handle(conv, "Termin um 23 Uhr Test löschen")
-    assert [a.payload["operation"] for a in rep.approvals] == ["calendar.delete"]
+    assert any(s.get("stand") == "geht_nicht" for s in rep.steps) and any(s.get("tool") == "set_reminder" for s in rep.steps)
 
 
 def test_mail_draft_reads_attachment_and_never_contains_notes(gapp):

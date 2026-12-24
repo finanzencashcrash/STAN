@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 from conftest import ingest
-from stan.agent.router import route
 from stan.services.skills import SkillError, check
 from stan.services.worker import Worker
 from test_connectors import FakeGoogle
@@ -84,10 +83,6 @@ def test_build_skill_in_chat_with_large_args(app, docs):
     assert app.llm.json_max_tokens[0] >= 2600          # ganzer Skill passt ins JSON, nichts abgeschnitten
     sk = app.skills.get("bewerbung")
     assert sk["version"] == 1 and len(sk["steps"]) == 4
-    prompt = next(m["content"] for m in app.llm.calls[0][1] if "Nachricht: Erstelle" in m["content"])
-    assert "Bausteine für Skill-Schritte" in prompt and "mail_draft" in prompt
-    offered = [v["properties"]["action"]["const"] for v in app.llm.calls[0][2]["oneOf"]]
-    assert "github_search" not in offered               # GitHub-Werkzeuge nur, wenn danach gefragt
 
 
 def test_ja_frag_nicht_jedes_mal_edits_without_asking_again(app, docs):
@@ -103,18 +98,6 @@ def test_ja_frag_nicht_jedes_mal_edits_without_asking_again(app, docs):
     sk = app.skills.get("bewerbung")
     assert sk["version"] == 2 and docs["hum"] in sk["steps"][1]["uses"]
     assert (app.layout.root / "skills" / ".history" / "bewerbung-v1.json").exists()
-
-
-def test_original_failing_sentence_routes_to_build_mode(app, docs):
-    assert route("optimiere und ergänze die fehlenden Funktionen nach Untersuchung der Dateien").task_class == "skill"
-    conv = owner_conv(app)
-    app.skills.save(bewerbung(docs))
-    app.llm.steps = [{"action": "answer", "text": "Skill bewerbung gespeichert."}]
-    app.agent.handle(conv, "Erstelle den Bewerbungs-Skill")
-    app.llm.steps = [{"action": "answer", "text": "Erledigt."}]
-    app.agent.handle(conv, "nimm noch eine Betreffzeile mit Stellenbezeichnung dazu")
-    user = [h for h in app.sessions.history(conv.conv_id) if h["role"] == "user"][-1]
-    assert user["meta"]["class"] == "skill"
 
 
 def test_edit_step_insert_delete_and_validation(app, docs):
@@ -210,14 +193,6 @@ def test_skill_command_shows_and_runs(app, docs):
     assert app.llm.calls == []
 
 
-def test_trigger_does_not_steal_other_classes(app, docs):
-    app.skills.save(bewerbung(docs))
-    conv = owner_conv(app)
-    app.agent.handle(conv, "Erinnere mich morgen an die Stellenanzeige")
-    user = [h for h in app.sessions.history(conv.conv_id) if h["role"] == "user"][-1]
-    assert user["meta"]["class"] == "reminder"
-
-
 # ---------------- GitHub ----------------
 def gh_transport(calls):
     import base64
@@ -268,14 +243,15 @@ def test_github_tools_offered_when_asked(app):
 def test_application_automation_is_installed_and_runs_from_an_ad(app):
     from conftest import ingest
     from stan.agent.loop import unwrap_answer
+    from stan.services.application import install
     ingest(app, "Lebenslauf.md", b"# Lebenslauf\nBWL-Student, Excel.")
     ingest(app, "Bewerbungsautomatisierung.md", b"# Regeln\nNichts erfinden.")
     ingest(app, "humanizer.md", b"# Humanizer\nKurze Saetze.")
     c = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
-    r = app.agent.handle(c, "Entwickle eine Automatisierung: ich schreibe dir eine Stellenanzeige, du machst das Anschreiben")
+    out = install(app)
     sk = app.skills.get("bewerbung")
-    assert "Angelegt" in r.text and sk and len(sk["documents"]) == 3 and sk["steps"][-1]["tool"] == "mail_draft"
-    r = app.agent.handle(c, "Stellenanzeige: Werkstudent Controlling bei Beispiel GmbH in Kiel, Excel erforderlich.")
+    assert "Angelegt" in out and sk and len(sk["documents"]) == 3 and sk["steps"][-1]["tool"] == "mail_draft"
+    r = app.agent.handle(c, "/skill bewerbung Werkstudent Controlling bei Beispiel GmbH in Kiel, Excel erforderlich.")
     assert "läuft" in r.text and app.llm.calls == []
     assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='skill_run'")["n"] == 1
     assert unwrap_answer('{"action": "answer", "text": "Ja,\\nfertig."}') == "Ja,\nfertig."

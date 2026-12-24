@@ -15,7 +15,7 @@ from typing import Callable
 
 from . import assumptions as A
 from . import parse
-from .fmt import eur, eur_m, pct
+from .fmt import eur, pct
 
 
 @dataclass

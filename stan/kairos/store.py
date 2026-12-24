@@ -93,21 +93,3 @@ class KairosStore:
                 return True
             except sqlite3.IntegrityError:
                 return False
-
-    # ---------------- Offener Planvorschlag (wartet auf „ja“) ----------------
-    def set_pending(self, data: dict | None) -> None:
-        with self.lock:
-            if data is None:
-                self.conn.execute("DELETE FROM pending WHERE id=1")
-            else:
-                self.conn.execute("INSERT INTO pending(id, data, at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE "
-                                  "SET data=excluded.data, at=excluded.at", (json.dumps(data, ensure_ascii=False), iso()))
-
-    def pending(self) -> dict | None:
-        with self.lock:
-            r = self.conn.execute("SELECT data, at FROM pending WHERE id=1").fetchone()
-        if not r:
-            return None
-        if (utcnow() - datetime.fromisoformat(r["at"])).total_seconds() > 3600:
-            return None
-        return json.loads(r["data"])

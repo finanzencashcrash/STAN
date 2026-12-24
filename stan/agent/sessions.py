@@ -167,6 +167,22 @@ class SessionStore:
         return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"]), "ts": r["created_at"]}
                 for r in reversed(rows)]
 
+    def since(self, after: int, *, scope: str, role: str, limit: int, days: int) -> list[dict]:
+        """Nachrichten nach Nummer `after` aus Gesprächen dieser Rolle (auch bereits zusammengefasste), älteste zuerst."""
+        from datetime import timedelta
+        from ..util import utcnow
+        rows = self.conn.execute(
+            "SELECT m.id, m.role, m.content, m.meta FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
+            "WHERE m.id>? AND c.scope=? AND c.role=? AND m.created_at>=? ORDER BY m.id LIMIT ?",
+            (after, scope, role, iso(utcnow() - timedelta(days=days)), limit)).fetchall()
+        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in rows]
+
+    def newest(self, scope: str, role: str) -> str | None:
+        """Zeitpunkt der letzten Nachricht."""
+        r = self.conn.execute("SELECT MAX(m.created_at) t FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
+                              "WHERE c.scope=? AND c.role=?", (scope, role)).fetchone()
+        return r["t"]
+
     def archive_oldest(self, conv_id: str, keep: int) -> list[dict]:
         """Ältere Turns aus dem aktiven Verlauf nehmen (bleiben gespeichert). Gibt die archivierten zurück."""
         with self._lock, self.conn:

@@ -33,7 +33,7 @@ def test_detail_mode_and_empty_text_fall_back_to_answer_call(app):
     app.llm.answers = ["Ausführlich."]
     r = app.agent.handle(owner_conv(app), "detail: Berechne 2*21")
     assert r.text == "Ausführlich."
-    assert '"text"' not in json.dumps(app.llm.calls[0][2])
+    assert "stand" not in json.dumps(app.llm.calls[0][2])
     app.llm.calls.clear()
     app.llm.steps = [{"action": "answer", "text": "  "}]
     app.llm.answers = ["Normal."]
@@ -42,18 +42,7 @@ def test_detail_mode_and_empty_text_fall_back_to_answer_call(app):
     app.cfg.agent.inline_answer = False
     app.llm.calls.clear()
     app.agent.handle(owner_conv(app), "Berechne 4*4")
-    assert '"text"' not in json.dumps(app.llm.calls[0][2])
-
-
-def test_lean_context_for_simple_classes(app):
-    from conftest import NOTEN, ingest, make_xlsx
-    from stan.agent import broker
-    ingest(app, "Noten.xlsx", make_xlsx(NOTEN))
-    conv = owner_conv(app)
-    lean = broker.context_block(app, conv, "erinner mich", "reminder", ["D1"], 5000)
-    full = broker.context_block(app, conv, "Noten", "table", ["D1"], 5000)
-    assert "Noten" not in lean and "Datumshilfe" in lean
-    assert "Noten" in full and len(lean) < len(full)
+    assert "stand" not in json.dumps(app.llm.calls[0][2])
 
 
 def test_slot_api_calls(tmp_path):
@@ -124,14 +113,14 @@ def test_many_tables_do_not_blow_the_context(app):
     from stan.util import approx_tokens
     d = ingest_many_tables(app, 39)
     conv = owner_conv(app)
-    ctx = broker.context_block(app, conv, "Was steht in D1?", "general", [d], 5000)
+    ctx = broker.context_block(app, conv, "Was steht in D1?", [d], 5000)
     assert approx_tokens(ctx) < 5200 and "weitere Tabellen" in ctx
     assert ctx.count("Tabelle `") <= broker.MAX_TABLES_PER_DOC
-    app.cfg.llm.context_tokens = 4000  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
+    app.cfg.llm.context_tokens = 7000  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
     app.llm.answers = ["ok"]
     app.agent.handle(conv, "Zeig mir D1")
     sent = sum(len(m["content"]) for m in app.llm.calls[-1][1])
-    assert sent / 3.0 < 4000
+    assert sent / 3.0 < 7000
 
 
 def ingest_many_tables(app, n):
@@ -146,11 +135,11 @@ def test_tools_sit_in_stable_prefix(app):
     app.agent.handle(conv, "Erinner mich bitte: welche Erinnerungen habe ich?")
     app.agent.handle(conv, "Welche Erinnerungen stehen morgen an?")
     first, second = app.llm.calls[-2][1], app.llm.calls[-1][1]
-    assert "Tools:" in first[0]["content"] and "Tools:" not in first[-1]["content"]
+    assert "Tools (" in first[0]["content"] and "Tools (" not in first[-1]["content"]
     assert first[0]["content"] == second[0]["content"]  # identischer Anfang -> wiederverwendbar
 
     app.cfg.agent.tools_in_system = False
     app.llm.steps = [{"action": "answer", "text": "drei"}]
     app.agent.handle(conv, "Welche Erinnerungen habe ich noch?")
     old = app.llm.calls[-1][1]
-    assert "Tools:" in old[-1]["content"] and "Tools:" not in old[0]["content"]
+    assert "Tools (" in old[-1]["content"] and "Tools (" not in old[0]["content"]

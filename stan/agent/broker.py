@@ -58,51 +58,22 @@ STEP_INSTRUCTION = """Next step as JSON:
 STEP_INSTRUCTION_INLINE = """Next step as JSON:
 - Task needs a tool (look up, create, change, delete, send)? Call it NOW: {"action": "<tool>", "args": {…}}.
 - User confirms ("ja", "mach", "los", "ok") something you proposed: call the tool now, details from the conversation.
-- {"action": "answer", "text": "<German, short, citations in [ ]>"} only for a finished result, a real question back, or chat. {hint}
+- {"action": "answer", "text": "<German, short, citations in [ ]>", "stand": "…"} only for a finished result, a real question back, or chat. {hint}
+  stand = your honest check of that text: auskunft (information, chat), ausgefuehrt (done by a tool), rueckfrage (you need a detail),
+  nicht_gefunden (not or only partly found, or you send the owner to look somewhere himself), geht_nicht (no tool or access for it), noch_offen (you announce something not yet done).
   The text states what WAS done (or the approval code), never what you are about to do.
 - Never announce ("Ich lege … an", "Einen Moment") instead of acting. Never repeat a call with identical args. Inside JSON strings quote with „…“, never with the \\" character."""
 
-# Korrektur, wenn das Modell eine Aktion nur ankündigt (höchstens einmal pro Turn)
+STANDS = ("auskunft", "ausgefuehrt", "rueckfrage", "nicht_gefunden", "geht_nicht", "noch_offen")
+# Nachfrage, wenn das Modell selbst sagt, dass es etwas nur angekündigt hat (höchstens einmal pro Turn)
 NUDGE_INSTRUCTION = ("That was only an announcement – nothing has been executed. Do not announce. "
                      "Call the matching tool now. If a detail is missing, ask one concrete question. "
                      "If nothing is to be done, give the actual result.")
 
-# Klassen ohne Dokumentbezug: kein Arbeitsset, keine Dokumentliste im Kontext (kürzerer Prompt = schneller)
 MAX_TABLES_PER_DOC = 5  # große PDFs liefern oft dutzende Tabellen: nur wenige beschreiben, Rest per Werkzeug
-LEAN_CLASSES = {"weather", "reminder", "news", "history", "research"}
 
 ANSWER_INSTRUCTION = ("Write the reply now. German, short, citations in [ ]. Report only what the tool results above "
                       "show was done; say plainly what was not executed. No announcements. Plain text, never JSON. {hint}")
-
-
-# Ankündigung statt Ergebnis: „Ich lege das jetzt an …“, „Einen Moment, ich prüfe …“, „Wird gemacht.“
-_ACT_VERBS = (r"trage|trag|lege|leg|lösche|verschiebe|sende|schicke|erstelle|setze|plane|richte|schreibe|prüfe|"
-              r"schaue|schau|suche|such|sehe|hole|kümmere|checke|lese|öffne|starte|ändere|aktualisiere|"
-              r"übernehme|notiere|vermerke|buche|storniere|räume|entferne")
-ANNOUNCE = re.compile(
-    r"\b(ich|wir)\s+(werde|werden|will|möchte|wollte)\b[^.?!]{0,80}\b\w+(en|ern|eln)\b"
-    rf"|\b(ich|wir)\s+({_ACT_VERBS})\b"
-    rf"|\b(lass|lasse)\s+mich\b"
-    r"|\b(einen|kleinen|kurzen)\s+(moment|augenblick)\b|^\s*moment(chen)?\b|\bbin gleich\b|\bgleich erledigt\b"
-    r"|\b(wird|werden)\s+(gemacht|erledigt)\b|\bsehr wohl\b|\bzu befehl\b|\bkommt sofort\b|\bschon dabei\b"
-    r"|\bmache mich\b.{0,20}\b(dran|an die arbeit)\b|(\.\.\.|…)\s*$",
-    re.I)
-# Ergebnis-Signale: Partizip/Status/Code – dann ist es keine reine Ankündigung
-RESULT = re.compile(
-    r"\b(eingetragen|angelegt|erstellt|gesetzt|gespeichert|gelöscht|verschoben|gesendet|geschickt|vermerkt|notiert|"
-    r"geplant|erledigt|geändert|aktualisiert|entfernt|importiert|gefunden|ergab|ergebnis|freigabe|"
-    r"keine (termine|mails|treffer|einträge|belege))\b|\b(ok|nein) [A-Z2-9]{5}\b|\[[A-Z]{1,3}\d+",
-    re.I)
-
-
-def is_announcement(text: str) -> bool:
-    """Kündigt der Text eine Aktion nur an (Futur/Absicht ohne Ergebnis)? Rückfragen gelten nicht als Ankündigung."""
-    t = (text or "").strip()
-    if not t or len(t) > 600:
-        return False
-    if t.rstrip(" )").endswith("?"):
-        return False
-    return bool(ANNOUNCE.search(t)) and not RESULT.search(t)
 
 
 def profile_block(identity: dict) -> str:
@@ -193,19 +164,12 @@ def date_help() -> str:
     return "Datumshilfe: " + ", ".join(f"{wd[d.weekday()]} {d.strftime('%Y-%m-%d')}" for d in days)
 
 
-def context_block(app, conv, text: str, task_class: str, working_set: list[str], budget_tokens: int) -> str:
-    from datetime import timedelta
+def context_block(app, conv, text: str, working_set: list[str], budget_tokens: int) -> str:
     from ..util import BERLIN, utcnow
     now = utcnow().astimezone(BERLIN)
     wd = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     parts = [f"Jetzt: {wd[now.weekday()]}, {berlin()} (Europe/Berlin)"]
-    if task_class in ("calendar", "planning", "mail", "memory", "reminder"):
-        # deterministische Datumshilfe: kleine Modelle verrechnen sich sonst bei „nächsten Freitag“
-        days = [now + timedelta(days=i) for i in range(1, 15)]
-        parts.append("Datumshilfe: " + ", ".join(f"{wd[d.weekday()][:2]} {d.strftime('%Y-%m-%d')}" for d in days))
     used = approx_tokens("\n".join(parts))
-    if task_class in LEAN_CLASSES:
-        return "\n\n".join(parts)
     if working_set:
         lines = ["Arbeitsset – Dokumente dieser Unterhaltung (in dieser Reihenfolge relevant):"]
         for did in working_set:
@@ -218,7 +182,7 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
                 ds = app.tables.get(conv.scope, ds_id)
                 if not ds:
                     continue
-                sample = app.tables.sample(conv.scope, ds, 3) if task_class in ("table", "calc", "general") and n < 3 else None
+                sample = app.tables.sample(conv.scope, ds, 3) if n < 3 else None
                 desc = "  " + ds.describe(sample).replace("\n", "\n  ")
                 if len(desc) > 1400:
                     desc = desc[:1400] + " …"
@@ -238,22 +202,17 @@ def context_block(app, conv, text: str, task_class: str, working_set: list[str],
         parts.append(block)
         used += approx_tokens(block)
 
-    if task_class in ("knowledge", "general", "documents"):
-        hits = app.search(conv.scope).search(text, k=5, document_ids=None)
-        if hits:
-            lines = ["Vorab gefundene Belege (können unpassend sein):"]
-            for h in hits:
-                snippet = re.sub(r"\s+", " ", h.text)[:700]
-                line = f"- [{h.cite()}] {h.title}: {snippet}"
-                if used + approx_tokens(line) > budget_tokens:
-                    break
-                lines.append(line)
-                used += approx_tokens(line)
-            parts.append("\n".join(lines))
-    if conv.role != "shared" and task_class in ("planning", "memory", "calendar"):
-        active = app.memory.active_context()
-        if active.strip():
-            parts.append("Aktiver Kontext (Auszug):\n" + active[:1500])
+    hits = app.search(conv.scope).search(text, k=5, document_ids=None)
+    if hits:
+        lines = ["Vorab gefundene Belege (können unpassend sein):"]
+        for h in hits:
+            snippet = re.sub(r"\s+", " ", h.text)[:700]
+            line = f"- [{h.cite()}] {h.title}: {snippet}"
+            if used + approx_tokens(line) > budget_tokens:
+                break
+            lines.append(line)
+            used += approx_tokens(line)
+        parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
 
@@ -314,6 +273,17 @@ def facts_block(app) -> str:
     return "Merkliste (vom Owner, gilt immer):\n" + "\n".join(f"- {f['id']}: {f['text']}" for f in fs) if fs else ""
 
 
+def running_block(app, conv) -> str:
+    """Was in diesem Gespräch gerade läuft oder pausiert – das Modell entscheidet, ob die Nachricht dazu gehört."""
+    fl = app.finance.store.flow(conv.scope)
+    if fl and fl["mode"] == "paused":
+        return "Offen: Lebensplan-Fragebogen pausiert (weitermachen: lebensplan was=weiter)."
+    got = app.finance.store.get(conv.scope)
+    if got and got[1].get("status") == "done":
+        return "Fertiger Lebensplan vorhanden (Fragen dazu: lebensplan was=frage)."
+    return ""
+
+
 def open_items_block(app, limit: int = 14) -> str:
     """Offene Aufgaben, Deadlines und Notizen mit Kennzeichnung, was überfällig ist."""
     from ..util import BERLIN, utcnow
@@ -353,7 +323,7 @@ def render_entry(h: dict) -> str:
     meta = h.get("meta") or {}
     if meta.get("actions"):
         return f"{content}\n[Aktionen: {action_line(meta['actions'])}]"
-    announce = meta["announce"] if "announce" in meta else (not meta.get("quiz") and is_announcement(content))
+    announce = bool(meta.get("announce"))
     if announce:
         return f"{content}\n[Nur angekündigt – nichts ausgeführt.]"
     return content
@@ -409,8 +379,7 @@ def summarize(app, previous: str, dropped: list[dict]) -> str:
                 secs["Offen"].append(f"- Freigabe {a['code']}: {(a.get('text') or a['op'])[:100]} (wartet auf ok {a['code']})")
             elif a.get("status") in ("erledigt", "abgelehnt"):
                 secs["Erledigt"].append(f"- {a['op']}: {a['status']}" + (f" – {a['text'][:100]}" if a.get("text") else ""))
-        announce = meta["announce"] if "announce" in meta else is_announcement(flat)
-        if announce or meta.get("quiz") or not flat:
+        if meta.get("announce") or meta.get("quiz") or not flat:
             continue
         flat = re.sub(r"Freigabe nötig \[[A-Z2-9]{5}\].*$", "", flat).strip()
         if flat:

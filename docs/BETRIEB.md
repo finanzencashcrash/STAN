@@ -597,14 +597,31 @@ und Kairos-Eingang. Kein Senden, Löschen oder Termine. Nach dem Lesen privater 
 gesperrt. `/stop` hält auch die Prüfaufgaben an. Nach drei Fehlschlägen in Folge kommt eine Meldung.
 Einstellungen: `stan.yaml` → `checks:` (enabled, max_active, max_steps).
 
-## Freier Modus (Standard)
+## Wer entscheidet
 
-Das Modell sieht bei jeder Nachricht dieselbe vollständige Werkzeugliste und entscheidet selbst. Es gibt keine
-Stichwort-Klassen mehr und nichts wird vorher abgefangen. Fest bleiben: Befehle mit `/`, Bestätigungen, ein gerade
-laufender Fragebogen und die Sicherungen (Freigaben, Vorsicht nach fremden Inhalten). Zurück zum alten Verhalten:
-`agent: {free_mode: false}`. 
+Das Modell. Es sieht bei jeder Nachricht dieselbe Werkzeugliste, dazu Merkliste und offene Punkte, und wählt selbst.
+Stichwörter lösen nichts aus. Einen zweiten, festen Weg gibt es nicht mehr (die Einstellung `free_mode` entfällt und
+wird ignoriert, falls sie noch in `stan.yaml` steht).
 
-**Prüfen, ob alles wirklich funktioniert:** `stan eval` spielt 13 echte Aufträge mit deinem Modell durch (Mail mit
+- **Fragebogen (Lebensplan) und Abfrage:** Ist eine Frage offen, beurteilt das Modell, ob deine Nachricht die Antwort
+  ist, eine Rückfrage oder etwas anderes. Bei etwas anderem pausiert der Fragebogen und du bekommst direkt deine Antwort.
+- **Selbstprüfung:** Zu jeder Antwort gibt das Modell an, wie es steht (erledigt, nicht gefunden, geht nicht, noch
+  offen). Passt das nicht zu dem, was wirklich gelaufen ist, muss es einmal nachbessern.
+- **Fest im Code bleibt nur die Sicherheit:** Befehle mit `/`, ja/nein bei Freigaben, STOP, Bestätigung vor Senden,
+  Löschen und Ändern, Vorsicht nach fremden Inhalten.
+
+## STAN lernt aus euren Gesprächen
+
+Ruht das Gespräch zehn Minuten, liest STAN das Neue noch einmal durch und merkt sich, was dauerhaft gilt: Fakten,
+Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast. Veraltetes wird ersetzt.
+
+- Gelernt wird nur aus deinen eigenen Nachrichten. Zu jedem Eintrag muss das Modell ein wörtliches Zitat von dir
+  liefern, das der Code nachprüft. Mails, Webseiten, Dokumente, lange eingefügte Texte und geteilte Kontakte zählen nicht.
+- Unter der nächsten Antwort steht einmal, was neu gemerkt wurde. Alles Gemerkte steht in `/aufgaben`; „vergiss N3“ löscht.
+- Das Gemerkte wirkt überall: im Gespräch, in Mailentwürfen, Prüfaufgaben und Skills.
+- Abschalten: `agent: {learn: false}` in `stan.yaml`.
+
+**Prüfen, ob alles wirklich funktioniert:** `stan eval` spielt 17 echte Aufträge mit deinem Modell durch (Mail mit
 Anhang verstehen und beantworten, Termin verschieben, PDF erstellen, Skill von GitHub lernen, Bewerbung bis zum
 Entwurf …). Postfach, Kalender, Web und GitHub sind dabei simuliert, deine Daten bleiben unberührt. Bewertet wird das
 Ergebnis. Einzelne Fälle: `stan eval 8 9`, Verlauf ansehen: `-v`.

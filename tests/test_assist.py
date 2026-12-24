@@ -11,7 +11,6 @@ import httpx
 
 from conftest import ingest
 
-from stan.agent.router import route
 from stan.channels.base import Inbound, mergeable
 from stan.util import BERLIN
 
@@ -59,17 +58,6 @@ def collect(app, msgs, wait=1.5):
 
 
 # ---------------- Router ----------------
-def test_router_new_classes():
-    assert route("Erinnere mich morgen um 9 an den Termin beim Zahnarzt", features=F).task_class == "reminder"
-    assert route("erinner mich in 20 minuten an die wäsche", features=F).task_class == "reminder"
-    assert route("was hab ich dir letzte woche zur Bachelorarbeit gesagt", features=F).task_class == "history"
-    assert route("Recherchier Wärmepumpen-Förderung 2027", features=F).task_class == "research"
-    assert route("Recherchier Wärmepumpen-Förderung 2027").task_class != "research"  # ohne Websuche keine Recherche
-    assert route("such im internet nach Mensa Köln", features=F).task_class == "web"
-    assert route("Merk dir: Bewerbung bei Bosch").task_class == "memory"
-    assert route("/woche").command == "woche" and route("/erinnerungen").command == "erinnerungen"
-
-
 # ---------------- Self-Chat + WhatsApp-Payload ----------------
 def test_self_chat_is_owner_and_payload_fields(app):
     app.cfg.whatsapp.owner_numbers = []
@@ -206,7 +194,7 @@ def test_reminder_tool_deliver_and_recur(app):
     r = app.agent.handle(conv, "erinner mich in 20 minuten an die wäsche")
     assert r.steps[0]["tool"] == "set_reminder" and "erledigt" in r.steps[0]["result"]
     tools_offered = json.dumps(app.llm.calls[0][2])
-    assert "set_reminder" in tools_offered and "mail_draft" not in tools_offered
+    assert "set_reminder" in tools_offered
     rs = app.reminders.list("owner")
     assert len(rs) == 1 and rs[0]["id"] == "R1"
     assert app.reminders.deliver() == 0  # noch nicht fällig
@@ -305,7 +293,7 @@ def test_research_background_task_creates_document(app):
     app.web.resolve_host = lambda host, port: [(None, None, None, None, ("93.184.216.34", port))]
     sent = []
     app.channels.notify_owner = lambda text, **kw: sent.append(text) or True
-    out = app.agent.handle(owner_conv(app), "Recherchier Wärmepumpen Förderung 2027").text
+    out = app.agent.handle(owner_conv(app), "/recherche Wärmepumpen Förderung 2027").text
     assert "Hintergrund" in out and app.llm.calls == []
     app.llm.steps = [{"queries": ["Wärmepumpe Förderung 2027", "BAFA Wärmepumpe"]}]
     app.llm.answers = ["Kurzfazit\nBis zu 30 % Zuschuss [1], KfW-Bonus 20 % [2].\n\nDetails\n- BAFA 30 % [1]"]
@@ -317,7 +305,7 @@ def test_research_background_task_creates_document(app):
             or "Recherche" in (m.get("title") or "")]
     assert docs, app.documents.list("owner")
     # gleiches Thema am selben Tag wird nicht doppelt gestartet
-    assert "bereits" in app.agent.handle(owner_conv(app), "Recherchier Wärmepumpen Förderung 2027").text
+    assert "bereits" in app.agent.handle(owner_conv(app), "/recherche Wärmepumpen Förderung 2027").text
 
 
 def test_research_refuses_personal_terms(app):

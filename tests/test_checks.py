@@ -4,7 +4,6 @@ from datetime import datetime
 
 import pytest
 
-from stan.agent.router import route
 from stan.services import checks as C
 from stan.util import BERLIN
 
@@ -19,14 +18,6 @@ def make(app, **kw):
     r = app.executor.run("check.create", a, role="owner")
     assert r.ok, r.message
     return app.checks.get(r.data["id"])
-
-
-def test_router_recognises_recurring_checks():
-    for t in ["Prüf jeden Freitag, ob Mails unbeantwortet sind", "Schau täglich um 8 nach neuen Werkstudentenstellen",
-              "Welche Prüfaufgaben habe ich?", "Überwach für mich die Mietangebote und behalt sie im Auge"]:
-        assert route(t).task_class == "checks", t
-    assert route("Erinner mich jeden Montag um 9 ans Prüfen der Belege").task_class == "reminder"
-    assert route("Prüf mal die Rechnung").task_class != "checks"
 
 
 def test_schedule_next_run():
@@ -112,7 +103,7 @@ def test_repeated_failures_notify_once(app):
 
 def test_shared_contacts_cannot_use_checks(app):
     from stan.agent.tools import tools_for
-    assert tools_for("checks", "shared") == []
+    assert not [t for t in tools_for(app, "shared") if t.name.startswith("check_")]
 
 
 def test_yes_to_offer_switches_to_check_tools(app):

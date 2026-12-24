@@ -20,15 +20,27 @@ class FakeLLM:
         self.answers: list = []
         self.calls: list = []
         self.json_max_tokens: list = []
+        self.means: dict = {}
         self.last = None
 
+    # Was das (gespielte) Modell auf eine offene Frage hin versteht; alles nicht Genannte ist eine Antwort
+    MEANS = {"weiß nicht": "weiss_nicht", "keine Ahnung": "weiss_nicht", "zurück": "zurueck", "pause": "pause", "abbrechen": "abbrechen",
+             "fertig": "beenden", "doch richtig": "doch_richtig", "karte falsch": "karte_falsch"}
+
     def json(self, messages, schema, slot=None, max_tokens=512, **kw):
+        if "art" in schema.get("properties", {}) and "wert" in schema["properties"]:
+            text = messages[-1]["content"].split("<nachricht>\n")[1].split("\n</nachricht>")[0]
+            got = self.means.get(text) or self.MEANS.get(text, "antwort")
+            return {"art": got, "wert": ""} if isinstance(got, str) else {"art": got[0], "wert": got[1]}
         self.calls.append(("json", messages, schema))
         self.json_max_tokens.append(max_tokens)
         if not self.steps:
             return {"action": "answer"}
         nxt = self.steps.pop(0)
-        return nxt(messages) if callable(nxt) else nxt
+        nxt = nxt(messages) if callable(nxt) else nxt
+        if isinstance(nxt, dict) and nxt.get("action") == "answer" and "text" in nxt and '"stand"' in str(schema).replace("'", '"'):
+            nxt = {"stand": "auskunft", **nxt}
+        return nxt
 
     def chat(self, messages, slot=None, max_tokens=None, json_schema=None, on_token=None, **kw):
         self.calls.append(("chat", messages, None))
@@ -53,7 +65,6 @@ def app(tmp_path, monkeypatch):
     (cfg_path.parent / "secrets.env").write_text("STAN_WEB_SECRET=test-secret-123456789\n"
                                                  "STAN_SIDECAR_TOKEN=sidecar-token-abcdefghijklmnop\n")
     a = App(load_config(cfg_path))
-    a.cfg.agent.free_mode = False  # die Stichwort-Tests; der freie Modus hat eigene (test_free.py)
     a.__dict__["llm"] = FakeLLM()
     return a
 

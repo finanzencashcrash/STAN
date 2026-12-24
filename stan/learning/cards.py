@@ -56,8 +56,10 @@ GRADE_SYSTEM = """You are STAN, grading a flashcard answer. Output only JSON.
 - feedback: German, one short sentence, du-form, dry JARVIS-like wit allowed. No emojis."""
 
 NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
-STOP_WORDS = re.compile(r"^\s*(fertig|stopp?|ende|abbrechen|aufhören|genug|schluss)\s*[.!]?\s*$", re.I)
-SKIP_WORDS = re.compile(r"^\s*(weiß (ich )?nicht|weiss (ich )?nicht|keine ahnung|k\.?a\.?|\?+|pass|überspringen|skip)\s*[.!]?\s*$", re.I)
+MEANINGS = {"weiss_nicht": "weiß die Antwort nicht oder will die Karte überspringen", "beenden": "will die Abfrage beenden",
+            "doch_richtig": "widerspricht der letzten Bewertung: war doch richtig bzw. gewusst",
+            "karte_falsch": "sagt, dass die letzte Karte selbst fehlerhaft ist",
+            "anderes": "will gerade etwas anderes von STAN, was mit der Karte nichts zu tun hat"}
 GRADES = {1: "nicht gewusst", 2: "schwer", 3: "gut", 4: "leicht"}
 
 
@@ -258,20 +260,25 @@ class Learning:
                                                              f"Antwort: {answer}"}], GRADE_SCHEMA, max_tokens=160)
         return out["bewertung"], out.get("feedback", "")
 
-    def answer(self, conv, text: str) -> str:
-        """Nächste Nachricht während einer Abfrage verarbeiten."""
+    def answer(self, conv, text: str) -> str | None:
+        """Nächste Nachricht während einer Abfrage verarbeiten; None = gehört nicht zur Abfrage."""
         state = dict(conv.state or {})
         q = state["quiz"]
         cards = q["cards"]
-        low = text.strip().lower()
-        if STOP_WORDS.match(text):
+        from ..agent.intent import meaning
+        now = self.get(cards[q["i"]]) if q["i"] < len(cards) else None
+        art, _ = meaning(self.app, (f"Karteikarte: {now['question']}" if now else "") + (" (Bewerte dich mit 1–4.)" if q.get("await_grade") else ""),
+                         text, MEANINGS, {"fertig": "beenden", "weiß nicht": "weiss_nicht", "doch richtig": "doch_richtig"})
+        if art == "anderes":
+            return None
+        if art == "beenden":
             return self._finish(conv, q)
-        if re.match(r"^\s*karte (ist )?falsch", low) and q.get("last"):
+        if art == "karte_falsch" and q.get("last"):
             self.app.executor.run("learning.flag", {"card_id": q["last"], "reason": text[:150]}, scope=conv.scope,
                                   role="runtime")
             return f"Karte {q['last']} gemeldet und aus der Abfrage genommen.\n\n" + \
                 (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards)) if q["i"] < len(cards) else self._finish(conv, q))
-        if re.match(r"^\s*doch (richtig|gewusst)", low) and q.get("last") and q.get("last_verdict") in ("falsch", "teilweise"):
+        if art == "doch_richtig" and q.get("last") and q.get("last_verdict") in ("falsch", "teilweise"):
             self.app.executor.run("learning.review", {"card_id": q["last"], "grade": 3, "verdict": "korrigiert"},
                                   scope=conv.scope, role="runtime")
             q[q["last_verdict"]] -= 1
@@ -297,7 +304,7 @@ class Learning:
             answer_text = q.get("pending_answer", "")
         else:
             answer_text = text
-            if SKIP_WORDS.match(text):
+            if art == "weiss_nicht":
                 verdict, feedback, grade = "falsch", "", 1
             elif self.cfg.llm_grading:
                 try:
@@ -324,13 +331,13 @@ class Learning:
         q["last"], q["last_verdict"] = card["card_id"], verdict
         q["i"] += 1
         icon = {"richtig": "Richtig.", "teilweise": "Teilweise.", "falsch": "Nicht ganz."}[verdict]
-        if SKIP_WORDS.match(answer_text or "") and verdict == "falsch":
+        if art == "weiss_nicht" and verdict == "falsch":
             icon = "Dann zur Auflösung."
         fb = f" {feedback}" if feedback else ""
         msg = f"{icon}{fb}\nMusterlösung: {card['answer']} [{card['document_id']}@{card['locator']}]"
         if verdict == "falsch" and cards.count(card["card_id"]) < 2:
             cards.append(card["card_id"])  # am Ende der Runde noch einmal
-        if verdict != "richtig" and self.cfg.llm_grading and not SKIP_WORDS.match(answer_text or ""):
+        if verdict != "richtig" and self.cfg.llm_grading and art != "weiss_nicht":
             msg += "\n(Falsch bewertet? „doch richtig“)"
         self.app.sessions.set_state(conv.conv_id, state)
         conv.state = state

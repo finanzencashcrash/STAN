@@ -226,15 +226,6 @@ class SkillStore:
         new["steps"] = steps
         return self.save(new)
 
-    def match(self, text: str) -> dict | None:
-        """Skill, dessen Auslöser im Text vorkommt (Wortgrenze), sonst None."""
-        low = (text or "").lower()
-        for sk in self.list():
-            for t in sk.get("trigger") or []:
-                if re.search(rf"(?<!\w){re.escape(t)}", low):
-                    return sk
-        return None
-
 
 # ---------------- Ausführung ----------------
 def _latest(app, scope: str, doc_id: str) -> dict | None:
@@ -307,13 +298,17 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     outputs: list[dict] = []
     now = datetime.now(BERLIN)
     system = SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {now.day}. {MONTHS[now.month - 1]} {now.year}"
+    from ..agent.broker import facts_block
+    facts = facts_block(app) if scope == "owner" else ""
+    if facts:  # Vorlieben und Korrekturen gelten auch hier
+        system += f"\n\n{facts}\nBeachte davon, was diesen Schritt betrifft."
     error = None
     doubt: list[str] = []
     n = len(sk["steps"])
     for i, st in enumerate(sk["steps"], 1):
         uses = st.get("uses") or (["eingabe"] + ([f"schritt{i - 1}"] if i > 1 else []))
         # Budget: Slot minus Antwort und Gerüst, gleichmäßig auf die genannten Daten verteilt
-        budget_chars = max(3000, (n_ctx - cfg.step_tokens - 1200) * 3)
+        budget_chars = max(3000, (n_ctx - cfg.step_tokens - 1200) * 3 - len(facts))
         vals = {}
         for ref in uses:
             if ref.startswith("D") and ref not in values:

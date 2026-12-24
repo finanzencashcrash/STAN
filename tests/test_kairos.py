@@ -60,39 +60,38 @@ def test_snapshot_outbox_ack_roundtrip(kapp):
     c = client(kapp)
     assert c.post("/kairos/v1/snapshot", headers=h, json=snapshot()).json()["ok"]
     me = conv(kapp)
-    r = kapp.agent.handle(me, "Kairos: Rückruf Meier morgen 14 Uhr")
-    assert "Notiert für Kairos" in r.text
+    assert "Notiert für Kairos" in kapp.agent.handle(me, "/eingang Rückruf Meier morgen 14 Uhr").text and not kapp.llm.calls
     items = c.get("/kairos/v1/outbox", headers=h).json()["items"]
     assert items and items[0]["kind"] == "capture" and items[0]["text"] == "Rückruf Meier morgen 14 Uhr"
     assert c.post("/kairos/v1/outbox/ack", headers=h, json={"acks": [{"id": items[0]["id"], "inboxIds": ["i1"]}]}).json()["acked"] == 1
     assert c.get("/kairos/v1/outbox", headers=h).json()["items"] == []
     # im eigenen Verlauf, damit Folge-Nachrichten Bezug haben
-    assert kapp.sessions.history(me.conv_id, 20)[0]["content"].startswith("Kairos:")
+    assert kapp.sessions.history(me.conv_id, 20)[0]["content"].startswith("/eingang")
 
 
-def test_queries_answer_from_snapshot_without_llm(kapp):
+def test_commands_answer_from_snapshot_without_llm(kapp):
     kapp.kairos.store.put_snapshot(snapshot())
     me = conv(kapp)
-    r = kapp.agent.handle(me, "Wie sieht mein Tagesplan aus?")
+    r = kapp.agent.handle(me, "/kairos plan")
     assert "09:00–10:00 Zahnarzt" in r.text and "10:15–11:15 Steuererklärung (überfällig)" in r.text
     assert "Stand von Kairos: heute" in r.text
-    assert "Firma Kühl" in kapp.agent.handle(me, "Worauf warte ich gerade?").text
-    assert "Steuererklärung" in kapp.agent.handle(me, "Was ist überfällig?").text
+    assert "Firma Kühl" in kapp.agent.handle(me, "/kairos warten").text
+    assert "Steuererklärung" in kapp.agent.handle(me, "/kairos überfällig").text
     assert "Fitnessstudio" in kapp.agent.handle(me, "/kairos fristen").text
     assert "Mo Zahnarzt" in kapp.agent.handle(me, "/kairos woche").text
     assert kapp.llm.calls == []
 
 
-def test_plan_proposal_needs_yes(kapp):
-    me = conv(kapp)
-    kapp.llm.steps = [{"titel": "Umzug", "schritte": [
+def test_model_reads_kairos_and_files_a_plan(kapp):
+    kapp.kairos.store.put_snapshot(snapshot())
+    kapp.llm.steps = [{"action": "kairos_read", "args": {"was": "aufgaben"}},
+                      lambda m: {"action": "answer", "text": "Du wartest auf Firma Kühl." if "Firma Kühl" in m[-1]["content"] else "?"}]
+    assert kapp.agent.handle(conv(kapp), "Wer schuldet mir noch was?").text == "Du wartest auf Firma Kühl."
+    kapp.llm.steps = [{"action": "kairos_plan", "args": {"titel": "Umzug", "schritte": [
         {"text": "Kartons besorgen", "minuten": 30, "fertig": "20 Kartons da"},
-        {"text": "Nachsendeauftrag stellen", "minuten": 15, "fertig": "Bestätigung per Mail"}]}]
-    r = kapp.agent.handle(me, "Plan mir den Umzug im März")
-    assert "Vorschlag für „Umzug“" in r.text and "(ja/nein)" in r.text
-    assert kapp.kairos.store.pending_items() == []  # noch nichts in der Warteschlange
-    r = kapp.agent.handle(me, "ja")
-    assert "Kairos-Eingang" in r.text
+        {"text": "Nachsendeauftrag stellen", "minuten": 15, "fertig": "Bestätigung per Mail"}]}},
+        {"action": "answer", "text": "Liegt im Eingang.", "stand": "ausgefuehrt"}]
+    kapp.agent.handle(conv(kapp), "Mach mir den Umzug klein")
     item = kapp.kairos.store.pending_items()[0]
     assert item["kind"] == "plan" and item["steps"][0] == {"text": "Kartons besorgen", "minutes": 30, "done": "20 Kartons da"}
 
@@ -128,12 +127,3 @@ def test_kairos_store_in_backup():
     assert "kairos" in BACKUP["include"]
 
 
-def test_calendar_requests_are_not_swallowed_by_kairos(kapp):
-    kapp.kairos.store.put_snapshot(snapshot())
-    me = conv(kapp)
-    for t in ["Nimm nen Kalendereintrag vor (nicht in Kairos sondern direkt in meinem Kalender) 15-22 Uhr Weihnachtsmarkt",
-              "Du hast die Google API, Kairos hat damit nichts zu tun, pack ihn in meinen Kalender, mit dem Termin von morgen "
-              "hat das nichts zu tun check ich nicht",
-              "Ja und du sollst jetzt den Termin heute 15-22 Uhr anlegen"]:
-        assert kapp.kairos.handle(me, t) is None, t
-    assert kapp.kairos.handle(me, "Siehst du mein Kairos Programm?") is not None

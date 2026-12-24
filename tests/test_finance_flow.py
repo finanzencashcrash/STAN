@@ -27,12 +27,13 @@ def test_parse_alltagszahlen():
     assert parse.money_month("42k im Jahr") == 3500 and parse.money("nichts") == 0 and parse.money("1,5 Mio") == 1.5e6
     assert parse.percent("3,5 %") == 0.035 and parse.percent("4") == 0.04 and parse.percent("0,02") == 0.02
     assert parse.year("in 5 Jahren", 2026) == 2031 and parse.year("mit 35", 2026, 30) == 2031
-    assert parse.dont_know("keine Ahnung") and parse.dont_know("weiß ich nicht") and not parse.dont_know("3000")
 
 
 def test_intake_one_question_per_message_then_result(app):
     c = conv(app)
+    app.llm.steps = [{"action": "lebensplan", "args": {"was": "starten"}}]
     r = say(app, c, "Stan, rechne mal meinen Lebensplan durch")
+    app.sessions.reset(c.conv_id)
     assert "Wie alt bist du?" in r.text and "keine Anlage" in r.text and r.text.startswith("Gern") and "(1) Wie alt" in r.text
     r = say(app, c, "29")
     assert "Was machst du gerade?" in r.text and "(2) " in r.text and r.text.count("?") <= 2
@@ -59,6 +60,7 @@ def test_result_survives_reset_without_new_questions(app):
     say(app, c, "/neu")
     r = say(app, c, "/plan")
     assert r.text == before and "Wie alt" not in r.text
+    app.llm.steps = [{"action": "lebensplan", "args": {"was": "zeigen"}}]
     r = say(app, c, "Zeig mir nochmal mein Ergebnis")
     assert r.text == before
 
@@ -90,7 +92,9 @@ def test_back_pause_and_plausibility(app):
     assert "ohne Miete" in r.text  # wieder die Ausgaben-Frage
     r = say(app, c, "pause")
     assert "Pausiert" in r.text
+    app.llm.steps = [{"action": "lebensplan", "args": {"was": "weiter"}}]
     r = say(app, c, "weiter")
+    assert "Fragebogen pausiert" in app.llm.calls[-1][1][-1]["content"]
     assert "ohne Miete" in r.text
 
 
@@ -120,44 +124,53 @@ def test_property_purchase_and_existing_property(app):
 
 
 def test_followups_what_if_adopt_and_pdf(app):
+    """Folgefragen zum Plan: Das Modell wählt die Rechnung, die Zahlen kommen aus dem Rechenkern."""
     c = conv(app)
     say(app, c, "/plan", *QUICK)
-    r = say(app, c, "Was wäre, wenn ich mit 63 in Rente gehe?")
-    assert "Rente mit 63" in r.text and "übernehmen" in r.text
-    r = say(app, c, "übernehmen")
-    assert "Übernommen" in r.text and app.finance.store.get("owner")[0]["rentenalter"] == 63
+
+    def ask(text, tool, args=None, was="frage"):
+        app.llm.steps = [{"action": "lebensplan", "args": {"was": was, "frage": text}}, {"action": tool, "args": args or {}},
+                         lambda m: {"action": "answer", "text": m[-1]["content"]}]
+        return say(app, c, text)
+    assert "Rente mit 63" in ask("Und wenn ich mit 63 aufhöre?", "vergleich", {"rentenalter": 63}).text
+    assert "Übernommen" in ask("Ja, so machen wir das", "uebernehmen").text and app.finance.store.get("owner")[0]["rentenalter"] == 63
     assert any(n.startswith("Vorheriger Plan") for n in app.finance.store.names("owner"))
-    r = say(app, c, "Schick mir das PDF")
-    assert r.files and r.files[0][1][:4] == b"%PDF"
-    r = say(app, c, "Wann kann ich frühestens in Rente?")
-    assert "Frühester Rentenbeginn" in r.text
-    r = say(app, c, "Was passiert, wenn die Börse schlecht läuft?")
-    assert "8 von 10" in r.text
-    r = say(app, c, "300 € mehr sparen")
-    assert "weniger Ausgaben" in r.text
-    assert app.llm.calls == []  # alles ohne Sprachmodell
+    assert ask("Gib mir das zum Ausdrucken", "pdf").files[0][1][:4] == b"%PDF"
+    assert "Frühester Rentenbeginn" in ask("Ab wann reicht es?", "rentenbeginn").text
+    assert "8 von 10" in ask("Und wenn es an der Börse kracht?", "spanne").text
+
+
+def test_everyday_answers_are_understood(app):
+    """„So zweieinhalb“ hat keine Ziffer, „2 bis 3, eher 2500“ mehrere: Dann zählt, was das Modell verstanden hat."""
+    c = conv(app)
+    say(app, c, "/plan", "29", "1")
+    app.llm.means = {"so zweieinhalb netto": ("antwort", "2500 € im Monat"), "irgendwas zwischen 1000 und 1400, sag 1300": ("antwort", "1300 €")}
+    say(app, c, "so zweieinhalb netto", "2", "irgendwas zwischen 1000 und 1400, sag 1300")
+    plan = app.finance.store.get("owner")[0]
+    assert plan["netto"] == 2500 and plan["fixkosten"] == 1300
 
 
 def test_llm_advisor_changes_plan_with_tools(app):
     c = conv(app)
     say(app, c, "/plan", *QUICK)
-    app.llm.steps = [{"action": "aendern", "args": {"feld": "netto", "wert": 3200}},
+    app.llm.steps = [{"action": "lebensplan", "args": {"was": "frage", "frage": "Netto jetzt 3200"}},
+                     {"action": "aendern", "args": {"feld": "netto", "wert": 3200}},
                      {"action": "answer", "text": "Erledigt, dein Netto steht jetzt auf 3.200 €."}]
     r = say(app, c, "Ich hab eine Gehaltserhöhung bekommen, netto sind es jetzt 3200")
     assert "3.200" in r.text and app.finance.store.get("owner")[0]["netto"] == 3200
-    sysmsg = app.llm.calls[0][1][0]["content"]
-    user = app.llm.calls[0][1][1]["content"]
+    sysmsg = app.llm.calls[1][1][0]["content"]
+    user = app.llm.calls[1][1][1]["content"]
     assert "Finanzrechner" in sysmsg and "<plan>" in user and "Netto 2.800" in user
     assert app.finance.store.get("owner")[0]["profil"]["netto"] == 3200
-    assert app.sessions.history(c.conv_id, 50) == []
 
 
 def test_other_topic_pauses_intake(app):
     c = conv(app)
     say(app, c, "/plan", "29", "1")
+    app.llm.means = {"Erinner mich morgen um 9 an den Zahnarzt": "anderes"}
     r = say(app, c, "Erinner mich morgen um 9 an den Zahnarzt")
-    assert "pausiert" in r.text
-    r = say(app, c, "weiter")
+    assert "pausiert" in r.text and app.finance.store.get("owner")[0]["startalter"] == 29
+    r = say(app, c, "/plan")
     assert "netto" in r.text.lower()
 
 
@@ -227,16 +240,6 @@ def test_flows_and_chart_panels(app):
     assert r.files[0][1][:4] == b"\x89PNG"
 
 
-def test_triggers_understand_everyday_phrasing(app):
-    from stan.finance.service import TRIGGER
-    for t in ["Wann kann ich eigentlich in Rente gehen?", "Reicht mein Geld später?", "Lohnt sich für mich eine Wohnung?",
-              "Kaufen oder lieber mieten?", "Wie viel Geld hab ich mit 67 in der Rente?", "Rechne mal meine Rente aus",
-              "Kann ich früher in Rente gehen?"]:
-        assert TRIGGER.search(t), t
-    for t in ["Wie wird das Wetter?", "Erinner mich an die Miete", "Schreib eine Mail an Prof. Meier"]:
-        assert not TRIGGER.search(t), t
-
-
 AD = ("Erste Stellenanzeige, davor bewerte den Fit von 1-10:\nGrowth Manager (m/w/d)\nBeispiel GmbH\nStellenbeschreibung\n"
       "Wir bieten betriebliche Altersvorsorge. " + "Du baust Automationen und pflegst das CRM. " * 6)
 
@@ -245,7 +248,7 @@ def test_job_ad_never_starts_the_life_plan(app):
     from conftest import ingest
     ingest(app, "Lebenslauf.md", b"# Lebenslauf\nBWL, Excel.")
     c = conv(app)
-    app.llm.answers = ["Fit: 6/10"]
+    app.llm.steps = [{"action": "answer", "text": "Fit: 6/10"}]
     r = say(app, c, AD)
     assert r.text.startswith("Fit: 6/10") and app.finance.store.flow("owner") is None
 
@@ -253,6 +256,7 @@ def test_job_ad_never_starts_the_life_plan(app):
 def test_stop_anywhere_and_neu_end_the_questions(app):
     c = conv(app)
     say(app, c, "/plan")
+    app.llm.means = {"Junge stop": "abbrechen"}
     assert "verworfen" in say(app, c, "Junge stop").text
     say(app, c, "/plan", "/neu")
     assert app.finance.store.flow("owner") is None

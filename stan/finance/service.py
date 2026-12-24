@@ -10,9 +10,9 @@ import copy
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from ..util import BERLIN, utcnow
+from ..util import BERLIN
 from . import engine as E
 from . import intake as I
 from . import parse
@@ -23,31 +23,14 @@ from .store import MAIN, FinanceStore
 log = logging.getLogger("stan.finance")
 
 CMD = re.compile(r"^[/!](plan|finanzplan|lebensplan)\b\s*(.*)$", re.I | re.S)
-APPROVAL = re.compile(r"^(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$", re.I)
-TRIGGER = re.compile(
-    r"\b(lebens(finanz)?plan\w*|finanzplan\w*|lebensfinanz\w*|lebenserwartungsbild\w*|vermögensplan\w*|"
-    r"altersvorsorge|rentenlücke|ruhestandsplan\w*|finanzielle zukunft|"
-    r"(reicht|langt)\b.{0,20}\b(mein|das|unser)\b.{0,10}\bgeld|"
-    r"wie viel\b.{0,25}\b(vermögen|geld|rente)\b.{0,30}\b(rente|ruhestand|alter|später)|"
-    r"wann\b.{0,25}\b(in rente|in den ruhestand|aufhören zu arbeiten|nicht mehr arbeiten)|"
-    r"(früh\w*|vorzeitig)\b.{0,20}\b(in rente|in den ruhestand)|"
-    r"(kaufen|kauf)\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bmiet\w*|miet\w*\b.{0,15}\b(oder|vs\.?|gegen)\b.{0,15}\bkauf\w*|"
-    r"lohnt sich\b.{0,30}\b(wohnung|immobilie|haus|eigentumswohnung|hauskauf|wohnungskauf)|"
-    r"(rechne|berechne|plan)\w*\b.{0,25}\b(meine?n? )?(finanzen|rente|altersvorsorge|vermögen|ruhestand))", re.I)
-# in kurzen Nachrichten an beliebiger Stelle („Junge stop“, „… abbrechen“)
-EXIT = re.compile(r"^(?=.{0,80}$).*?\b(abbrechen|abbruch|stopp?|aufhören|beenden|cancel|vergiss es)\b", re.I)
-PAUSE = re.compile(r"^\s*(pause|später|spaeter|unterbrech\w*|mach (ich )?später weiter)\b", re.I)
-BACK = re.compile(r"^\s*(zurück|zurueck|eine frage zurück|vorherige frage|korrigier\w*)\b", re.I)
-RESUME = re.compile(r"^\s*(weiter|weitermachen|fortsetzen|mach weiter|plan weiter|weiter mit (dem )?plan)\W*$", re.I)
-CLOSE = re.compile(r"^\s*(danke|dankeschön|vielen dank|passt|fertig|alles klar|super|top|gut so|reicht)\W*$", re.I)
-QA_MINUTES = 45
-FIN_CLASSES = {"general", "calc", "planning", "table", "knowledge", "chat"}
-# Eindeutig anderes Anliegen mitten in der Datenaufnahme (dann pausieren statt „9“ als Netto zu lesen)
-STRONG = {"reminder", "mail", "calendar", "weather", "news", "web", "research", "history", "skill", "quiz", "learning",
-          "message", "documents", "trading", "identity", "memory"}
-FIN_WORDS = re.compile(r"\b(rente|vermögen|sparen|spare|gehalt|netto|kredit|immobilie|wohnung|kauf|miete|depot|etf|"
-                       r"börse|rendite|inflation|ausgaben|plan|pdf|bericht|grafik|ergebnis|genauer|übernehm|speicher|"
-                       r"konto|tagesgeld|euro|€)\w*", re.I)
+# Bedeutungen einer Nachricht, während eine Frage des Plans offen ist (das Modell wählt aus, stan/agent/intent.py)
+MEANINGS = {"weiss_nicht": "weiß es nicht, will schätzen lassen, überspringen oder den Standardwert",
+            "zurueck": "will die vorige Antwort ändern oder eine Frage zurück",
+            "pause": "will später weitermachen",
+            "abbrechen": "will den Fragebogen ganz beenden",
+            "anderes": "will etwas anderes von STAN, stellt eine Gegenfrage oder schickt einen fremden Text"}
+BUTTONS = {"weiß nicht": "weiss_nicht", "zurück": "zurueck", "pause": "pause", "abbrechen": "abbrechen"}  # so angesagt
+PAUSED = "\n\n(Dein Lebensplan ist pausiert. „weiter mit dem Plan“ oder /plan macht bei der letzten Frage weiter.)"
 LABELS = {"kosten": "Ausgaben", "miete": "Miete", "bank": "Konto", "depot": "Depot", "anlage": "Anlage",
           "rente": "Rente", "rentenalter": "Rentenalter", "immo": "Immobilie", "o_kaufjahr": "Kaufjahr",
           "o_nutzung": "Nutzung", "o_miete": "Mieteinnahme", "o_ek": "Eigenkapital", "o_zins": "Kreditzins",
@@ -107,47 +90,18 @@ class FinanceService:
         m = CMD.match(text)
         if m:
             return self.command(conv, m.group(2).strip())
-        if text.startswith(("/", "!")) or APPROVAL.match(text):
-            return None
         fl = self.store.flow(scope)
-        mode = fl["mode"] if fl else None
-        if mode == "intake":
-            return self._intake(conv, text, fl)
-        if mode == "paused" and RESUME.match(text):
-            fl["mode"] = "intake"
-            self.store.set_flow(scope, "intake", fl["state"])
-            return FinReply("Weiter geht's.\n\n" + self._ask(scope, fl["state"]))
-        if mode == "qa" and self._fresh(fl):
-            if CLOSE.match(text):
-                self.store.clear_flow(scope)
-                return FinReply("Gern. Dein Plan bleibt gespeichert, „/plan“ zeigt ihn jederzeit wieder.")
-            if not self._other_topic(conv, text):
-                return self.qa(conv, text)
-        # lange Texte (Anzeigen, Mails) enthalten oft „Altersvorsorge“ – das ist kein Auftrag
-        if len(text) <= 300 and TRIGGER.search(text):
-            got = self.store.get(scope)
-            if got and got[1].get("status") == "done":
-                return self.qa(conv, text)
-            if got and got[1].get("status") == "intake" and fl:
-                self.store.set_flow(scope, "intake", fl["state"])
-                return FinReply("Wir waren mitten in deinem Lebensplan. Ich mache bei der letzten Frage weiter.\n\n"
-                                + self._ask(scope, fl["state"]))
-            return self.start(conv)
-        return None
+        if text.startswith(("/", "!")) or not fl or fl["mode"] != "intake":
+            return None  # alles andere entscheidet das Modell im normalen Gespräch (Werkzeug „lebensplan“)
+        return self._intake(conv, text, fl)
 
-    def _fresh(self, fl) -> bool:
-        try:
-            t = datetime.fromisoformat(fl["updated_at"])
-        except Exception:
-            return False
-        return utcnow() - t < timedelta(minutes=QA_MINUTES)
-
-    def _other_topic(self, conv, text: str) -> bool:
-        if TRIGGER.search(text) or FIN_WORDS.search(text):
-            return False
-        from ..agent.router import route
-        r = route(text, features=self.app.agent.features(conv))
-        return r.task_class not in FIN_CLASSES or r.command is not None
+    def resume(self, conv) -> FinReply:
+        """Pausierten Fragebogen fortsetzen, sonst Ergebnis zeigen oder neu beginnen."""
+        fl = self.store.flow(conv.scope)
+        if fl and fl["mode"] in ("intake", "paused") and self.store.get(conv.scope):
+            self.store.set_flow(conv.scope, "intake", fl["state"])
+            return FinReply("Weiter geht's.\n\n" + self._ask(conv.scope, fl["state"]))
+        return self.command(conv, "")
 
     # ---------------- Befehle ----------------
     def command(self, conv, arg: str) -> FinReply:
@@ -196,7 +150,7 @@ class FinanceService:
         intro = ("Gern. Ich rechne dein Finanzleben Jahr für Jahr bis 100 durch: Arbeit, Ausgaben, Erspartes, Rente und, "
                  "wenn du willst, Immobilien. Dafür stelle ich dir kurze Fragen, eine nach der anderen. Grob schätzen reicht. "
                  "Zinsen, Inflation, Steuern und Rentenwerte setze ich selbst nach aktuellem Stand. "
-                 "„weiß nicht“, „zurück“ und „pause“ gehen jederzeit.\n"
+                 "„weiß nicht“, „zurück“, „pause“ und „abbrechen“ gehen jederzeit.\n"
                  "Deine Angaben bleiben nur bei dir gespeichert. " + DISCLAIMER)
         return FinReply(intro + "\n\n" + self._ask(scope, st, plan))
 
@@ -218,15 +172,20 @@ class FinanceService:
             self.store.clear_flow(scope)
             return self.start(conv)
         plan, meta = got
-        if EXIT.search(text):
+        from ..agent.intent import meaning
+        art, wert = meaning(self.app, self._ask(scope, st, plan), text, MEANINGS, BUTTONS)
+        if art == "anderes":
+            self.store.set_flow(scope, "paused", st)
+            return FinReply(None, suffix=PAUSED)
+        if art == "abbrechen":
             self.store.clear_flow(scope)
             if meta.get("status") != "done":
                 self.store.delete(scope, MAIN)
             return FinReply("Abgebrochen. Deine Angaben aus dieser Runde habe ich verworfen.")
-        if PAUSE.match(text):
+        if art == "pause":
             self.store.set_flow(scope, "paused", st)
-            return FinReply("Pausiert. Mit „weiter“ oder „/plan“ geht es bei dieser Frage weiter.")
-        if BACK.match(text):
+            return FinReply("Pausiert. Mit „weiter mit dem Plan“ oder /plan geht es bei dieser Frage weiter.")
+        if art == "zurueck":
             if not st["hist"]:
                 return FinReply("Das ist schon die erste Frage.\n\n" + self._ask(scope, st, plan))
             prev = st["hist"].pop()
@@ -241,7 +200,7 @@ class FinanceService:
         q = I.QUESTIONS[qid]
         note = ""
         if st.get("confirm"):
-            yn = parse.yesno(text)
+            yn = parse.yesno(text) if parse.yesno(text) is not None else parse.yesno(wert)
             pending = st.pop("confirm")
             if yn is True:
                 value = pending["value"]
@@ -249,8 +208,8 @@ class FinanceService:
                 self.store.set_flow(scope, "intake", st)
                 return FinReply("Dann bitte die richtige Zahl.\n\n" + self._ask(scope, st, plan))
             else:
-                return self._answer(conv, plan, meta, st, qid, q, text)
-        elif parse.dont_know(text):
+                return self._answer(conv, plan, meta, st, qid, q, text, wert)
+        elif art == "weiss_nicht":
             if qid in I.NEEDED:
                 return FinReply("Ohne diese Angabe kann ich nicht sinnvoll rechnen. Eine grobe Schätzung reicht völlig.\n\n"
                                 + self._ask(scope, st, plan))
@@ -259,26 +218,16 @@ class FinanceService:
             if note and qid not in NO_DEFAULT_NOTE:
                 st["defaults"].append(f"{LABELS.get(qid, qid)}: {note}")
         else:
-            return self._answer(conv, plan, meta, st, qid, q, text)
+            return self._answer(conv, plan, meta, st, qid, q, text, wert)
         return self._commit(scope, plan, meta, st, qid, value, note)
 
-    def _strong_other(self, conv, text: str) -> bool:
-        if len(text.split()) < 3 or FIN_WORDS.search(text):
-            return False
-        from ..agent.router import route
-        r = route(text, features=self.app.agent.features(conv))
-        return r.task_class in STRONG
-
-    def _answer(self, conv, plan, meta, st, qid, q, text) -> FinReply:
+    def _answer(self, conv, plan, meta, st, qid, q, text, wert="") -> FinReply:
         scope = conv.scope
-        if self._strong_other(conv, text) or len(text) > 250:
-            self.store.set_flow(scope, "paused", st)
-            return FinReply(None, suffix="\n\n(Dein Lebensplan ist pausiert. „weiter“ macht bei der letzten Frage weiter.)")
-        ans = q.parse(text, plan, st["ctx"])
+        # genau eine Zahl im Text: wörtlich nehmen; sonst („so zweieinhalb“, „2 bis 3, eher 3“) die Fassung des Modells zuerst
+        tries = [text, wert] if len(parse.numbers(text)) == 1 else [wert, text]
+        answers = [q.parse(t, plan, st["ctx"]) for t in tries if t]
+        ans = next((a for a in answers if not a.error), answers[-1])
         if ans.error:
-            if not parse.numbers(text) and self._other_topic(conv, text):
-                self.store.set_flow(scope, "paused", st)
-                return FinReply(None, suffix="\n\n(Dein Lebensplan ist pausiert. „weiter“ macht bei der letzten Frage weiter.)")
             self.store.set_flow(scope, "intake", st)
             return FinReply(ans.error + "\n\n" + self._ask(scope, st, plan))
         warn = I.plausibility(qid, plan, ans.value)
@@ -374,21 +323,8 @@ class FinanceService:
         plan, meta = got
         fl = self.store.flow(scope)
         st = fl["state"] if fl and fl["mode"] == "qa" else {"qa": []}
-        low = text.lower()
-        out: FinReply | None = None
-        if re.search(r"\b(pdf|bericht|report|ausdruck\w*)\b", low):
-            out = self._pdf(scope)
-        elif re.search(r"\b(grafik|diagramm|chart|schaubild)\b", low):
-            out = self._png(scope)
-        elif re.search(r"^\s*(genauer|details?|vertief\w*|mehr (fragen|details))\b", low):
-            return self._deep(conv)
-        elif re.search(r"\b(übernehm\w*|speicher\w*|so machen wir'?s|nimm das)\b", low) and st.get("variant"):
-            out = self._adopt(scope, plan, meta, st)
-        elif re.search(r"\b(ergebnis|zusammenfassung|übersicht)\b|zeig (mir )?(nochmal )?(mein(en)? )?(plan|ergebnis)", low):
-            out = FinReply(meta.get("text") or result_text(meta["result"]))
-        else:
-            from .advisor import Advisor
-            out = Advisor(self, conv, plan, meta, st).answer(text)
+        from .advisor import Advisor
+        out = Advisor(self, conv, plan, meta, st).answer(text)
         st.setdefault("qa", []).append({"q": text[:300], "a": (out.text or "")[:600]})
         st["qa"] = st["qa"][-6:]
         self.store.set_flow(scope, "qa", st)
@@ -426,7 +362,7 @@ def compare_text(label: str, base: dict, var: dict) -> str:
              f"• Am Ende: {eur(var['endvermoegen'])} (bisher {eur(base['endvermoegen'])})"]
     if var["sparMonatStart"] != base["sparMonatStart"]:
         lines.append(f"• Sparrate heute: {eur_m(var['sparMonatStart'])} im Monat (bisher {eur_m(base['sparMonatStart'])})")
-    lines.append("„übernehmen“ macht das zu deinem Plan.")
+    lines.append("Sag Bescheid, wenn das dein Plan werden soll.")
     return "\n".join(lines)
 
 

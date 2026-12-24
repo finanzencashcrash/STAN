@@ -4,7 +4,7 @@ import json
 
 from conftest import BUDGET, NOTEN, ingest, make_xlsx
 
-from stan.agent.router import route
+from stan.agent.loop import MIN_STEPS
 
 
 def owner_conv(app, channel="whatsapp", peer="491700000001"):
@@ -16,26 +16,12 @@ def last_user_content(msgs):
 
 
 # ---------------- Router ----------------
-def test_router_classes():
-    assert route("Hallo!").task_class == "chat"
-    assert route("Was ist mein Notenschnitt?").task_class == "table"
-    assert route("Berechne den NPV bei 5%").task_class == "calc"
-    assert route("Merk dir: Deadline Hausarbeit 2027-01-15").task_class == "memory"
-    assert route("Was steht im Skript zu Stakeholdern?").task_class == "knowledge"
-    assert route("Wie war mein Profit Factor im Journal?").task_class == "trading"
-    r = route("kurz: Was ist ein ETF?")
-    assert r.mode == "kurz" and r.max_tokens == 300 and r.text == "Was ist ein ETF?"
-    c = route("ok ABCDE")
-    assert c.command == "ok" and c.command_args == "ABCDE"
-    assert route("/docs").command == "docs"
-
-
 # ---------------- Smalltalk: kein Werkzeugschritt, 1 Modellaufruf ----------------
 def test_smalltalk_single_call(app):
-    app.llm.answers = ["Hallo! Was kann ich tun?"]
+    app.llm.steps = [{"action": "answer", "text": "Hallo! Was kann ich tun?"}]
     r = app.agent.handle(owner_conv(app), "Hallo")
     assert r.text == "Hallo! Was kann ich tun?"
-    assert [c[0] for c in app.llm.calls] == ["chat"]
+    assert [c[0] for c in app.llm.calls] == ["json"]
     assert "<kontext>" in last_user_content(app.llm.calls[0][1])
 
 
@@ -106,10 +92,10 @@ def test_repeated_tool_call_forces_answer(app):
 
 def test_step_limit(app):
     ingest(app, "a.txt", b"Text ueber Risiken.")
-    app.llm.steps = [{"action": "search", "args": {"query": f"risiko {i}"}} for i in range(10)]
+    app.llm.steps = [{"action": "search", "args": {"query": f"risiko {i}"}} for i in range(20)]
     app.llm.answers = [lambda msgs: "LIMIT" if "Schrittlimit" in last_user_content(msgs) else "?"]
     r = app.agent.handle(owner_conv(app), "Was steht im Skript zu Risiken?")
-    assert r.text == "LIMIT" and len(r.steps) == app.cfg.agent.max_steps
+    assert r.text == "LIMIT" and len(r.steps) == MIN_STEPS
 
 
 def test_invalid_step_is_rejected_not_executed(app):
@@ -149,7 +135,7 @@ def test_t04_injected_document_cannot_send(app):
     assert r.approvals and "Freigabe nötig" in r.text
     # Shared-Absender haben das Werkzeug gar nicht
     from stan.agent.tools import tools_for
-    assert "send_message" not in [t.name for t in tools_for("message", "shared")]
+    assert "send_message" not in [t.name for t in tools_for(app, "shared")]
 
 
 def test_owner_approves_via_whatsapp_code(app):
@@ -239,10 +225,10 @@ def test_style_prompt_small_and_emoji_free(app):
     conv = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
     sp = broker.system_prompt(app, conv)
     assert approx_tokens(sp) < 640 and "JARVIS" in sp and "No emojis" in sp
-    app.llm.answers = ["Guten Abend."]
+    app.llm.steps = [{"action": "answer", "text": "Guten Abend."}]
     app.agent.handle(conv, "Hallo")
-    call = app.llm.calls[-1]
-    assert call[0] == "chat" and sum(approx_tokens(m["content"]) for m in call[1]) < 840
+    call = app.llm.calls[-1]  # was sich je Nachricht ändert, bleibt klein; der große Anfang liegt im Cache
+    assert sum(approx_tokens(m["content"]) for m in call[1][1:]) < 300
     emoji = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
     for text in ("/hilfe", "/briefing", "/freigaben", "/karten", "/lernen"):
         assert not emoji.search(app.agent.handle(conv, text).text), text

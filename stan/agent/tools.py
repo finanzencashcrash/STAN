@@ -104,7 +104,7 @@ ELSEWHERE = {"mail_search": "Mails", "calendar_list": "Kalender", "chat_search":
 
 
 def _elsewhere(ctx) -> str:
-    have = {t.name for t in tools_free(ctx.app, ctx.role)}
+    have = {t.name for t in tools_for(ctx.app, ctx.role)}
     return ", ".join(f"{v} ({k})" for k, v in ELSEWHERE.items() if k in have)
 
 
@@ -180,8 +180,9 @@ def t_calc(ctx, a):
 def t_memory(ctx, a):
     app = ctx.app
     what = a["what"]
-    if what == "active":
-        return app.memory.active_context()[:4000]
+    if what == "active":  # sagt immer dazu, was hier NICHT steht: Sonst gilt eine leere Liste als „nichts zu tun“
+        have = app.memory.active_context()[:4000] if app.memory.open_items() else "Auf der Liste ist nichts notiert."
+        return have + "\n(Nur selbst Notiertes. Termine: calendar_list, Offenes aus Mails: mail_search. Für ein ganzes Bild dort auch nachsehen.)"
     if what == "projects":
         return "\n\n".join(f"### {k}\n{v[:1500]}" for k, v in app.memory.projects().items())
     if what == "events":
@@ -663,7 +664,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["dataset_id", "profit_column"],
                     "properties": {"dataset_id": {"enum": _ds_ids(c)}, "profit_column": S,
                                    "symbol_column": {"type": "string"}}}, t_trading, owner_only=True),
-    Tool("memory", "Gespeicherten Kontext lesen: active (Aufgaben/Deadlines), projects, events, decisions, identity.",
+    Tool("memory", "Gespeicherten Kontext lesen: active (nur die notierte Liste, ohne Termine und Mails), projects, events, decisions, identity.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["what"], "properties": {
              "what": {"enum": ["active", "projects", "events", "decisions", "identity"]}}}, t_memory, owner_only=True),
     Tool("add_task", "Aufgabe/Deadline/Fokus/Notiz auf die Liste des Owners setzen. due nur, wenn der Owner ein Datum nennt.",
@@ -875,59 +876,6 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
 ]}
 
 # Aufgabenklassen -> Werkzeugsätze (klein halten = kurzer Prompt, weniger Fehlgriffe)
-TOOLSETS: dict[str, list[str]] = {
-    "chat": [],
-    "knowledge": ["search", "read_document", "list_documents"],
-    "table": ["table_query", "describe_table", "calc", "list_documents", "read_document", "edit_table"],
-    "trading": ["table_query", "describe_table", "trading_stats", "calc", "memory", "add_event"],
-    "calc": ["calc", "table_query"],
-    "memory": ["memory", "add_task", "add_event", "record_decision", "project_note", "search", "chat_search"],
-    "reminder": ["set_reminder", "list_reminders", "cancel_reminder"],
-    "history": ["chat_search", "search"],
-    "planning": ["memory", "add_task", "project_note", "search"],
-    "message": ["send_message", "memory"],
-    "documents": ["list_documents", "name_document", "read_document", "search"],
-    "identity": ["memory", "propose_identity"],
-    "general": ["search", "read_document", "table_query", "calc", "memory", "add_task", "add_event"],
-    "mail": ["mail_search", "mail_read", "mail_ads", "ads_scan", "mail_trash_senders", "mail_trash", "mail_draft", "mail_send", "mail_attachment"],
-    "calendar": ["calendar_list", "calendar_add", "calendar_change", "calendar_delete", "add_task"],
-    "web": ["web_search", "web_open"],
-    "weather": ["weather"],
-    "news": ["news", "web_open"],
-    "learning": ["make_cards", "learning_stats", "list_documents"],
-    "checks": ["check_create", "check_list", "check_change", "check_run", "skill_list"],
-    "skill": ["skill_list", "skill_show", "skill_save", "skill_edit_step", "skill_run", "read_document",
-              "list_documents", "github_search", "github_read"],
-}
-
-
-# Werbe-/Aufräumwerkzeuge nur, wenn es darum geht: weniger Werkzeuge = kürzerer Prompt, klarere Wahl
-MAIL_CLEANUP = {"mail_ads", "ads_scan", "mail_trash_senders", "mail_trash"}
-CLEANUP_WORDS = re.compile(r"werb|newsletter|spam|aufräum|ausmist|papierkorb|lösch|entfern|abmeld|promotion|müll|"
-                           r"marketing|wegwerf|\bweg\b|trash|ads\b", re.I)
-
-
-GITHUB_TOOLS = {"github_search", "github_read"}
-GITHUB_WORDS = re.compile(r"github|\brepo|vorbild|beispiel|umsetzung|open.?source|nachbau|wie (machen|lösen) (es )?andere|"
-                          r"vorhanden\w* (lösung|projekt|tool)", re.I)
-
-
-def tools_for(task_class: str, role: str, text: str | None = None) -> list[Tool]:
-    """Werkzeuge der Klasse. Mit `text` (Nachricht plus Bezug) werden Mail- und Skill-Satz auf das Nötige verkleinert."""
-    names = TOOLSETS.get(task_class, TOOLSETS["general"])
-    if task_class == "mail" and text is not None and not CLEANUP_WORDS.search(text):
-        names = [n for n in names if n not in MAIL_CLEANUP]
-    # „trag den Termin aus der Mail ein“: dazu braucht die Mail-Klasse auch das Kalender-Werkzeug
-    if task_class == "mail" and text is not None and re.search(r"kalender|termin|eintrag", text, re.I):
-        names = [*names, "calendar_add"]
-    if task_class == "skill" and text is not None and not GITHUB_WORDS.search(text):
-        names = [n for n in names if n not in GITHUB_TOOLS]
-    out = [TOOLS[n] for n in names]
-    if role == "shared":
-        out = [t for t in out if not t.owner_only]
-    return out
-
-
 # ---------------- Prüfaufgaben ----------------
 def t_check_create(ctx, a):
     args = {k: v for k, v in a.items() if v not in (None, "")}
@@ -1008,7 +956,22 @@ def t_kairos_capture(ctx, a):
     return _fmt({"status": "erledigt", "hinweis": "Vorschlag für den Kairos-Eingang vorgemerkt"})
 
 
+def t_kairos_plan(ctx, a):
+    n = ctx.app.kairos.plan(a["titel"], a["schritte"])
+    ctx.record("kairos_plan", "erledigt", text=a["titel"][:100])
+    return _fmt({"status": "erledigt", "hinweis": f"{n} Schritte liegen beim nächsten Abgleich im Kairos-Eingang, der Owner nimmt sie dort an"})
+
+
 TOOLS.update({t.name: t for t in [
+    Tool("kairos_plan", "Größeres Vorhaben in 2–10 konkrete Schritte (Verb vorn, realistische Minuten, fertig = prüfbares Ergebnis) "
+         "zerlegt als Vorschlag in den Kairos-Eingang legen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["titel", "schritte"], "properties": {
+             "titel": {"type": "string", "minLength": 2, "maxLength": 120},
+             "schritte": {"type": "array", "minItems": 2, "maxItems": 10, "items": {
+                 "type": "object", "additionalProperties": False, "required": ["text", "minuten", "fertig"], "properties": {
+                     "text": {"type": "string", "minLength": 3, "maxLength": 200},
+                     "minuten": {"type": "integer", "minimum": 5, "maximum": 480},
+                     "fertig": {"type": "string", "maxLength": 200}}}}}}, t_kairos_plan, owner_only=True, arg_tokens=900),
     Tool("kairos_read", "Stand aus Kairos lesen: was=aufgaben|tagesplan|morgen|fristen|woche.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
              "was": {"enum": ["aufgaben", "tagesplan", "morgen", "fristen", "woche"]}}}, t_kairos_read, owner_only=True),
@@ -1018,17 +981,7 @@ TOOLS.update({t.name: t for t in [
 ]})
 
 
-# Alltagswerkzeuge für den zweiten Versuch, wenn die Klasse zu eng gewählt war
-EVERYDAY = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete", "set_reminder", "list_reminders",
-            "cancel_reminder", "mail_search", "mail_read", "mail_draft", "add_task", "check_create", "check_list",
-            "check_change"]
-
-
-def tools_for_all(role: str) -> list[Tool]:
-    return [] if role == "shared" else [TOOLS[n] for n in EVERYDAY]
-
-
-# ---------------- Abläufe, die vorher per Stichwort abgefangen wurden ----------------
+# ---------------- Lebensplan, Lernabfrage, Recherche ----------------
 def t_lebensplan(ctx, a):
     fin = ctx.app.finance
     arg = {"starten": None, "neu": "neu", "zeigen": "", "pdf": "pdf", "grafik": "grafik", "genauer": "genauer"}.get(a["was"])
@@ -1037,6 +990,8 @@ def t_lebensplan(ctx, a):
     elif a["was"] == "starten":
         got = fin.store.get(ctx.conv.scope)
         r = fin.command(ctx.conv, "") if got and got[1].get("status") == "done" else fin.start(ctx.conv)
+    elif a["was"] == "weiter":
+        r = fin.resume(ctx.conv)
     else:
         r = fin.command(ctx.conv, arg)
     ctx.final = (r.text, r.files)
@@ -1055,11 +1010,12 @@ def t_research(ctx, a):
 
 TOOLS.update({t.name: t for t in [
     Tool("lebensplan", "Lebensfinanzplan (Rente, Vermögen, Kaufen oder Mieten) für den Fragenden. was=starten (Fragen "
-         "beginnen), zeigen, frage (Folgefrage zum fertigen Plan, frage=…), pdf, grafik, genauer, neu. Nur wenn der Owner "
-         "selbst so etwas will – nicht bei Stellenanzeigen oder Mails, die das Wort nur enthalten.",
+         "beginnen), weiter (pausierten Fragebogen fortsetzen), zeigen, frage (alles zum fertigen Plan: was wäre wenn, ändern, "
+         "Variante übernehmen; frage=…), pdf, grafik, genauer, neu. Nur wenn jemand selbst seinen Plan will – nicht bei Anzeigen "
+         "oder Mails, die das Wort nur enthalten.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
-             "was": {"enum": ["starten", "zeigen", "frage", "pdf", "grafik", "genauer", "neu"]},
-             "frage": {"type": "string", "maxLength": 300}}}, t_lebensplan, owner_only=True),
+             "was": {"enum": ["starten", "weiter", "zeigen", "frage", "pdf", "grafik", "genauer", "neu"]},
+             "frage": {"type": "string", "maxLength": 300}}}, t_lebensplan),
     Tool("quiz_start", "Lernabfrage mit Karteikarten starten.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"type": "string"}}},
          t_quiz_start, owner_only=True),
@@ -1069,7 +1025,7 @@ TOOLS.update({t.name: t for t in [
 ]})
 
 
-FREE_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
+ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
               "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_send", "ads_scan", "mail_trash_senders", "mail_trash",
               "set_reminder", "list_reminders", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
               "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "send_file",
@@ -1079,18 +1035,18 @@ FREE_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_dele
               "web_search", "web_open", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "background_tasks", "lebensplan", "make_cards", "quiz_start", "learning_stats", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "background_tasks", "lebensplan", "make_cards", "quiz_start", "learning_stats", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
-NOT_FREE = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
+NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
 
-def tools_free(app, role: str) -> list[Tool]:
+def tools_for(app, role: str) -> list[Tool]:
     """Alle eingerichteten Werkzeuge – immer dieselbe Liste, damit der Prompt-Anfang im Cache bleibt."""
     off = set()
     if not (app.cfg.google.enabled and app.google.connected()):
-        off |= {n for n in FREE_TOOLS if n.startswith(("calendar_", "mail_", "ads_"))}
+        off |= {n for n in ALL_TOOLS if n.startswith(("calendar_", "mail_", "ads_"))}
     if not app.cfg.kairos.enabled:
-        off |= {"kairos_read", "kairos_capture"}
+        off |= {"kairos_read", "kairos_capture", "kairos_plan"}
     if not app.cfg.online.searxng_url:
         off |= {"web_search", "research"}
     if not app.cfg.online.fetch_enabled:
@@ -1100,12 +1056,12 @@ def tools_free(app, role: str) -> list[Tool]:
     if not app.cfg.github.enabled:
         off |= {"github_search", "github_read", "skill_learn"}
     if not app.cfg.checks.enabled:
-        off |= {n for n in FREE_TOOLS if n.startswith("check_")}
+        off |= {n for n in ALL_TOOLS if n.startswith("check_")}
     if not app.cfg.skills.enabled:
-        off |= {n for n in FREE_TOOLS if n.startswith("skill_")}
+        off |= {n for n in ALL_TOOLS if n.startswith("skill_")}
     if not app.cfg.learning.enabled:
         off |= {"make_cards", "quiz_start", "learning_stats"}
-    out = [TOOLS[n] for n in FREE_TOOLS if n not in off and n in TOOLS]
+    out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS]
     return [t for t in out if not t.owner_only] if role == "shared" else out
 
 

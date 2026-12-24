@@ -5,8 +5,6 @@ import json
 
 from stan.agent import broker
 from stan.agent.loop import fit_messages
-from stan.agent.router import is_followup, route
-from stan.agent.tools import tools_for
 
 
 def owner_conv(app):
@@ -35,25 +33,16 @@ REMIND = {"action": "set_reminder", "args": {"text": "Müll rausbringen", "in_mi
 
 
 # ---------------- Ankündigung erkennen ----------------
-def test_announcement_detection():
-    for t in ["Ich lege das jetzt an …", "Einen Moment, ich prüfe das.", "Ich trage den Termin ein.",
-              "Wird gemacht.", "Sehr wohl. Ich kümmere mich darum.", "Ich werde die Erinnerung gleich setzen."]:
-        assert broker.is_announcement(t), t
-    for t in ["Erinnerung gesetzt: morgen 7:00 [R3].", "Soll ich den Termin eintragen?", "Morgen: Zahnarzt 10 Uhr.",
-              "Freigabe nötig [ABCDE]: Termin", "Ich habe nichts gesendet.", "Hallo! Was kann ich tun?"]:
-        assert not broker.is_announcement(t), t
-
-
 # ---------------- Inline-„answer“ mit Ankündigung → Korrektur → Werkzeug ----------------
 def test_inline_announcement_is_corrected_and_tool_runs(app):
     conv = owner_conv(app)
-    app.llm.steps = [{"action": "answer", "text": "Ich lege die Erinnerung jetzt an …"},
+    app.llm.steps = [{"action": "answer", "text": "Ich lege die Erinnerung jetzt an …", "stand": "noch_offen"},
                      lambda msgs: REMIND if "only an announcement" in msgs[-1]["content"] else {"action": "answer", "text": "?"},
                      lambda msgs: {"action": "answer", "text": "Erinnerung gesetzt: in einer Stunde." if '"erledigt"' in msgs[-1]["content"] else "?"}]
     r = app.agent.handle(conv, "Erinnere mich in einer Stunde an den Müll")
     assert r.text == "Erinnerung gesetzt: in einer Stunde."
     assert [s.get("tool") for s in r.steps if s.get("tool")] == ["set_reminder"]
-    assert any(s.get("nudge") for s in r.steps)
+    assert any(s.get("stand") == "noch_offen" for s in r.steps)
     assert len(app.reminders.list(conv.scope)) == 1
     last = app.sessions.history(conv.conv_id)[-1]
     assert last["meta"]["announce"] is False and last["meta"]["actions"][0]["op"] == "set_reminder"
@@ -61,8 +50,8 @@ def test_inline_announcement_is_corrected_and_tool_runs(app):
 
 def test_correction_only_once_and_honest_hint(app):
     conv = owner_conv(app)
-    app.llm.steps = [{"action": "answer", "text": "Einen Moment, ich prüfe das."},
-                     {"action": "answer", "text": "Ich lege die Erinnerung gleich an."}]
+    app.llm.steps = [{"action": "answer", "text": "Einen Moment, ich prüfe das.", "stand": "noch_offen"},
+                     {"action": "answer", "text": "Ich lege die Erinnerung gleich an.", "stand": "noch_offen"}]
     r = app.agent.handle(conv, "Erinnere mich in einer Stunde an den Müll")
     assert sum(1 for c in app.llm.calls if c[0] == "json") == 2  # genau eine Korrektur, keine Endlosschleife
     assert "noch nichts" in r.text
@@ -80,18 +69,6 @@ def test_question_back_is_not_corrected(app):
 
 
 # ---------------- Folge-Nachrichten nach einer Rückfrage ----------------
-def test_followup_router_rule():
-    assert is_followup("ja mach", "Soll ich dich um 7 erinnern?", "reminder", "general")
-    assert is_followup("los", "Ich trage das ein.", "calendar", "general")
-    assert is_followup("ok", "Soll ich?", "reminder", "chat")
-    assert not is_followup("ok", "Erinnerung gesetzt.", "reminder", "chat")
-    assert is_followup("ok", "Ich lege das an.", "reminder", "chat", announced=True)
-    assert is_followup("um 7 Uhr", "Um wie viel Uhr?", "reminder", "general")
-    assert not is_followup("ja mach", "Soll ich?", "chat", "general")
-    assert not is_followup("Danke", "Soll ich?", "reminder", "chat")
-    assert route("ja mach").task_class == "general"  # ohne Verlauf bleibt es allgemein
-
-
 def test_ja_mach_after_question_runs_tool(app):
     conv = owner_conv(app)
     app.llm.steps = [{"action": "answer", "text": "Morgen früh um 7 oder lieber in einer Stunde?"}]
@@ -101,10 +78,7 @@ def test_ja_mach_after_question_runs_tool(app):
     r = app.agent.handle(conv, "ja mach, in einer Stunde")
     assert "set_reminder" in tool_names(app.llm.calls[0][2])
     assert r.steps[0]["tool"] == "set_reminder" and len(app.reminders.list(conv.scope)) == 1
-    prompt = next(m["content"] for m in app.llm.calls[0][1] if "Nachricht: ja mach" in m["content"])
-    assert "Bezug:" in prompt and "Müll" in prompt
-    user = [h for h in app.sessions.history(conv.conv_id) if h["role"] == "user"][-1]
-    assert user["meta"]["class"] == "reminder"
+    assert any("Müll" in m["content"] for m in app.llm.calls[0][1])  # der Bezug steht im Verlauf
 
 
 def test_plain_ja_mach_after_announcement(app):
@@ -154,7 +128,7 @@ def test_compaction_keeps_done_and_open_and_drops_announcements(app):
     app.llm.steps = [{"action": "send_message", "args": {"to": "4915112345678", "text": "Bin gleich da"}},
                      {"action": "answer", "text": "Wartet auf Freigabe."}]
     code = app.agent.handle(conv, "Schreib Anna per WhatsApp an 4915112345678: Bin gleich da").approvals[0].short_code
-    app.llm.steps = [{"action": "answer", "text": "Einen Moment, ich schaue nach."}] * 2
+    app.llm.steps = [{"action": "answer", "text": "Einen Moment, ich schaue nach.", "stand": "noch_offen"}] * 2
     app.agent.handle(conv, "Erinnere mich an die Steuererklärung")
     for i in range(3):
         app.llm.answers = ["Gern geschehen."]
@@ -207,14 +181,6 @@ def test_inline_text_length_matches_step_tokens(app):
     app.agent.handle(owner_conv(app), "kurz: Erinnere mich morgen an den Müll")
     schema = app.llm.calls[0][2]
     assert schema["oneOf"][0]["properties"]["text"]["maxLength"] <= 300 * 3
-
-
-def test_mail_toolset_is_trimmed_unless_cleanup():
-    base = [t.name for t in tools_for("mail", "owner", "Schreib Prof. Meier eine Antwort auf M3")]
-    full = [t.name for t in tools_for("mail", "owner", "Räum die Werbung im Postfach auf")]
-    assert "ads_scan" not in base and "mail_draft" in base and len(base) <= 5
-    assert "ads_scan" in full and "mail_trash_senders" in full
-    assert len(tools_for("mail", "owner")) == len(full)
 
 
 def test_step_instruction_forbids_announcing():
