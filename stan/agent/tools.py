@@ -1333,7 +1333,7 @@ TOOLS["work_list"] = Tool(
         "auftrag": {"type": "string", "maxLength": 2000}, "ablauf": {"enum": _chains(c)}}}, t_work_list, owner_only=True, arg_tokens=2000)
 
 TOOLS["job_search"] = Tool(
-    "job_search", "Stellenangebote suchen (Datenbank der Bundesagentur für Arbeit, die größte in Deutschland), mit Link je Stelle. was = Berufsbezeichnung oder Stichwort.",
+    "job_search", "Stellenangebote suchen (Datenbank der Bundesagentur für Arbeit, die größte in Deutschland), mit Link je Stelle. Geht auch, wenn Jobportale oder deren Webseite blocken. was = Berufsbezeichnung oder Stichwort.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
         "was": {"type": "string", "minLength": 2, "maxLength": 100}, "ort": {"type": "string", "maxLength": 60},
         "umkreis_km": {"type": "integer", "minimum": 0, "maximum": 200}, "seit_tagen": {"type": "integer", "minimum": 0, "maximum": 100},

@@ -123,10 +123,11 @@ def learn(app) -> list[dict]:
                           + ". Schreib sie wörtlich ab. Sagt die Nachricht das gar nicht, streich den Eintrag. Alles andere unverändert."}]
         for q in bad:
             log.info("Nicht gelernt, kein wörtlicher Beleg: %s", q[:100])
-    out = []
+    out: list[dict] = []
     for x in entries:
         facts = app.memory.facts()
-        old = next((f for f in facts if f["id"] == x["ersetzt"]), None)
+        # Ein Eintrag wird je Durchgang nur einmal ersetzt: Ein zweiter Satz zum selben Eintrag ist ein eigener, sonst löschte er den ersten
+        old = next((f for f in facts if f["id"] == x["ersetzt"] and f["id"] not in {o["id"] for o in out}), None)
         if not old and (len(facts) >= MAX_FACTS - KEEP_FREE or any(_same_text(f["text"], x["text"]) for f in facts)):
             continue
         token = DIRECT_EVENT.set(True)  # belegt mit den eigenen Worten des Owners
@@ -135,7 +136,8 @@ def learn(app) -> list[dict]:
         finally:
             DIRECT_EVENT.reset(token)
         if res.ok and res.data.get("id"):
-            out.append({"id": res.data["id"], "text": x["text"], "vorher": old["text"] if old else ""})
+            saved = next((f["text"] for f in app.memory.facts() if f["id"] == res.data["id"]), x["text"])
+            out.append({"id": res.data["id"], "text": saved, "vorher": old["text"] if old else ""})
     _mark(app, "learned_upto", str(rows[-1]["id"]))
     if out:
         _mark(app, "learned_news", json.dumps(json.loads(_mark(app, "learned_news") or "[]") + out, ensure_ascii=False))
@@ -148,6 +150,6 @@ def news(app) -> str:
     if not items:
         return ""
     _mark(app, "learned_news", "[]")
-    here = {f["id"] for f in app.memory.facts()}
-    lines = [f"• {i['text']} ({i['id']}{', berichtigt' if i['vorher'] else ''})" for i in items if i["id"] in here]
+    here = {(f["id"], f["text"]) for f in app.memory.facts()}
+    lines = [f"• {i['text']} ({i['id']}{', berichtigt' if i['vorher'] else ''})" for i in items if (i["id"], i["text"]) in here]
     return ("\n\nAus unseren letzten Gesprächen gemerkt:\n" + "\n".join(lines) + "\nStimmt etwas nicht, sag es einfach.") if lines else ""

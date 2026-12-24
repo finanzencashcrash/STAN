@@ -142,16 +142,17 @@ class Web:
              arbeitszeit: list[str] | None = None, n: int = 25, page: int = 1) -> dict:
         """Dieselbe Abfrage wie die Jobsuche der Bundesagentur. Die Schnittstelle ist öffentlich erreichbar, aber nicht zugesichert:
         Feldnamen haben sich zwischen den Versionen geändert, deshalb wird großzügig gelesen."""
-        params = {"was": was, "wo": ort, "umkreis": umkreis if ort else None, "veroeffentlichtseit": seit_tagen, "page": page, "size": n,
+        params = {"was": was or None, "wo": ort, "umkreis": umkreis if ort else None, "veroeffentlichtseit": seit_tagen, "page": page, "size": n,
                   "angebotsart": JOB_ART.get(art or ""), "arbeitszeit": ";".join(JOB_ZEIT[z] for z in arbeitszeit or []) or None}
         params = {k: v for k, v in params.items() if v is not None}
-        r = None
+        codes = []
         for path in JOB_LIST:
             r = self._job_get(path, params)
+            codes.append(r.status_code)
             if r.status_code == 200:
                 break
-        if r.status_code != 200:
-            raise WebError(f"Jobsuche der Bundesagentur antwortet nicht (HTTP {r.status_code})")
+        else:  # der erste ist der aktuelle Weg, die anderen sind ältere und oft schon abgeschaltet
+            raise WebError(f"Jobsuche der Bundesagentur antwortet nicht (HTTP {codes[0]})")
         d = r.json()
         rows = _pick(d, "ergebnisliste", "stellenangebote") or []
         out = []
@@ -166,6 +167,25 @@ class Web:
                         "seit": str(_pick(j, "aktuelleVeroeffentlichungsdatum", "datumErsteVeroeffentlichung", "ersteVeroeffentlichungsdatum") or "")[:10],
                         "link": JOB_PAGE + ref})
         return {"gesamt": int(_pick(d, "maxErgebnisse", "gesamt") or len(out)), "seite": page, "stellen": out}
+
+    def _job_site(self, url: str) -> dict | None:
+        """Adressen der Jobsuche-Webseite aus der Datenbank dahinter beantworten: Die Seite selbst lässt Programme nicht herein."""
+        u = urllib.parse.urlsplit(url)
+        if (u.hostname or "").removeprefix("www.") != "arbeitsagentur.de" or not u.path.startswith("/jobsuche"):
+            return None
+        if u.path.startswith("/jobsuche/jobdetail/"):
+            return self._job_page(JOB_PAGE + u.path.split("/jobdetail/", 1)[1])
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if not (q.get("was") or q.get("wo")):
+            raise WebError("Das ist nur die Startseite der Jobsuche. Stellen findet job_search")
+        num = lambda k, d: int(q[k]) if q.get(k, "").isdigit() else d  # noqa: E731
+        r = self.jobs(q.get("was", ""), q.get("wo"), num("umkreis", 25), num("veroeffentlichtseit", None),
+                      next((a for a, n in JOB_ART.items() if str(n) == q.get("angebotsart")), None),
+                      [z for z, k in JOB_ZEIT.items() if k in q.get("arbeitszeit", "").split(";")], page=num("page", 1))
+        text = f"{r['gesamt']} Stellen, Seite {r['seite']}\n" + "\n".join(
+            f"{j['nr']}. {j['titel']}, {j['firma']}, {j['ort']}, seit {j['seit']}: {j['link']}" for j in r["stellen"])
+        return {"url": url, "titel": "Jobsuche der Bundesagentur", "text": text, "umfang": "Trefferliste",
+                "links": [{"text": f"{j['titel']}, {j['firma']}", "url": j["link"]} for j in r["stellen"]]}
 
     def _job_page(self, url: str) -> dict:
         """Eine Anzeige der Bundesagentur: Die Webseite selbst liefert ohne Skripte keinen Text."""
@@ -258,8 +278,7 @@ class Web:
         raise WebError("Zu viele Weiterleitungen")
 
     def page_text(self, url: str, max_chars: int = 12000) -> dict:
-        if url.startswith(JOB_PAGE):
-            p = self._job_page(url)
+        if p := self._job_site(url):
             return {**p, "text": p["text"][:max_chars], "gekürzt": len(p["text"]) > max_chars}
         links: list[dict] = []
         data, ctype, final = self.fetch(url)

@@ -1156,3 +1156,24 @@ def test_short_ad_is_completed_from_the_employers_page(e):
     assert "Einkauf, Vertrieb" in e.app.web.page_text(link)["text"]
     del e.net.pages["https://hafen.example/jobs/7"]
     assert "Nur Kurzfassung" in e.app.web.page_text(link)["text"]
+
+
+def test_links_to_the_job_portal_are_answered_from_its_database(e):
+    """Regression: STAN öffnete die Webseite der Bundesagentur, bekam 403 und meldete, sie sperre ihn aus."""
+    e.net.jobs.update(JOBS)
+    ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
+    out = run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/suche?angebotsart=1&was=Controlling&wo=Kiel&umkreis=50"})
+    assert "3 Stellen" in out and "jobdetail/10000-2-S" in out
+    assert "Monatsabschlüsse" in run_tool(ctx, "web_open", {"url": "http://arbeitsagentur.de/jobsuche/jobdetail/10000-2-S?x=1"})
+    assert "job_search" in run_tool(ctx, "web_open", {"url": "https://www.arbeitsagentur.de/jobsuche/"})
+
+
+def test_two_new_facts_never_overwrite_each_other(e):
+    """Regression: Zwei Sätze ersetzten denselben Eintrag, der erste war sofort wieder weg und wurde trotzdem gemeldet."""
+    from stan.services import reflect
+    e.app.executor.run("fact.add", {"text": "Der Owner sucht Stellen in Hamburg."}, role="owner")
+    _talk(e, "Ich wohne in Kiel, such da bitte immer mit Umkreis")
+    e.app.llm.steps = [{"n1": _kept("fakt", ("Ich wohne in Kiel", "Der Owner wohnt in Kiel."),
+                                    ("immer mit Umkreis", "Bei Stellen immer den Umkreis einbeziehen."), replaces="N1")}]
+    reflect.learn(e.app)
+    assert [f["text"] for f in e.app.memory.facts()] == ["Der Owner wohnt in Kiel.", "Bei Stellen immer den Umkreis einbeziehen."]
