@@ -87,6 +87,9 @@ class Worker:
             app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
             self.migrate()
         app.ledger.heal()
+        if getattr(app, "warm_done", None) is False:
+            return  # erst das Gespräch bereit machen, dann die eigenen Aufgaben
+        self.keep_warm()
         self.save_slots()
         if app.resources.background_paused():
             return
@@ -241,6 +244,15 @@ class Worker:
         if task.scope == "owner":
             app.channels.notify_owner(text, push=f"STAN: {res['title']} fertig", push_kind="reminders", files=res["files"],
                                       remember=conv is None)
+
+    def keep_warm(self) -> None:
+        from ..llm.warm import refresh
+        llm = self.app.__dict__.get("llm")
+        if getattr(self.app, "warm_done", False) and hasattr(llm, "slot_action") and not llm.busy():
+            try:
+                refresh(self.app)
+            except LLMError as exc:
+                log.info("Vorab einlesen später: %s", exc)
 
     def save_slots(self) -> None:
         """Prompt-Cache regelmäßig sichern, aber nur, wenn das Modell gerade nichts zu tun hat."""

@@ -84,6 +84,7 @@ def cmd_serve(args) -> int:
     if app.cfg.whatsapp.enabled:
         from .channels.whatsapp import WhatsAppChannel
         app.channels.register("whatsapp", WhatsAppChannel(app))
+    app.warm_done = False
     worker = Worker(app)
     worker.start()
     import threading

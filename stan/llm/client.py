@@ -5,13 +5,15 @@ Wichtig für CPU-Betrieb:
   Verlauf) liegt bereits im KV-Cache und wird NICHT bei jeder Nachricht neu verarbeitet.
 - Thinking-Modus aus (chat_template_kwargs.enable_thinking=false) – verhindert minutenlange Gedankenschleifen.
 - Strukturierte Ausgabe über JSON-Schema (Grammatik im Server), dadurch keine kaputten Tool-Calls.
-- Genau ein generativer Job gleichzeitig (Lock), Hintergrundjobs warten.
+- Genau ein generativer Job gleichzeitig (Lock). Ein Gespräch wartet nie auf Hintergrundarbeit: Die wird abgebrochen und
+  danach von selbst wiederholt.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -74,13 +76,25 @@ class Completion:
                 f"gen {self.completion_tokens} tok {tps:.1f} tok/s, gesamt {self.total_ms/1000:.1f}s")
 
 
+class _Interrupted(Exception):
+    """Hintergrundanfrage abgebrochen, weil ein Gespräch das Modell braucht."""
+
+
 class LLMClient:
+    PAUSE_S = 10       # so lange nach einem Gespräch fängt der Hintergrund nichts Neues an (zwischen zwei Schritten liegen Sekunden)
+    MAX_INTERRUPTS = 5  # danach läuft eine Hintergrundanfrage zu Ende, sonst käme sie an einem gesprächigen Tag nie durch
+
     def __init__(self, cfg: LLMConfig):
         self.cfg = cfg
         self._gen_lock = threading.Lock()  # ein generativer Job gleichzeitig
         self._count_lock = threading.Lock()
         self._waiting = 0  # wartende Chat-Anfragen: Hintergrundjobs lassen ihnen den Vortritt
         self._http = httpx.Client(base_url=cfg.base_url, timeout=httpx.Timeout(cfg.request_timeout_s, connect=5.0))
+        # eigene Verbindungen ohne Wiederverwendung: Nur so lässt sich genau die laufende Hintergrundanfrage kappen
+        self._bg_http = httpx.Client(base_url=cfg.base_url, timeout=httpx.Timeout(cfg.request_timeout_s, connect=5.0),
+                                     limits=httpx.Limits(max_keepalive_connections=0))
+        self._bg_stream = None
+        self._last_chat = float("-inf")
         self.last: Completion | None = None
         self.history: list[dict] = []  # letzte Messwerte fürs Cockpit
 
@@ -102,7 +116,7 @@ class LLMClient:
     def chat(self, messages: list[dict], *, slot: int | None = None, max_tokens: int | None = None,
              temperature: float | None = None, json_schema: dict | None = None,
              on_token: Callable[[str], None] | None = None, stop: list[str] | None = None,
-             priority: str = "interactive", wait_s: float | None = None) -> Completion:
+             priority: str = "interactive", wait_s: float | None = None, preempt: bool = True) -> Completion:
         if slot is None and priority != "interactive":
             slot = background_slot(self.cfg.slots)  # sonst verdrängt Hintergrundarbeit den Prompt-Cache des Chats
         body: dict = {
@@ -123,34 +137,67 @@ class LLMClient:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
             body["temperature"] = min(body["temperature"], 0.2)
         if priority == "interactive":
-            with self._count_lock:
-                self._waiting += 1
-            try:
-                acquired = self._gen_lock.acquire(timeout=self.cfg.request_timeout_s)
-            finally:
-                with self._count_lock:
-                    self._waiting -= 1
+            comp = self._run_chat(body, on_token)
         else:
-            acquired = self._acquire_background(5 if wait_s is None else wait_s)
-        if not acquired:
-            raise LLMBusy("Sprachmodell ist belegt")
-        t0 = time.monotonic()
-        try:
-            if on_token is None:
-                r = self._post(body)
-                data = r.json()
-                choice = (data.get("choices") or [{}])[0]
-                text = (choice.get("message") or {}).get("content") or ""
-                comp = self._completion(text, data, choice.get("finish_reason"), t0)
-            else:
-                comp = self._stream(body, on_token, t0)
-        finally:
-            self._gen_lock.release()
+            comp = self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt)
         comp.text = THINK_RE.sub("", comp.text).strip()
         self.last = comp
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
                                          "gen": comp.completion_tokens, "ms": comp.total_ms}])[-50:]
         return comp
+
+    def _generate(self, body: dict, on_token, background: bool = False) -> Completion:
+        t0 = time.monotonic()
+        if on_token is not None:
+            return self._stream(body, on_token, t0)
+        data = self._post(body, background).json()
+        choice = (data.get("choices") or [{}])[0]
+        return self._completion((choice.get("message") or {}).get("content") or "", data, choice.get("finish_reason"), t0)
+
+    def _run_chat(self, body: dict, on_token) -> Completion:
+        with self._count_lock:
+            self._waiting += 1
+            self._cut_background()
+        try:
+            acquired = self._gen_lock.acquire(timeout=self.cfg.request_timeout_s)
+        finally:
+            with self._count_lock:
+                self._waiting -= 1
+        if not acquired:
+            raise LLMBusy("Sprachmodell ist belegt")
+        try:
+            return self._generate(body, on_token)
+        finally:
+            self._last_chat = time.monotonic()
+            self._gen_lock.release()
+
+    def _run_background(self, body: dict, on_token, wait_s: float, preempt: bool) -> Completion:
+        for n in range(self.MAX_INTERRUPTS + 1):
+            if not self._acquire_background(max(wait_s, 900) if n else wait_s):
+                raise LLMBusy("Sprachmodell ist belegt")
+            try:
+                return self._generate(body, on_token, background=preempt and n < self.MAX_INTERRUPTS)
+            except _Interrupted:
+                continue
+            finally:
+                self._gen_lock.release()
+        raise LLMBusy("Sprachmodell ist belegt")
+
+    def _cut_background(self) -> None:
+        """Verbindung der laufenden Hintergrundanfrage kappen; llama-server bricht sie dann ab. Aufruf nur mit _count_lock."""
+        sock = self._bg_stream and self._bg_stream.get_extra_info("socket")
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # war gerade fertig
+
+    def _trace(self, name: str, info: dict) -> None:
+        if name == "connection.connect_tcp.complete":
+            with self._count_lock:
+                self._bg_stream = info["return_value"]
+                if self._waiting:  # das Gespräch kam, bevor die Verbindung stand
+                    self._cut_background()
 
     def slot_action(self, slot: int, action: str, filename: str | None = None, *, wait_s: float = 10) -> bool:
         """llama-server Slot-API: save | restore | erase. False bei Fehler (z. B. ohne --slot-save-path)."""
@@ -168,7 +215,7 @@ class LLMClient:
     def _acquire_background(self, wait_s: float) -> bool:
         end = time.monotonic() + wait_s
         while True:
-            if not self._waiting and self._gen_lock.acquire(timeout=0.2):
+            if not self._waiting and time.monotonic() - self._last_chat >= self.PAUSE_S and self._gen_lock.acquire(timeout=0.2):
                 return True
             if time.monotonic() >= end:
                 return False
@@ -177,13 +224,22 @@ class LLMClient:
     def busy(self) -> bool:
         return self._gen_lock.locked()
 
-    def _post(self, body: dict) -> httpx.Response:
+    def _post(self, body: dict, background: bool = False) -> httpx.Response:
         try:
-            r = self._http.post("/v1/chat/completions", json=body)
+            r = self._bg_http.post("/v1/chat/completions", json=body, extensions={"trace": self._trace}) if background \
+                else self._http.post("/v1/chat/completions", json=body)
+        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+            if background and self._waiting:
+                raise _Interrupted from exc
+            raise LLMError(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
         except httpx.ConnectError as exc:
             raise LLMUnavailable(f"llama-server unter {self.cfg.base_url} nicht erreichbar") from exc
         except httpx.TimeoutException as exc:
             raise LLMError("Zeitüberschreitung beim Sprachmodell") from exc
+        finally:
+            if background:
+                with self._count_lock:
+                    self._bg_stream = None
         if r.status_code >= 400:
             raise LLMError(f"llama-server Fehler {r.status_code}: {r.text[:300]}")
         return r

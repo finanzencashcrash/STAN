@@ -25,6 +25,7 @@ from difflib import SequenceMatcher
 from typing import Callable
 
 from ..llm.client import LLMError, LLMUnavailable
+from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
 from ..ops.ledger import KINDS
 from ..util import canonical_json, compact_ids, truncate_tokens
@@ -453,13 +454,35 @@ class Agent:
         return f"Nicht ausgeführt: {res.message}", {"op": op, "status": "fehler", "code": code, "text": (res.message or "")[:120]}
 
     def static_prompt(self, conv) -> str:
-        """Fester Anfang des Prompts (zum Vorwärmen nach dem Start)."""
+        """Fester Anfang des Prompts, genau wie im Gespräch (zum Vorwärmen)."""
         app = self.app
-        system = broker.system_prompt(app, conv)
-        if not self.cfg.tools_in_system:
-            return system
-        ctx = TurnContext(app, None, conv.scope, "runtime", touched_docs=[])
-        return f"{system}\n\n{broker.tools_block(tools_for(app, conv.role), ctx)}"
+        tools = tools_for(app, conv.role)
+        inline = self._inline(tools, app.cfg.llm.max_answer_tokens)
+        static = self._static(conv, tools, TurnContext(app, None, conv.scope, "runtime", touched_docs=[]), inline)
+        return broker.system_prompt(app, conv) + (f"\n\n{static}" if static and self.cfg.tools_in_system else "")
+
+    def _inline(self, tools, answer_tokens: int) -> bool:
+        """Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)."""
+        return bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
+
+    def _static(self, conv, tools, ctx, inline: bool) -> str:
+        """Werkzeuge, Schrittanweisung und Merkliste: vorne stehen sie im Prompt-Cache und werden nicht jedes Mal neu eingelesen."""
+        if not tools:
+            return ""
+        step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", "") if inline else broker.STEP_INSTRUCTION
+        parts = [broker.tools_block(tools, ctx), step_text.strip()]
+        if conv.role == "owner":
+            parts += [broker.skills_line(self.app) if self.app.cfg.skills.enabled else "", broker.facts_block(self.app)]
+        return "\n\n".join(x for x in parts if x)
+
+    def _opening(self, conv, system: str) -> list[dict]:
+        if conv.summary:
+            system += "\n\nFrühere Unterhaltung (Stichpunkte):\n" + conv.summary
+        return [{"role": "system", "content": system}] + broker.history_messages(self.app, conv)
+
+    def warm_messages(self, conv) -> list[dict]:
+        """Alles, was vor der nächsten Nachricht schon feststeht."""
+        return self._opening(conv, self.static_prompt(conv))
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None,
@@ -480,22 +503,13 @@ class Agent:
         ctx.tool_result_tokens = max(ctx.tool_result_tokens, min(MIN_RESULT_TOKENS, n_ctx // 5))
 
         system = broker.system_prompt(app, conv)
-        # Antwort direkt im Schritt (ein Modellaufruf weniger), außer bei langen Antworten („detail:“)
-        inline = bool(tools) and self.cfg.inline_answer and answer_tokens <= 1200
-        # Werkzeuge und Schrittanweisung sind immer gleich: vorne stehen sie im Prompt-Cache
-        # und werden bei Folgenachrichten nicht neu eingelesen
-        static = ""
-        if tools:
-            step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", "") if inline else broker.STEP_INSTRUCTION
-            static = f"{broker.tools_block(tools, ctx)}\n\n{step_text.strip()}"
-            if conv.role == "owner":
-                extra = [broker.skills_line(app) if app.cfg.skills.enabled else "", broker.facts_block(app)]
-                static += "".join(f"\n\n{x}" for x in extra if x)
+        inline = self._inline(tools, answer_tokens)
+        static = self._static(conv, tools, ctx, inline)
         if static and self.cfg.tools_in_system:
             system += "\n\n" + static
-        if conv.summary:
-            system += "\n\nFrühere Unterhaltung (Stichpunkte):\n" + conv.summary
-        messages = [{"role": "system", "content": system}] + broker.history_messages(app, conv)
+        if conv.role == "owner":
+            app.warm_mark = warm_mark(conv, system)  # genau dieser Anfang liegt gleich im Prompt-Cache
+        messages = self._opening(conv, system)
         cblock = broker.context_block(app, conv, r.text, ws, self.cfg.context_tokens)
         cblock += "\n\n" + broker.date_help()
         for extra in (broker.open_items_block(app) if conv.role == "owner" else "", broker.running_block(app, conv)):

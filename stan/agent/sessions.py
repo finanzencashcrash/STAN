@@ -183,6 +183,12 @@ class SessionStore:
                                  "WHERE c.scope=? AND c.role=? ORDER BY m.id DESC LIMIT ?", (scope, role, limit)).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
+    def latest(self, scope: str, role: str) -> Conversation | None:
+        """Das Gespräch, in dem zuletzt geschrieben wurde."""
+        r = self.conn.execute("SELECT m.conv_id FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
+                              "WHERE c.scope=? AND c.role=? AND m.role='user' ORDER BY m.id DESC LIMIT 1", (scope, role)).fetchone()
+        return self.get(r["conv_id"]) if r else None
+
     def newest(self, scope: str, role: str) -> str | None:
         """Zeitpunkt der letzten Nachricht."""
         r = self.conn.execute("SELECT MAX(m.created_at) t FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "

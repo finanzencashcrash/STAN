@@ -1,6 +1,7 @@
 """Geschwindigkeit: Antwort im Schritt (ein Aufruf weniger), schlanker Kontext, Slot-Cache, Vorwärmen."""
 
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -143,3 +144,75 @@ def test_tools_sit_in_stable_prefix(app):
     app.agent.handle(conv, "Welche Erinnerungen habe ich noch?")
     old = app.llm.calls[-1][1]
     assert "Tools (" in old[-1]["content"] and "Tools (" not in old[0]["content"]
+
+
+class SlowServer:
+    """Kleiner echter HTTP-Server statt Attrappe: Nur so zeigt sich, ob eine laufende Anfrage wirklich abbricht."""
+
+    def __init__(self, slow_s=8.0):
+        import http.server
+        import json as js
+        import threading
+        self.seen = seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                body = js.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                text = body["messages"][-1]["content"]
+                seen.append(text)
+                if text == "hintergrund" and seen.count(text) == 1:
+                    time.sleep(slow_s)
+                out = js.dumps({"choices": [{"message": {"content": f"fertig: {text}"}, "finish_reason": "stop"}]}).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+def test_chat_interrupts_background_work_which_then_finishes(monkeypatch):
+    """Regression: „was geht“ wartete über eine Minute, weil im Hintergrund ein Dokument aufbereitet wurde."""
+    import threading
+    monkeypatch.setattr(LLMClient, "PAUSE_S", 0.3)
+    s = SlowServer()
+    c = LLMClient(LLMConfig(base_url=s.url, slots=2))
+    c.chat([{"role": "user", "content": "warmlaufen"}])  # offene Chat-Verbindung darf nicht mit gekappt werden
+    got = []
+    t = threading.Thread(target=lambda: got.append(c.chat([{"role": "user", "content": "hintergrund"}], priority="background", wait_s=900).text))
+    t.start()
+    while "hintergrund" not in s.seen:
+        time.sleep(0.02)
+    t0 = time.monotonic()
+    assert c.chat([{"role": "user", "content": "was geht"}]).text == "fertig: was geht"
+    assert time.monotonic() - t0 < 2
+    t.join(10)
+    assert got == ["fertig: hintergrund"] and s.seen.count("hintergrund") == 2  # von selbst wiederholt, kein Fehler
+    s.http.shutdown()
+
+
+def test_changed_prompt_is_read_before_the_next_message(app):
+    from stan.llm import warm
+    conv = owner_conv(app)
+    app.llm.steps = [{"action": "answer", "text": "Hi."}]
+    app.agent.handle(conv, "was geht")
+    assert app.llm.calls[-1][1][0]["content"] == app.agent.static_prompt(conv)  # vorgewärmt wird genau das, was gesendet wird
+    llm = WarmLLM(restore_ok={0, 1})
+    app.__dict__["llm"] = llm
+    assert not warm.refresh(app)  # nichts geändert
+    app.warm_done = True
+    warm.save_all(app)
+    assert warm.startup(app, wait_s=1)["geladen"] == [0, 1] and not llm.chats  # Neustart ohne Änderung
+    app.executor.run("fact.add", {"text": "Der Owner trinkt Tee."}, role="owner")
+    warm.startup(app, wait_s=1)  # wie nach einem Update: Sicherung passt nicht mehr zum neuen Anfang
+    assert len(llm.chats) == 1 and llm.chats[0][0] == conv.slot(app.cfg.llm.slots) and llm.chats[0][3] == "background"
+    assert not warm.refresh(app)
