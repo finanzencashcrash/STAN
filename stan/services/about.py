@@ -52,8 +52,12 @@ def about(app, name: str) -> dict | None:
             files = [root / "stan" / "agent" / "tools.py"]
             out["einstieg"] = f"def {tool.run.__name__}"
         if files:
+            pakete = {f"stan.{d.name}" for d in folders}  # wie ein Durchlauf aussieht und was schon geprüft wird, steht in den Tests
+            files += [t for t in sorted((root / "tests").glob("test_*.py")) if t not in files and any(p in t.read_text(encoding="utf-8") for p in pakete)]
             out["programm"] = [str(f) for f in files]
-            look = (f"Zum Bewerten oder Verbessern: Programm mit pc_read lesen, Rechnungen mit pc_shell ausprobieren ({sys.executable}). Nenn nur, was du wirklich gesehen hast. "
+            look = (f"Zum Bewerten oder Verbessern: Programm mit pc_read lesen, auch die Tests, bevor du sagst, dass etwas fehlt. Rechnungen mit pc_shell ausprobieren ({sys.executable}), mit Beispielwerten statt echten Daten. "
+                    f"Tests: cd {root} && {sys.executable} -m pytest -q tests/NAME.py. Ob ein Ergebnis stimmt, zeigt erst ein Gegencheck: Werte einzeln ändern, "
+                    "auch klein und extrem, und prüfen, ob das Ergebnis logisch bleibt. Nenn nur, was du wirklich gesehen hast. "
                     "Verbesserungen erst vorschlagen. Will er sie haben, änderst du die genannten Dateien; wirksam wird es, wenn er danach deploy/update.sh startet. "
                     "Ändert ein späteres Update dieselbe Datei, muss man beides zusammenführen, sag ihm das vorher.")
     return {**out, "hinweis": look, **({"aufbau": text} if text else {})}

@@ -66,52 +66,77 @@ def netto_rente(brutto_jahr: float, beginn_jahr: int) -> float:
     return brutto_jahr - kvpv - einkommensteuer(zve)
 
 
+def rentenbezug(aufhoeren: int, beginn: int, art: str = "angestellt") -> int:
+    """Ab welchem Alter die Rente gezahlt wird. Aufhören kann man früher, Geld gibt es frühestens mit 63 und nur mit 35 Jahren, sonst mit 67."""
+    if aufhoeren >= A.REGELALTER:
+        return aufhoeren
+    jahre = aufhoeren - beginn + min(A.SCHULZEIT_MAX, max(0, beginn - 17))
+    return max(A.RENTE_FRUEHESTENS, aufhoeren) if art == "beamter" or jahre >= A.WARTEZEIT_JAHRE else A.REGELALTER
+
+
+def _faktor(bezug: int) -> float:
+    monate = (bezug - A.REGELALTER) * 12
+    return 1 + monate * (A.ZUSCHLAG_MONAT if monate > 0 else A.ABSCHLAG_MONAT)
+
+
+def anteil(aufhoeren: int, beginn: int, art: str = "angestellt") -> float:
+    """Wie viel von der vollen Rente mit 67 übrig bleibt: weniger Beitragsjahre und Abschlag (später: mehr und Zuschlag)."""
+    voll = max(1, A.REGELALTER - beginn)
+    return max(0.0, (aufhoeren - beginn) / voll) * _faktor(rentenbezug(aufhoeren, beginn, art))
+
+
 def schaetzung(*, art: str, netto_monat: float, alter: int, startjahr: int, rentenalter: int,
                arbeitsbeginn: int | None = None, gehaltswachstum: float = 0.03, inflation: float = A.INFLATION,
                renteninfo_brutto: float | None = None) -> dict:
     """Netto-Rente im Monat (heutiges Geld) + Erklärung. art: angestellt | beamter | selbststaendig | rente."""
-    beginn = startjahr + max(0, rentenalter - alter)
+    ab = arbeitsbeginn if arbeitsbeginn is not None else min(alter, 27 if art == "beamter" else 20)
+    bezug = rentenbezug(rentenalter, ab, art)
+    beginn = startjahr + max(0, bezug - alter)
+    warten = "" if bezug <= rentenalter else (f" Gezahlt wird sie erst ab {bezug}. Bis dahin lebst du vom Ersparten und zahlst die Krankenversicherung "
+                                              f"selbst (mindestens etwa {A.KV_SELBST_MONAT:.0f} € im Monat, eingerechnet).")
     if art == "beamter":
         b = brutto_aus_netto(netto_monat * 12, beamter=True)
-        jahre = max(0, rentenalter - (arbeitsbeginn or min(alter, 27)))
+        jahre = max(0, rentenalter - ab)
         real = (1 + gehaltswachstum) / (1 + inflation) - 1
         letzte = b * (1 + real) ** max(0, rentenalter - alter)
         satz = min(A.PENSION_MAX, A.PENSION_SATZ_JAHR * jahre)
-        absch = min(A.PENSION_ABSCHLAG_MAX, A.PENSION_ABSCHLAG_JAHR * max(0, A.REGELALTER - rentenalter))
+        absch = min(A.PENSION_ABSCHLAG_MAX, A.PENSION_ABSCHLAG_JAHR * max(0, A.REGELALTER - bezug))
         pens = letzte * satz * (1 - absch)
         pkv = A.PKV_BEAMTE_MONAT * 12
         netto = pens - einkommensteuer(max(0.0, pens - 102 - 36 - pkv * 0.8)) - pkv
-        return {"monat": max(0.0, netto / 12), "brutto_monat": pens / 12,
+        return {"monat": max(0.0, netto / 12), "brutto_monat": pens / 12, "bezug": bezug,
                 "erklaerung": (f"Pension geschätzt: {jahre} Dienstjahre × 1,79 % = {satz * 100:.1f} % der letzten Bezüge"
                                + (f", Abschlag {absch * 100:.1f} %" if absch else "")).replace(".", ",")
-                              + ", nach Steuer und Krankenversicherung."}
+                              + ", nach Steuer und Krankenversicherung." + warten}
     if renteninfo_brutto:
-        brutto_67 = renteninfo_brutto * 12
-        erkl = "Aus deiner Renteninformation"
+        # Die Renteninformation rechnet mit Beiträgen bis 67. Wer früher aufhört, dem fehlen diese Jahre.
+        brutto_67 = renteninfo_brutto * 12 * max(0.0, (rentenalter - ab) / max(1, A.REGELALTER - ab))
+        erkl = "Aus deiner Renteninformation" + (f", ohne die Beitragsjahre ab {rentenalter}" if rentenalter < A.REGELALTER else "")
     elif art == "selbststaendig":
-        return {"monat": 0.0, "brutto_monat": 0.0,
-                "erklaerung": "Ohne Einzahlung in die gesetzliche Rente rechne ich mit 0 €; Vorsorge kommt aus dem Ersparten."}
+        return {"monat": 0.0, "brutto_monat": 0.0, "bezug": rentenalter,
+                "erklaerung": "Ohne Einzahlung in die gesetzliche Rente rechne ich mit 0 €; Vorsorge kommt aus dem Ersparten. "
+                              f"Für die Krankenversicherung im Ruhestand rechne ich mindestens {A.KV_SELBST_MONAT:.0f} € im Monat ein."}
     else:
         brutto = brutto_aus_netto(netto_monat * 12)
         ep_jahr = min(brutto, A.BBG_RV) / A.DURCHSCHNITTSENTGELT
-        start = arbeitsbeginn if arbeitsbeginn is not None else min(alter, 20)
-        vergangen = max(0, alter - start) * ep_jahr          # Annahme: früher ähnlich verdient
-        rel = (1 + gehaltswachstum) / (1 + A.LOHNENTWICKLUNG)
+        vergangen = max(0, alter - ab) * ep_jahr          # Annahme: früher ähnlich verdient
+        # Löhne allgemein steigen um denselben Betrag stärker als die Preise, egal welche Inflation angenommen wird
+        lohn = (1 + A.LOHNENTWICKLUNG) / (1 + A.INFLATION) * (1 + inflation)
+        rel = (1 + gehaltswachstum) / lohn
         cap = A.BBG_RV / A.DURCHSCHNITTSENTGELT
-        kuenftig = sum(min(cap, ep_jahr * rel ** k) for k in range(max(0, min(rentenalter, 67) - alter)))
+        kuenftig = sum(min(cap, ep_jahr * rel ** k) for k in range(max(0, rentenalter - alter)))
         ep = vergangen + kuenftig
         brutto_67 = ep * A.RENTENWERT * 12
         erkl = (f"Aus deinem Gehalt (ca. {round(brutto / 12, -1):,.0f} € brutto) ergeben sich bis zur Rente ".replace(",", ".")
                 + f"{ep:.1f} Entgeltpunkte".replace(".", ","))
-    monate = (rentenalter - A.REGELALTER) * 12
-    faktor = 1 + (monate * A.ZUSCHLAG_MONAT if monate > 0 else monate * A.ABSCHLAG_MONAT)
+    faktor = _faktor(bezug)
     niveau = A.rentenniveau(beginn) / 0.48
     brutto_jahr = brutto_67 * faktor * niveau
     netto = netto_rente(brutto_jahr, beginn)
     teile = [erkl]
     if niveau < 0.999:
         teile.append(f"Rentenniveau bei Rentenbeginn {beginn}: {A.rentenniveau(beginn) * 100:.1f} % statt heute 48 %".replace(".", ","))
-    if monate:
-        teile.append(f"{'Zuschlag' if monate > 0 else 'Abschlag'} {abs(faktor - 1) * 100:.1f} % für Rente mit {rentenalter}".replace(".", ","))
+    if bezug != A.REGELALTER:
+        teile.append(f"{'Zuschlag' if faktor > 1 else 'Abschlag'} {abs(faktor - 1) * 100:.1f} % für Rente mit {bezug}".replace(".", ","))
     teile.append("nach Kranken-/Pflegeversicherung und Steuer")
-    return {"monat": max(0.0, netto / 12), "brutto_monat": brutto_jahr / 12, "erklaerung": ", ".join(teile) + "."}
+    return {"monat": max(0.0, netto / 12), "brutto_monat": brutto_jahr / 12, "bezug": bezug, "erklaerung": ", ".join(teile) + "." + warten}

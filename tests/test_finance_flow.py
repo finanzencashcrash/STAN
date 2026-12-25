@@ -136,7 +136,7 @@ def test_followups_what_if_adopt_and_pdf(app):
     assert "Übernommen" in ask("Ja, so machen wir das", "uebernehmen").text and app.finance.store.get("owner")[0]["rentenalter"] == 63
     assert any(n.startswith("Vorheriger Plan") for n in app.finance.store.names("owner"))
     assert ask("Gib mir das zum Ausdrucken", "pdf").files[0][1][:4] == b"%PDF"
-    assert "Frühester Rentenbeginn" in ask("Ab wann reicht es?", "rentenbeginn").text
+    assert "Frühestes Alter zum Aufhören" in ask("Ab wann reicht es?", "rentenbeginn").text
     assert "8 von 10" in ask("Und wenn es an der Börse kracht?", "spanne").text
 
 
@@ -212,14 +212,15 @@ def test_owner_with_home_student_and_retiree(app):
     assert "aus deinem Ersparten" in r.text and "85 von 100" in r.text and "schuldenfrei" in r.text
     # Studium: jetzt wenig Geld, später Einstiegsgehalt
     say(app, c, "/plan löschen ja")
-    say(app, c, "/plan", "23", "4", "900", "in 2 Jahren", "2500", "3", "600", "3", "500", "0", "3", "67", "weiß nicht", "2", "nein")
+    say(app, c, "/plan", "23", "4", "900", "in 2 Jahren", "2500", "3", "600", "3", "1700", "500", "0", "3", "67", "weiß nicht", "2", "nein")
     plan = app.finance.store.get("owner")[0]
     rows = E.compute(I.effective(plan))
     assert abs(rows[0]["einkommen"] - 900 * 12) < 1 and abs(rows[2]["einkommen"] - 2500 * 12) < 1
-    assert plan["depotRendite"] == 0.0 or plan["depotRendite"] < 0.01
+    assert plan["depotRendite"] < 0.01
+    assert abs(rows[0]["lebenskosten"] - 600 * 12) < 1 and abs(rows[2]["lebenskosten"] - 1700 * 12) < 1  # nach dem Studium lebt man teurer
     # schon in Rente
     say(app, c, "/plan löschen ja")
-    r = say(app, c, "/plan", "70", "5", "1600", "1500", "1", "700", "40k", "0", "3", "1", "nein")
+    r = say(app, c, "/plan", "70", "5", "1600", "1500", "1", "700", "ja", "40k", "0", "3", "1", "nein")
     plan = app.finance.store.get("owner")[0]
     assert plan["rentenalter"] == 70 and plan["nettorente"] == 1600 and "Dein Lebensplan" in r.text
     assert "Ab 70 endet" not in r.text and "Du brauchst etwa" in r.text

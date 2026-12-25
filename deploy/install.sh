@@ -21,7 +21,7 @@ if [ -x "$PREFIX/venv/bin/python" ] && ! "$PREFIX/venv/bin/python" -c 'import sy
 fi
 "$PY" -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
-"$PREFIX/venv/bin/pip" install -q "$REPO[ocr]"
+"$PREFIX/venv/bin/pip" install -q "$REPO[ocr,dev]"
 mkdir -p "$HOME/.local/bin"
 bash "$REPO/deploy/ocr.sh" || echo "OCR nicht eingerichtet"
 ln -sf "$PREFIX/venv/bin/stan" "$HOME/.local/bin/stan"

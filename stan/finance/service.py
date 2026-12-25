@@ -30,6 +30,7 @@ MEANINGS = {"weiss_nicht": "weiß es nicht, will schätzen lassen, überspringen
             "abbrechen": "will den Fragebogen ganz beenden",
             "anderes": "will etwas anderes von STAN, stellt eine Gegenfrage oder schickt einen fremden Text"}
 BUTTONS = {"weiß nicht": "weiss_nicht", "zurück": "zurueck", "pause": "pause", "abbrechen": "abbrechen"}  # so angesagt
+BEFORE = "Plan vor dem Neustart"  # nur solange die neuen Fragen laufen
 PAUSED = "\n\n(Dein Lebensplan ist pausiert. „weiter mit dem Plan“ oder /plan macht bei der letzten Frage weiter.)"
 LABELS = {"kosten": "Ausgaben", "miete": "Miete", "bank": "Konto", "depot": "Depot", "anlage": "Anlage",
           "rente": "Rente", "rentenalter": "Rentenalter", "immo": "Immobilie", "o_kaufjahr": "Kaufjahr",
@@ -38,7 +39,7 @@ LABELS = {"kosten": "Ausgaben", "miete": "Miete", "bank": "Konto", "depot": "Dep
           "d_inflation": "Inflation", "d_notgroschen": "Notgroschen", "karriere": "Einkommensentwicklung",
           "beruf": "Beruf", "wohnen": "Wohnen", "b_rate": "Kreditrate", "b_zins": "Kreditzins", "ruhestand": "Ruhestand",
           "studium_ende": "Berufseinstieg", "studium_netto": "Einstiegsgehalt", "arbeitsbeginn": "Arbeitsbeginn",
-          "o_ort": "Kaufnebenkosten", "rentenalter": "Rentenalter"}
+          "o_ort": "Kaufnebenkosten", "studium_kosten": "Ausgaben nach dem Studium"}
 NO_DEFAULT_NOTE = {"renteninfo"}  # wird im Ergebnis eigens erklärt
 
 
@@ -107,11 +108,13 @@ class FinanceService:
     def command(self, conv, arg: str) -> FinReply:
         scope = conv.scope
         a = arg.lower()
-        got = self.store.get(scope)
+        got = self._result(scope) or self.store.get(scope)
         if a in ("", "ergebnis", "zeigen", "anzeigen"):
             if got and got[1].get("status") == "done":
                 self.store.set_flow(scope, "qa", {"qa": []})
-                return FinReply(got[1].get("text") or result_text(got[1]["result"]))
+                alt = (f"\n\nDieser Plan ist von {got[0]['startjahr']}. Sag mir, wie alt du bist und was heute auf Konto und Depot liegt, "
+                       "dann rechne ich ab jetzt weiter.") if got[0]["startjahr"] < _now_year() else ""
+                return FinReply(got[1]["text"] + alt)
             fl = self.store.flow(scope)
             if fl and fl["mode"] in ("intake", "paused"):
                 self.store.set_flow(scope, "intake", fl["state"])
@@ -121,6 +124,8 @@ class FinanceService:
             if got and got[1].get("status") == "done":
                 stamp = datetime.now(BERLIN).strftime("%d.%m.%Y %H:%M")
                 self.store.save(scope, got[0], got[1], name=f"Vorheriger Plan {stamp}")
+            else:
+                self.store.delete(scope, BEFORE)
             return self.start(conv)
         if a in ("pdf", "bericht"):
             return self._pdf(scope)
@@ -135,7 +140,7 @@ class FinanceService:
             return FinReply(f"Gelöscht ({n} Plan{'e' if n != 1 else ''}). Es ist nichts mehr davon gespeichert.")
         if a in ("varianten", "liste"):
             names = self.store.names(scope)
-            return FinReply("Gespeicherte Pläne:\n" + "\n".join(f"• {n}" for n in names) if names else "Noch kein Plan gespeichert.")
+            return FinReply("Gespeicherte Pläne:\n" + "\n".join(f"• {n}" for n in names) + "\nEinen früheren Stand holst du zurück, indem du ihn nennst." if names else "Noch kein Plan gespeichert.")
         return FinReply("Befehle: /plan (Ergebnis), /plan neu, /plan pdf, /plan grafik, /plan genauer, /plan varianten, "
                         "/plan löschen. Fragen kannst du auch einfach so stellen.")
 
@@ -143,6 +148,9 @@ class FinanceService:
     def start(self, conv) -> FinReply:
         scope = conv.scope
         plan = new_plan()
+        got = self.store.get(scope)
+        if got and got[1].get("status") == "done":  # bis der neue fertig ist, bleibt der bisherige erhalten
+            self.store.save(scope, *got, name=BEFORE)
         self.store.save(scope, plan, {"status": "intake", "defaults": []})
         st = {"current": I.QUICK[0], "queue": I.QUICK[1:], "ctx": {}, "hist": [], "defaults": [], "phase": "quick"}
         plan["profil"] = {}
@@ -179,9 +187,13 @@ class FinanceService:
             return FinReply(None, suffix=PAUSED)
         if art == "abbrechen":
             self.store.clear_flow(scope)
+            alt = self.store.get(scope, BEFORE)
             if meta.get("status") != "done":
                 self.store.delete(scope, MAIN)
-            return FinReply("Abgebrochen. Deine Angaben aus dieser Runde habe ich verworfen.")
+                if alt:
+                    self.store.save(scope, *alt)
+                    self.store.delete(scope, BEFORE)
+            return FinReply("Abgebrochen. Deine Angaben aus dieser Runde habe ich verworfen." + (" Dein bisheriger Plan gilt weiter." if alt else ""))
         if art == "pause":
             self.store.set_flow(scope, "paused", st)
             return FinReply("Pausiert. Mit „weiter mit dem Plan“ oder /plan geht es bei dieser Frage weiter.")
@@ -230,12 +242,12 @@ class FinanceService:
         if ans.error:
             self.store.set_flow(scope, "intake", st)
             return FinReply(ans.error + "\n\n" + self._ask(scope, st, plan))
-        warn = I.plausibility(qid, plan, ans.value)
+        warn = ans.ask or I.plausibility(qid, plan, ans.value, st["ctx"])
         if warn:
             st["confirm"] = {"value": ans.value, "text": warn}
             self.store.set_flow(scope, "intake", st)
             return FinReply(warn + " (ja/nein)")
-        return self._commit(scope, plan, meta, st, qid, ans.value, "")
+        return self._commit(scope, plan, meta, st, qid, ans.value, ans.note)
 
     def _commit(self, scope, plan, meta, st, qid, value, note) -> FinReply:
         st["hist"].append({"qid": qid, "plan": copy.deepcopy(plan), "ctx": copy.deepcopy(st["ctx"]),
@@ -260,22 +272,17 @@ class FinanceService:
         return FinReply((note + "\n\n" if note else "") + self._ask(scope, st, plan))
 
     def _finish(self, scope, plan, meta, st, note="") -> FinReply:
-        o1 = plan["objekte"][0]
-        if o1["aktiv"]:
-            last = plan["startjahr"] + E.n_years(plan) - 1
-            for sz in plan["szenarien"]:
-                if sz["name"] == "Kauf spät":
-                    sz["kaufjahr"] = min(o1["kaufjahr"] + 10, last)
-                if sz["name"] == "Kauf früh":
-                    sz["kaufjahr"] = plan["startjahr"]
         if st.get("phase") == "quick":
             I.set_public(plan)
         I.derive(plan)
         defaults = list(dict.fromkeys((meta.get("defaults") or []) + st["defaults"]))
+        if I.prof(plan).get("anlage") == "konto" and plan["depot0"] > 0:
+            defaults = list(dict.fromkeys([*defaults, "Depot: Neues Geld bleibt bei dir auf dem Konto, deshalb rechne ich auch dein bestehendes Depot vorsichtig mit Tagesgeldzins."]))
         s = summary(plan, defaults)
         text = result_text(s, plan.get("name", MAIN))
         meta = {"status": "done", "defaults": defaults, "result": s, "text": text}
         self.store.save(scope, plan, meta)
+        self.store.delete(scope, BEFORE)
         self.store.set_flow(scope, "qa", {"qa": []})
         files = []
         try:
@@ -299,6 +306,8 @@ class FinanceService:
         got = self.store.get(scope)
         if not got or got[1].get("status") != "done":
             return None
+        if (got[1].get("result") or {}).get("form") != I.FORM:  # von einer früheren Version gerechnet: neu rechnen statt über fehlende Werte zu stolpern
+            return got[0], self.recompute(scope, *got)
         return got
 
     def _pdf(self, scope) -> FinReply:
@@ -334,20 +343,17 @@ class FinanceService:
         var = st.pop("variant")
         stamp = datetime.now(BERLIN).strftime("%d.%m.%Y %H:%M")
         self.store.save(scope, plan, meta, name=f"Vorheriger Plan {stamp}")
-        new = var["plan"]
-        I.derive(new)
-        s = summary(new, meta.get("defaults"))
-        text = result_text(s, new.get("name", MAIN))
-        self.store.save(scope, new, {"status": "done", "defaults": meta.get("defaults", []), "result": s, "text": text})
+        meta = self.recompute(scope, var["plan"], meta)
+        s, text = meta["result"], meta["text"]
         return FinReply(f"Übernommen: {var['label']}. Der alte Stand ist als Variante gesichert.\n\n" + text,
                         [("lebensplan.png", chart_png(s), "image/png")])
 
     def recompute(self, scope, plan, meta) -> dict:
         I.derive(plan)
         s = summary(plan, meta.get("defaults"))
-        text = result_text(s, plan.get("name", MAIN))
-        self.store.save(scope, plan, {**meta, "status": "done", "result": s, "text": text})
-        return s
+        meta = {**meta, "status": "done", "result": s, "text": result_text(s, plan.get("name", MAIN))}
+        self.store.save(scope, plan, meta)
+        return meta
 
 
 def compare_text(label: str, base: dict, var: dict) -> str:
@@ -357,7 +363,7 @@ def compare_text(label: str, base: dict, var: dict) -> str:
     lines = [f"{label}:",
              f"• Vermögen bei Rentenbeginn ({var['rentenalter']}): {eur(var['vermoegenBeiRente'])} "
              f"(bisher {eur(base['vermoegenBeiRente'])} mit {base['rentenalter']})",
-             f"• Rente: etwa {eur_m(var['renteMonat'])} im Monat (bisher {eur_m(base['renteMonat'])})",
+             f"• Rente: etwa {eur_m(var['renteMonat'])} im Monat ab {var['bezugsalter']} (bisher {eur_m(base['renteMonat'])} ab {base['bezugsalter']})",
              f"• Geld {fin(var)} (bisher: {fin(base)})",
              f"• Am Ende: {eur(var['endvermoegen'])} (bisher {eur(base['endvermoegen'])})"]
     if var["sparMonatStart"] != base["sparMonatStart"]:

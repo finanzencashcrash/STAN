@@ -22,6 +22,8 @@ from .fmt import eur, pct
 class Answer:
     value: object = None
     error: str | None = None
+    ask: str | None = None    # verstanden, aber lieber kurz bestätigen lassen
+    note: str = ""            # was verstanden wurde, steht über der nächsten Frage
 
 
 @dataclass
@@ -43,6 +45,12 @@ def prof(plan: dict) -> dict:
 
 def _obj(plan: dict, ctx: dict) -> dict:
     return plan["objekte"][ctx.get("obj", 0)]
+
+
+def einkommen(plan) -> float:
+    """Was heute im Monat reinkommt: Netto oder, wenn schon im Ruhestand, die Rente."""
+    pr = prof(plan)
+    return (pr.get("rente_fix") if pr.get("art") == "rente" else pr.get("netto")) or (0 if pr.get("art") == "rente" else plan["netto"])
 
 
 def art(plan) -> str:
@@ -81,6 +89,42 @@ def p_money_month(t, plan, ctx):
     if v < 0 or v > 200000:
         return Answer(error="Der Betrag wirkt unplausibel. Bitte als Monatsbetrag in Euro.")
     return Answer(v)
+
+
+def p_netto(t, plan, ctx):
+    """Gefragt ist netto. Schreibt jemand „42k brutto“, wird umgerechnet und nachgefragt, statt brutto als netto zu nehmen."""
+    a = p_money_month(t, plan, ctx)
+    if a.error or not a.value or not re.search(r"brutto", t, re.I) or re.search(r"netto", t, re.I):
+        return a
+    from .rente import netto_aus_brutto, netto_rente
+    n = netto_rente(a.value * 12, plan["startjahr"]) if art(plan) == "rente" else netto_aus_brutto(a.value * 12, art(plan) == "beamter")
+    n = round(n / 12 / 10) * 10
+    return Answer(n, ask=f"{eur(a.value)} brutto sind etwa {eur(n)} netto" + ("" if art(plan) == "rente" else " (Steuerklasse I)") + ". Soll ich damit rechnen?")
+
+
+def p_konto(t, plan, ctx):
+    v = parse.money(t)
+    return Answer(v) if v is not None and -100000 <= v < 0 else p_money(t, plan, ctx)  # überzogen geht auch
+
+
+def p_ereignis(t, plan, ctx):
+    """„30.000 2030 Auto“, „mit 35 Weltreise für 15.000“, „+50.000 2040 Erbe“."""
+    if parse.NO.match(t):
+        return Answer(None)
+    hilf = Answer(error="Bitte Betrag und Jahr, zum Beispiel „30.000 2030 Auto“, oder „nein“.")
+    kommend = [int(x) for x in re.findall(r"(?<![\d.,])2[01]\d\d(?![.,]?\d)", t) if plan["startjahr"] <= int(x) < plan["startjahr"] + 90]  # „2000 2030 Urlaub“: 2000 ist der Betrag
+    jahr = kommend[-1] if kommend else parse.year(t, plan["startjahr"], plan["startalter"])
+    if not jahr:
+        return hilf
+    rest = re.sub(r"\b(in|mit)\s+\d{1,2}(\s+jahr\w*)?\b(?!\s*(k|tsd|tausend|mio|€|euro))", " ", t, flags=re.I)
+    rest = re.sub(rf"(?<![\d.,])((im\s+)?jahr\s+)?{jahr}(?![\d.,]*\d)", " ", rest, count=1, flags=re.I)
+    ns = parse.numbers(rest)
+    if not ns or not max(ns):
+        return hilf
+    plus = bool(re.search(r"\+\s*\d", t))
+    text = " ".join(w for w in re.findall(r"[A-Za-zÄÖÜäöüß-]{3,}", rest) if w.lower() not in ("euro", "eur", "tsd", "tausend", "mio", "für", "fuer", "jahr", "jahren", "eine", "einen", "ein", "das", "die", "der"))
+    v = {"betrag": -max(ns) if plus else max(ns), "jahr": max(jahr, plan["startjahr"]), "label": (text or ("Einnahme" if plus else "Ausgabe"))[:60]}
+    return Answer(v, note=f"Notiert: {'Einnahme' if plus else 'Ausgabe'} {eur(abs(v['betrag']))} im Jahr {v['jahr']}" + (f" ({text})." if text else "."))
 
 
 def p_money(t, plan, ctx):
@@ -154,6 +198,8 @@ def p_karriere(t, plan, ctx):
                       "steil": r"deutlich|steil|nach oben|beförder|karriere|viel mehr|aufstieg"}[k], t, re.I):
             return Answer(r)
     v = parse.money_month(t)
+    if re.search(r"brutto", t, re.I) and v:
+        v = p_netto(t, plan, ctx).value
     if v is not None and v > 300:
         r = (v / max(1.0, _basis(plan))) ** 0.1 - 1
         return Answer(max(-0.02, min(0.06, r)))
@@ -208,7 +254,7 @@ def _tilgung_aus_rate(plan, ctx):
     o = plan["objekte"][ctx.get("obj", 0)]
     rest, rate = ctx.get("rest") or 0, ctx.get("rate")
     if rest > 0 and rate:
-        o["tilgung"] = max(0.005, min(0.2, rate * 12 / rest - o["sollzins"]))
+        o["tilgung"] = max(0.005, rate * 12 / rest - o["sollzins"])
 
 
 def a_bzins(plan, v, ctx):
@@ -218,7 +264,7 @@ def a_bzins(plan, v, ctx):
 
 def a_obj_kaufjahr(plan, v, ctx):
     o = _obj(plan, ctx)
-    o.update(aktiv=True, bestand=False, kaufjahr=v, mietModus="€/Monat", instandModus="% Kaufpreis p.a.",
+    o.update(aktiv=True, bestand=False, preisHeute=True, kaufjahr=v, mietModus="€/Monat", instandModus="% Kaufpreis p.a.",
              instandPct=0.015, name=f"Objekt {ctx.get('obj', 0) + 1}", sollzins=A.BAUZINS_10J,
              refiZins=A.ANSCHLUSSZINS, tilgung=A.TILGUNG, zinsbindung=10, laufzeit=35)
 
@@ -291,21 +337,21 @@ q("beruf", "Was machst du gerade?\n1) angestellt\n2) verbeamtet\n3) selbstständ
 q("netto", lambda p, c: ("Wie viel Geld hast du im Moment im Monat zur Verfügung? Nebenjob, BAföG, Unterstützung zusammen."
                          if art(p) == "studium" else "Was kommt bei dir im Monat netto aufs Konto?"),
   "Netto heißt nach Steuern und Sozialabgaben, also was wirklich ankommt. Jahresbeträge gehen auch („42k im Jahr“).",
-  p_money_month, a_netto, ask_if=_working, hint=False)
+  p_netto, a_netto, ask_if=_working, hint=False)
 q("studium_ende", "Ab wann ungefähr arbeitest du voll? Ein Jahr oder „in 2 Jahren“.",
   "Bis dahin rechne ich mit deinem jetzigen Geld, danach mit dem Einstiegsgehalt.",
   p_year, a_prof("studium_ende"), lambda p, c: p["startjahr"] + 3, lambda p, c, v: f"Ich nehme {v} an.",
   ask_if=lambda p, c: art(p) == "studium")
 q("studium_netto", "Was wirst du dann ungefähr netto verdienen? Eine grobe Schätzung reicht, etwa das übliche Einstiegsgehalt in deinem Bereich.",
-  "Netto im Monat, in heutigem Geld.", p_money_month, a_prof("studium_netto"),
+  "Netto im Monat, in heutigem Geld.", p_netto, a_prof("studium_netto"),
   lambda p, c: 2300, lambda p, c, v: "Ich nehme 2.300 € netto an (typischer Berufseinstieg).",
   ask_if=lambda p, c: art(p) == "studium")
 q("karriere", t_karriere, "Damit schätze ich, wie sich dein Einkommen entwickelt.", p_karriere, a_prof("karriere"),
   lambda p, c: 0.01, lambda p, c, v: "Ich rechne mit einer normalen Entwicklung.", ask_if=_working)
 q("kosten", "Was gibst du im Monat ungefähr aus, ohne Miete oder Wohnkosten?",
   "Alles zusammen: Lebensmittel, Versicherungen, Handy, Auto, Freizeit, Abos. Grob reicht.",
-  p_money_month, lambda p, v, c: p.update(fixkosten=v, variableKosten=0),
-  lambda p, c: round((prof(p).get("netto") or p["netto"]) * 0.45 / 50) * 50,
+  p_money_month, lambda p, v, c: (p.update(fixkosten=v, variableKosten=0), prof(p).update(kosten_jetzt=v)),
+  lambda p, c: round(einkommen(p) * 0.45 / 50) * 50,
   lambda p, c, v: f"Ich nehme {eur(v)} an (etwa 45 % vom Netto).")
 q("wohnen", "Wie wohnst du?\n1) zur Miete\n2) in meiner eigenen Wohnung oder meinem Haus\n3) mietfrei, zum Beispiel bei den Eltern",
   "Wohnen ist meist der größte Posten.",
@@ -314,9 +360,13 @@ q("wohnen", "Wie wohnst du?\n1) zur Miete\n2) in meiner eigenen Wohnung oder mei
   a_wohnen, lambda p, c: "miete", lambda p, c, v: "Ich gehe von einer Mietwohnung aus.", hint=False)
 q("miete", "Wie hoch ist deine Warmmiete im Monat, also inklusive Nebenkosten?", "Die Miete läuft auch im Ruhestand weiter.",
   p_money_month, lambda p, v, c: p.update(miete=v),
-  lambda p, c: round((prof(p).get("netto") or p["netto"]) * 0.3 / 50) * 50,
+  lambda p, c: round(einkommen(p) * 0.3 / 50) * 50,
   lambda p, c, v: f"Ich nehme {eur(v)} an (etwa 30 % vom Netto).",
   ask_if=lambda p, c: prof(p).get("wohnen", "miete") == "miete")
+q("studium_kosten", "Und wenn du dann voll arbeitest: Was wirst du im Monat ungefähr insgesamt ausgeben, mit Miete?",
+  "Die meisten leben dann etwas teurer als im Studium. Mit den heutigen Ausgaben käme ein viel zu schönes Ergebnis heraus.",
+  p_money_month, a_prof("kosten_spaeter"), lambda p, c: round((prof(p).get("studium_netto") or 2300) * 0.75 / 50) * 50,
+  lambda p, c, v: f"Ich nehme {eur(v)} an (etwa drei Viertel vom Einstiegsgehalt).", ask_if=lambda p, c: art(p) == "studium")
 q("b_wert", "Was ist deine Wohnung oder dein Haus heute ungefähr wert?",
   "Ein Blick auf vergleichbare Angebote in der Gegend reicht.", p_money,
   lambda p, v, c: p["objekte"][0].update(preis=v), ask_if=lambda p, c: prof(p).get("wohnen") == "eigentum", hint=False)
@@ -330,7 +380,7 @@ q("b_zins", "Und welchen Zins zahlst du dafür?", "Steht als Sollzins im Vertrag
   a_bzins, lambda p, c: 0.03, lambda p, c, v: "Ich nehme 3 % an.",
   ask_if=lambda p, c: prof(p).get("wohnen") == "eigentum" and (c.get("rest") or 0) > 0)
 q("bank", "Wie viel Geld hast du heute auf Konten, also Girokonto und Tagesgeld zusammen?",
-  "Ein grober Betrag genügt.", p_money, lambda p, v, c: p.update(bank0=v), lambda p, c: 0,
+  "Ein grober Betrag genügt.", p_konto, lambda p, v, c: p.update(bank0=v), lambda p, c: 0,
   lambda p, c, v: "Ich rechne mit 0 €.")
 q("depot", "Und wie viel steckt schon in Aktien, ETFs oder Fonds? Sonst „0“.",
   "Das ist dein Depot.", p_money, lambda p, v, c: p.update(depot0=v), lambda p, c: 0,
@@ -341,12 +391,12 @@ q("anlage", "Was passiert mit Geld, das am Monatsende übrig bleibt?\n1) ETF-Spa
            ("konto", r"konto|tagesgeld|festgeld|spar(buch|konto)|bank|bleibt")]),
   a_anlage, lambda p, c: "konto", lambda p, c, v: "Ich gehe davon aus, dass es auf dem Konto bleibt.", hint=False)
 q("rentenalter", "Ab welchem Alter möchtest du aufhören zu arbeiten?",
-  "Regulär ist für die meisten 67. Früher geht, kostet aber Abschläge bei der Rente.",
-  p_age_range(45, 80, "Bitte ein Alter als Zahl, zum Beispiel „67“."),
+  "Regulär ist für die meisten 67. Früher aufhören geht. Die gesetzliche Rente gibt es aber frühestens ab 63 und mit Abschlägen.",
+  p_age_range(30, 80, "Bitte ein Alter als Zahl, zum Beispiel „67“."),
   lambda p, v, c: p.update(rentenalter=max(v, p["startalter"])), lambda p, c: 67, lambda p, c, v: "Ich nehme 67 an.",
   ask_if=_working)
 q("rente_jetzt", "Wie viel Rente bekommst du im Monat, netto?", "Also was nach Kranken- und Pflegeversicherung ankommt.",
-  p_money_month, lambda p, v, c: (prof(p).update(rente_fix=v), p.update(rentenalter=p["startalter"])),
+  p_netto, lambda p, v, c: (prof(p).update(rente_fix=v), p.update(rentenalter=p["startalter"])),
   ask_if=lambda p, c: art(p) == "rente", hint=False)
 q("renteninfo", lambda p, c: ("Zahlst du in die gesetzliche Rentenversicherung ein? Dann schreib den Betrag „Höhe Ihrer künftigen "
                               "Regelaltersrente“ aus deiner Renteninformation, sonst „0“."
@@ -388,7 +438,7 @@ q("o_ort", "In welchem Bundesland oder welcher Stadt?",
   a_obj_ort, lambda p, c: None, lambda p, c, v: "Ich rechne mit durchschnittlichen Kaufnebenkosten.")
 q("o_nutzung", "Willst du selbst darin wohnen oder sie vermieten?",
   "Selbst wohnen ersetzt deine Miete. Vermieten bringt Mieteinnahmen.",
-  _choice([("Selbstnutzung", r"selbst|eigen|wohn|einzieh|\bich\b"), ("Vermietet", r"vermiet|kapital|anlage|invest")]),
+  _choice([("Selbstnutzung", r"^(?!.*(vermiet|kapital|anlage|invest)).*(selbst|eigen|wohn|einzieh|\bich\b)"), ("Vermietet", r"vermiet|kapital|anlage|invest")]),
   a_obj_nutzung, lambda p, c: "Selbstnutzung", lambda p, c, v: "Ich nehme an, dass du selbst darin wohnst.")
 q("o_miete", "Wie viel Kaltmiete bekommst du dafür im Monat ungefähr?",
   "Vergleichbare Anzeigen in der Gegend sind ein guter Anhaltspunkt.",
@@ -411,16 +461,14 @@ q("d_notgroschen", "Wie viel Puffer soll immer auf dem Konto bleiben?",
   "Alles darüber rechne ich so, wie du es anlegst. Üblich sind drei bis sechs Monatsausgaben.",
   p_money, lambda p, v, c: (p.update(bankMin=v), prof(p).update(bankmin_set=True)),
   lambda p, c: p["bankMin"], lambda p, c, v: f"Ich bleibe bei {eur(v)}.")
-q("d_ereignis", "Planst du größere einmalige Ausgaben? Schreib Betrag und Jahr, zum Beispiel „30.000 2030 Auto“. Sonst „nein“.",
-  "Hochzeit, Auto, Weltreise, Kinder: Ich ziehe es im jeweiligen Jahr ab, in heutigem Geld.",
-  lambda t, p, c: (Answer(None) if parse.NO.match(t) else
-                   (lambda ns, y: Answer({"betrag": ns[0], "jahr": y}) if ns and y else
-                    Answer(error="Bitte Betrag und Jahr, zum Beispiel „30.000 2030 Auto“, oder „nein“."))
-                   ([n for n in parse.numbers(t) if not 1990 <= n <= 2150], parse.year(t, p["startjahr"], p["startalter"]))),
-  lambda p, v, c: (p.setdefault("ereignisse", []).append({**v, "label": "Ausgabe"}), c.update(more=True)) if v else c.update(more=False),
+q("d_ereignis", lambda p, c: ("Noch etwas? Betrag und Jahr, sonst „nein“." if c.get("more") else
+                               "Planst du größere einmalige Ausgaben? Schreib Betrag und Jahr, zum Beispiel „30.000 2030 Auto“. "
+                               "Erwartest du Geld, etwa ein Erbe, dann mit Plus: „+50.000 2040 Erbe“. Sonst „nein“."),
+  "Hochzeit, Auto, Weltreise, Kinder: Ich rechne es im jeweiligen Jahr ein, in heutigem Geld.",
+  p_ereignis, lambda p, v, c: (p.setdefault("ereignisse", []).append(v), c.update(more=True)) if v else c.update(more=False),
   hint=False)
 
-QUICK = ["alter", "beruf", "rente_jetzt", "netto", "studium_ende", "studium_netto", "karriere", "kosten", "wohnen", "miete",
+QUICK = ["alter", "beruf", "rente_jetzt", "netto", "studium_ende", "studium_netto", "karriere", "kosten", "wohnen", "miete", "studium_kosten",
          "b_wert", "b_rest", "b_rate", "b_zins", "bank", "depot", "anlage", "rentenalter", "renteninfo",
          "arbeitsbeginn", "ruhestand", "immo"]
 PROPERTY = ["o_kaufjahr", "o_preis", "o_ort", "o_nutzung", "o_miete", "o_ek", "o_weitere"]
@@ -428,14 +476,21 @@ DEEP = ["d_zusatz", "d_notgroschen", "d_ereignis"]
 NEEDED = {"alter", "netto", "o_preis", "b_wert", "b_rest", "rente_jetzt"}
 
 
-def plausibility(qid: str, plan: dict, v) -> str | None:
-    netto = prof(plan).get("studium_netto") or prof(plan).get("netto") or 0
+def plausibility(qid: str, plan: dict, v, ctx: dict | None = None) -> str | None:
+    netto = max(prof(plan).get("studium_netto") or 0, einkommen(plan))
+    ctx, was = ctx or {}, "deiner Rente" if art(plan) == "rente" else "deinem Netto"
+    if qid == "b_rest" and v > plan["objekte"][0]["preis"]:
+        return f"Der Kredit ({eur(v)}) ist höher als der Wert ({eur(plan['objekte'][0]['preis'])}). Stimmt das?"
+    if qid == "b_zins" and ctx.get("rest") and ctx.get("rate") and ctx["rate"] * 12 <= ctx["rest"] * v:
+        return f"Mit {eur(ctx['rate'])} im Monat würdest du bei {pct(v, 1)} nicht einmal die Zinsen bezahlen. Stimmt der Zins?"
+    if qid == "studium_kosten" and netto and v > netto * 1.05:
+        return f"Das ({eur(v)}) wäre mehr als dein Einstiegsgehalt ({eur(netto)}). Stimmt das?"
     if qid == "netto" and art(plan) != "studium" and 0 < v < 400:
         return f"Nur {eur(v)} netto im Monat? Stimmt das?"
     if qid == "kosten" and netto and v > netto * 1.05:
-        return f"Deine Ausgaben ({eur(v)}) liegen über deinem Netto ({eur(netto)}). Stimmt das?"
+        return f"Deine Ausgaben ({eur(v)}) liegen über {was} ({eur(netto)}). Stimmt das?"
     if qid == "miete" and netto and v + plan["fixkosten"] > netto * 1.05:
-        return f"Ausgaben und Miete ({eur(v + plan['fixkosten'])}) liegen über deinem Netto ({eur(netto)}). Stimmt das?"
+        return f"Ausgaben und Miete ({eur(v + plan['fixkosten'])}) liegen über {was} ({eur(netto)}). Stimmt das?"
     if qid == "renteninfo" and netto and v > netto * 1.5:
         return f"Eine Rente von {eur(v)} brutto liegt deutlich über deinem Netto ({eur(netto)}). Stimmt das?"
     return None
@@ -464,9 +519,27 @@ def question_text(qid: str, plan: dict, ctx: dict, n: int | None = None, total: 
 ENTNAHME_SICHERHEIT = 0.85
 
 
+def set_inflation(plan: dict, neu: float) -> None:
+    """Andere Inflation heißt: Auch Ausgaben, Miete, Renten und Hauspreise steigen entsprechend. Ohne das machte Inflation reicher."""
+    f = (1 + neu) / (1 + plan["inflation"])
+    for k in ("kostenwachstum", "mietwachstum", "rentenwachstum"):
+        plan[k] = (1 + plan[k]) * f - 1
+    for o in plan["objekte"]:
+        o["wertwachstum"] = (1 + o["wertwachstum"]) * f - 1
+    plan["inflation"] = plan["diskont"] = neu
+
+
+def schwankung(plan: dict) -> float:
+    """Wie stark das Ersparte pro Jahr schwankt. Geld auf dem Tagesgeldkonto fällt nicht mit der Börse."""
+    pr = prof(plan)
+    if pr.get("rendite_fix") or pr.get("anlage") not in A.SCHWANKUNG:
+        return 0.15 if plan["depotRendite"] > 0.025 else 0.08 if plan["depotRendite"] > 0.005 else 0.0
+    return A.SCHWANKUNG[pr["anlage"]]
+
+
 def set_public(plan: dict) -> None:
     """Einmalig beim Abschluss: öffentliche Größen statt Nutzerfragen."""
-    plan["inflation"] = plan["diskont"] = A.INFLATION
+    set_inflation(plan, A.INFLATION)
     plan["bankzins"] = A.TAGESGELD
     plan["rentenwachstum"] = A.INFLATION   # Rente hält real etwa ihren Wert (Anpassung folgt Löhnen, Niveau sinkt)
     plan["kostenwachstum"] = plan["mietwachstum"] = A.INFLATION  # Lebenshaltung und Miete real gleichbleibend
@@ -478,23 +551,77 @@ def set_public(plan: dict) -> None:
             o.setdefault("sollzins", A.BAUZINS_10J)
 
 
+FORM = 2  # Aufbau eines gespeicherten Plans. Hochzählen, wenn sich ändert, was summary() liefert oder derive() setzt.
+
+
+def upgrade(plan: dict) -> dict:
+    """Ein Plan aus einer früheren Version bekommt, was seither dazugekommen ist, statt mit KeyError zu enden."""
+    from . import engine as E
+    for k, v in E.default_plan().items():
+        if k != "objekte":
+            plan.setdefault(k, v)
+    objs = plan.setdefault("objekte", [])
+    for i in range(5):
+        if i >= len(objs):
+            objs.append({"aktiv": False})
+        for k, v in E.default_prop(i).items():
+            objs[i].setdefault(k, v)
+    pr = prof(plan)
+    if plan.get("form", 1) < 2:
+        if pr.get("rente_fix") is not None:
+            pr.setdefault("rente_fix_alter", plan["rentenalter"])
+        infl = plan["inflation"]
+        if abs(infl - A.INFLATION) > 1e-9 and abs(plan["kostenwachstum"] - A.INFLATION) < 1e-9:  # früher stieg nur die Inflation, nicht die Preise
+            plan["inflation"] = A.INFLATION
+            set_inflation(plan, infl)
+        if pr:
+            for o in objs:
+                if o["aktiv"] and not o.get("bestand"):
+                    o.setdefault("preisHeute", True)
+    plan["form"] = FORM
+    return plan
+
+
+def kauf_index(plan: dict) -> int | None:
+    """Der erste geplante Kauf. Was einem schon gehört, ist keine Kaufentscheidung mehr."""
+    return next((i for i, o in enumerate(plan["objekte"]) if o["aktiv"] and not o.get("bestand")), None)
+
+
 def derive(plan: dict) -> None:
     """Abgeleitete Größen neu berechnen: Einkommensverlauf, Rente, Entnahme im Ruhestand. Idempotent."""
     from . import engine as E
-    from .rente import schaetzung
+    from .rente import anteil, rentenbezug, schaetzung
     pr = prof(plan)
     a = pr.get("art", "angestellt")
     infl = plan["inflation"]
+    for o in plan["objekte"]:
+        if o["aktiv"] and not o.get("bestand") and o["kaufjahr"] < plan["startjahr"]:
+            o["bestand"] = True  # Kauf liegt zurück: gehört jetzt dazu (sonst stünde das Haus ohne Kredit im Plan)
+    if pr.get("anlage") == "konto" and not pr.get("rendite_fix"):
+        plan["depotRendite"] = (1 + plan["bankzins"]) / (1 + infl) - 1
+    if (ki := kauf_index(plan)) is not None:
+        last, kj = plan["startjahr"] + E.n_years(plan) - 1, plan["objekte"][ki]["kaufjahr"]
+        for sz in plan["szenarien"]:
+            if sz["name"] in ("Kauf spät", "Kauf früh"):
+                sz["kaufjahr"] = min(kj + 10, last) if sz["name"] == "Kauf spät" else plan["startjahr"]
     real = pr.get("karriere", 0.01)
     plan["gehaltswachstum"] = (1 + infl) * (1 + real) - 1
     n = E.n_years(plan)
     plan["ovEinkommen"] = []
+    plan["ovLebenskosten"] = []
+    plan["bezugsalter"] = plan["rentenalter"]
+    beginn = pr.get("arbeitsbeginn")
+    if beginn is None:
+        beginn = min(plan["startalter"], 27 if a == "beamter" else 20)
     if a == "studium" and pr.get("studium_ende"):
         tj = max(0, pr["studium_ende"] - plan["startjahr"])
         jetzt = pr.get("netto") or 0
         ziel = pr.get("studium_netto") or 2300
         plan["netto"] = ziel / (1 + real) ** tj  # damit beim Einstieg real genau das Einstiegsgehalt ankommt
         plan["ovEinkommen"] = [jetzt * 12 if t < tj else None for t in range(min(n, tj))]
+        if pr.get("kosten_spaeter") is not None:  # heute wie angegeben, danach das Leben mit Gehalt
+            plan["fixkosten"], plan["variableKosten"] = max(0, pr["kosten_spaeter"] - plan["miete"]), 0
+            plan["ovLebenskosten"] = [(pr.get("kosten_jetzt") or 0) * 12] * min(n, tj)
     elif a != "rente":
         plan["netto"] = pr.get("netto", plan["netto"])
     if a == "rente":
@@ -502,10 +629,14 @@ def derive(plan: dict) -> None:
         plan["nettorente"] = pr.get("rente_fix", plan["nettorente"])
         pr["rente_erklaerung"] = "Rente wie angegeben."
     elif pr.get("rente_fix") is not None:
-        plan["nettorente"] = pr["rente_fix"]
-        pr["rente_erklaerung"] = "Rente wie angegeben."
+        basis, ra = pr.setdefault("rente_fix_alter", plan["rentenalter"]), plan["rentenalter"]  # der Betrag galt für dieses Rentenalter
+        voll = anteil(basis, beginn, a)
+        plan["nettorente"] = round(pr["rente_fix"] * (anteil(ra, beginn, a) / voll if voll and ra != basis else 1))
+        plan["bezugsalter"] = rentenbezug(ra, beginn, a)
+        pr["rente_erklaerung"] = ("Rente wie angegeben" + (f", umgerechnet von {basis} auf {ra} (Beitragsjahre und Abschläge)." if ra != basis else ".")
+                                  + (f" Gezahlt wird sie erst ab {plan['bezugsalter']}, bis dahin rechne ich die Krankenversicherung "
+                                     f"(mindestens etwa {eur(A.KV_SELBST_MONAT)} im Monat) mit ein." if plan["bezugsalter"] > ra else ""))
     else:
-        beginn = pr.get("arbeitsbeginn")
         if a == "studium" and pr.get("studium_ende"):
             beginn = plan["startalter"] + max(0, pr["studium_ende"] - plan["startjahr"])
         basis = pr.get("studium_netto") if a == "studium" else (pr.get("netto") or plan["netto"])
@@ -515,41 +646,57 @@ def derive(plan: dict) -> None:
                        netto_monat=basis or 0, alter=alter_basis, startjahr=jahr_basis, rentenalter=plan["rentenalter"],
                        arbeitsbeginn=beginn, gehaltswachstum=plan["gehaltswachstum"], inflation=infl,
                        renteninfo_brutto=pr.get("renteninfo") or None)
-        plan["nettorente"] = round(s["monat"])
+        plan["nettorente"], plan["bezugsalter"] = round(s["monat"]), s["bezug"]
         pr["rente_erklaerung"] = s["erklaerung"]
     # Entnahme: Erspartes im Ruhestand nach und nach ausgeben (mit 10 % Puffer)
     plan["entnahmeMonat"] = 0
     if pr.get("ruhestand") == "ausgeben":
-        # Größte Entnahme, bei der das Geld in mindestens 85 % der Börsenverläufe reicht (schlechte Jahre direkt
-        # nach Rentenbeginn wiegen schwerer als gute später – mit der Durchschnittsrendite allein wäre es zu riskant)
-        hi = E.zusatzbudget_rente(effective(plan)) or 0
-        lo = 0.0
-        def ok(m):
-            plan["entnahmeMonat"] = m
-            return E.rendite_spanne(effective(plan), pfade=120)["erfolg"] >= ENTNAHME_SICHERHEIT
-        if hi > 0 and ok(0):
-            for _ in range(12):
-                mid = (lo + hi) / 2
-                if ok(mid):
-                    lo = mid
-                else:
-                    hi = mid
-        plan["entnahmeMonat"] = int(lo // 10 * 10)
+        plan["entnahmeMonat"] = sichere_entnahme(plan)
+
+
+def spanne(P: dict, vol: float, pfade: int) -> dict:
+    """Zufallsverläufe. Ohne Schwankung (Tagesgeld) sind alle gleich, da genügt einer."""
+    from . import engine as E
+    return E.rendite_spanne(P, vol=vol, pfade=pfade if vol else 1)
+
+
+def sicher(plan: dict) -> bool:
+    """Reicht das Geld in mindestens 85 % der Börsenverläufe? Schlechte Jahre direkt nach Rentenbeginn wiegen schwerer als gute
+    später. Mit der Durchschnittsrendite allein gerechnet ginge es in fast jedem zweiten Fall schief."""
+    return spanne(effective(plan), schwankung(plan), 120)["erfolg"] >= ENTNAHME_SICHERHEIT
+
+
+def sichere_entnahme(plan: dict) -> int:
+    """Größter Betrag, der sich im Ruhestand zusätzlich im Monat ausgeben lässt, ohne dass das Geld zu oft ausgeht."""
+    from . import engine as E
+    q2 = {**plan, "entnahmeMonat": 0}
+    lo, hi = 0.0, E.zusatzbudget_rente(effective(q2)) or 0
+    if hi <= 0 or not sicher(q2):
+        return 0
+    for _ in range(11):
+        mid = (lo + hi) / 2
+        if sicher({**q2, "entnahmeMonat": mid}):
+            lo = mid
+        else:
+            hi = mid
+    return int(lo // 10 * 10)
 
 
 def effective(plan: dict) -> dict:
-    """Plan fürs Modell: Bestandsimmobilien (Kauf im Startjahr ohne Nebenkosten, Eigenkapital schon vorhanden)
-    und die geplante Entnahme im Ruhestand als zusätzliche Ausgaben."""
+    """Plan fürs Modell: Bestandsimmobilien (Kauf im Startjahr ohne Nebenkosten, Eigenkapital schon vorhanden),
+    die geplante Entnahme im Ruhestand und die Krankenversicherung, solange keine Rente kommt, als zusätzliche Ausgaben."""
     from . import engine as E
     q2 = copy.deepcopy(plan)
     for o in q2["objekte"]:
         if o.get("aktiv") and o.get("bestand"):
             o["kaufjahr"], o["nkPct"] = q2["startjahr"], 0.0
             q2["bank0"] = q2["bank0"] + o["preis"] * o["ekPct"]
-    em = q2.get("entnahmeMonat") or 0
-    if em:
-        n = E.n_years(q2)
+    em, ra = q2.get("entnahmeMonat") or 0, q2["rentenalter"]
+    bezug = q2.get("bezugsalter") or ra
+    ohne = prof(q2).get("art", "rente") != "rente" and (bezug > ra or q2["nettorente"] <= 0)
+    if em or ohne:
         z = q2.get("zusatzAusgaben") or []
-        q2["zusatzAusgaben"] = [E.num(z[t] if t < len(z) else None, 0) + (em * 12 if q2["startalter"] + t >= q2["rentenalter"] else 0)
-                                for t in range(n)]
+        def extra(age):
+            return 0 if age < ra else 12 * (em + (A.KV_SELBST_MONAT if ohne and (age < bezug or q2["nettorente"] <= 0) else 0))
+        q2["zusatzAusgaben"] = [E.num(z[t] if t < len(z) else None, 0) + extra(q2["startalter"] + t) for t in range(E.n_years(q2))]
     return q2

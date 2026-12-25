@@ -7,7 +7,7 @@ import re
 YES = re.compile(r"^\s*(ja|jo|jep|jup|yes|klar|genau|stimmt|richtig|passt|korrekt|j|y|auf jeden fall|sicher|gerne?)\b", re.I)
 NO = re.compile(r"^\s*(nein|nee|ne|nö|no|n|nicht|keine?n?|nix|nichts|null|gar nicht|eher nicht)\b", re.I)
 ZERO = re.compile(r"^\s*(0(?![.,]\d)|null|nix|nichts|keine?n?|gar nichts?|nada)\b", re.I)
-_NUM = r"(\d{1,3}(?:[.\s]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
+_NUM = r"(\d{1,3}(?:\.\d{3})+(?!\d)(?:,\d+)?|\d{1,3}(?:\s\d{3})+(?!\d)(?:,\d+)?|\d+(?:[.,]\d+)?)"  # „30.000 2030“ sind zwei Zahlen
 MULT = {"k": 1e3, "tsd": 1e3, "tausend": 1e3, "t": 1e3, "mio": 1e6, "million": 1e6, "millionen": 1e6, "m": 1e6,
         "mrd": 1e9}
 
@@ -25,7 +25,7 @@ def _to_float(s: str) -> float:
 
 def numbers(text: str) -> list[float]:
     out = []
-    for m in re.finditer(_NUM + r"\s*(k|tsd\.?|tausend|t\b|mio\.?|millionen|million|m\b|mrd\.?)?", text.lower()):
+    for m in re.finditer(_NUM + r"\s*(k\b|tsd\.?|tausend|t\b|mio\.?|millionen|million|m\b|mrd\.?)?", text.lower()):
         v = _to_float(m.group(1))
         suf = (m.group(2) or "").rstrip(".")
         out.append(v * MULT.get(suf, 1))
@@ -37,6 +37,8 @@ def money(text: str) -> float | None:
     if ZERO.match(text):
         return 0.0
     ns = numbers(text)
+    if ns and re.match(r"^\s*(-|−|–|minus)\s*\d", text, re.I):
+        return -ns[0]
     return ns[0] if ns else None
 
 
@@ -51,14 +53,14 @@ def money_month(text: str) -> float | None:
 
 
 def percent(text: str) -> float | None:
-    """„3,5 %“, „3.5“, „0,035“ -> 0.035. Zahlen über 1 gelten als Prozent."""
+    """„3,5 %“, „3.5“, „0,035“ -> 0.035. Ohne Zeichen gilt eine Zahl als Prozent („1“ ist 1 %, „0,9“ ist 0,9 %), nur unter 0,1 als Anteil."""
     if ZERO.match(text):
         return 0.0
     ns = numbers(text)
     if not ns:
         return None
     v = ns[0]
-    if "%" in text or "prozent" in text.lower() or v > 1:
+    if "%" in text or "prozent" in text.lower() or v >= 0.1:
         v /= 100
     return v
 

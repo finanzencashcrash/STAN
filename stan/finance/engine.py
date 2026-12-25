@@ -140,13 +140,25 @@ def n_years(P: dict) -> int:
     return max(1, _jsround(P["endalter"] - P["startalter"]) + 1)
 
 
+def am_kauftag(o: dict, P: dict) -> dict:
+    """Preis und Miete eines geplanten Kaufs sind in heutigem Geld gefragt (preisHeute). Bis zum Kauf steigen sie mit, sonst
+    würde jedes Haus allein durch Warten billiger. Ohne preisHeute gilt wie in der Excel der Preis im Kaufjahr."""
+    dt = o["kaufjahr"] - P["startjahr"]
+    if not o.get("preisHeute") or dt <= 0:
+        return o
+    return dict(o, preisHeute=False, preis=o["preis"] * (1 + o["wertwachstum"]) ** dt,
+                mietwert=o["mietwert"] * (1 if o["mietModus"].startswith("%") else (1 + P["mietwachstum"]) ** dt),
+                nichtUml=o["nichtUml"] * (1 + P["kostenwachstum"]) ** dt, instandEurM2=o["instandEurM2"] * (1 + P["kostenwachstum"]) ** dt)
+
+
 # ---------------- Kernrechnung (Blatt 02_Zeitachse) ----------------
 def compute(plan: dict, depot_rendite: float | None = None, depot_renditen: list[float] | None = None,
             objekte: list[dict] | None = None, with_irr: bool = True) -> list[dict]:
     """with_irr=False spart die Lebensrendite je Jahr (teuer) – für Analysen mit vielen Durchläufen."""
     P = plan
     dr = depot_rendite if depot_rendite is not None else P["depotRendite"]
-    objs = objekte if objekte is not None else P["objekte"]
+    objs = [am_kauftag(o, P) for o in (objekte if objekte is not None else P["objekte"])]
+    bezug = P.get("bezugsalter") or 0  # ab wann die Rente gezahlt wird, wenn das später ist als der letzte Arbeitstag
     n = n_years(P)
     infl = P["inflation"]
     rows: list[dict] = []
@@ -170,7 +182,7 @@ def compute(plan: dict, depot_rendite: float | None = None, depot_renditen: list
             D = P["netto"] * 12 * (1 + P["gehaltswachstum"]) ** t + P["zusatzEinkommen"]
         else:
             D = (P["nettorente"] * 12 * (1 + infl) ** (P["rentenalter"] - P["startalter"])
-                 * (1 + P["rentenwachstum"]) ** max(0, age - P["rentenalter"]))
+                 * (1 + P["rentenwachstum"]) ** max(0, age - P["rentenalter"])) if age >= bezug else 0.0
         D /= defl
         ovE = ovE_l[t] if t < len(ovE_l) else None
         if isinstance(ovE, (int, float)) and math.isfinite(ovE):
@@ -336,34 +348,35 @@ def analyse(plan: dict, rows: list[dict]) -> dict:
 
 
 # ---------------- Szenarien (Kauf Objekt 1 vs. Miete) ----------------
-def szenario_objekte(plan: dict, sz: dict) -> list[dict]:
-    o1 = plan["objekte"][0]
+def szenario_objekte(plan: dict, sz: dict, i: int = 0) -> list[dict]:
+    """Objekt i nach Szenario, andere geplante Käufe außen vor. Was einem schon gehört (bestand), bleibt immer dabei."""
+    o1 = plan["objekte"][i]
     kj = o1["kaufjahr"] if sz.get("kaufjahr") is None else sz["kaufjahr"]
     o = dict(o1, aktiv=kj != 0, kaufjahr=kj,
              ekPct=o1["ekPct"] if sz.get("ekPct") is None else sz["ekPct"],
              tilgung=o1["tilgung"] if sz.get("tilgung") is None else sz["tilgung"])
-    return [o] + [dict(x, aktiv=False) for x in plan["objekte"][1:]]
+    return [o if k == i else dict(x, aktiv=bool(x["aktiv"] and x.get("bestand"))) for k, x in enumerate(plan["objekte"])]
 
 
-def szenarien(plan: dict) -> list[dict]:
+def szenarien(plan: dict, i: int = 0) -> list[dict]:
     out = []
-    o1 = plan["objekte"][0]
+    o1 = plan["objekte"][i]
     for sz in plan["szenarien"]:
-        objs = szenario_objekte(plan, sz)
+        objs = szenario_objekte(plan, sz, i)
         rows = compute(plan, objekte=objs)
         last = rows[-1]
-        a = objs[0]["aktiv"]
-        out.append({"name": sz["name"], "kaufjahr": objs[0]["kaufjahr"] if a else 0, "preis": o1["preis"] if a else 0,
-                    "ekPct": objs[0]["ekPct"] if a else 1, "zins": o1["sollzins"] if a else 0,
-                    "tilgung": objs[0]["tilgung"] if a else 0,
+        a = objs[i]["aktiv"]
+        out.append({"name": sz["name"], "kaufjahr": objs[i]["kaufjahr"] if a else 0, "preis": o1["preis"] if a else 0,
+                    "ekPct": objs[i]["ekPct"] if a else 1, "zins": o1["sollzins"] if a else 0,
+                    "tilgung": objs[i]["tilgung"] if a else 0,
                     "rendite": objekt_kennzahlen(o1)["bruttomietrendite"] if a else 0,
                     "endReal": last["vermoegen"], "barwert": last["barwert"],
                     "wohnBarwert": sum(r["wohnkosten"] / _disc(plan, r["t"]) for r in rows),
                     "nichtFinanziert": last["luecke"] > 0})
     ref = out[0]["endReal"]
-    for i, s in enumerate(out):
+    for k, s in enumerate(out):
         s["delta"] = s["endReal"] - ref
-        s["einordnung"] = ("nicht finanziert" if s["nichtFinanziert"] else "Mietreferenz" if i == 0
+        s["einordnung"] = ("nicht finanziert" if s["nichtFinanziert"] else "Mietreferenz" if k == 0
                            else "höheres reales Endvermögen" if s["delta"] > 0 else "niedrigeres reales Endvermögen")
         s["tragfaehig"] = "nein – ungedeckter Mittelbedarf" if s["nichtFinanziert"] else "ja – unter Modellannahmen"
     return out
@@ -470,9 +483,9 @@ def zusatzbudget_rente(p: dict) -> float | None:
     return None if math.isnan(v) else v
 
 
-def kaufjahr_sweep(p: dict) -> dict:
+def kaufjahr_sweep(p: dict, i: int = 0) -> dict:
     def mk(kj):
-        return compute(p, objekte=szenario_objekte(p, {"name": "x", "kaufjahr": kj, "ekPct": None, "tilgung": None}), with_irr=False)
+        return compute(p, objekte=szenario_objekte(p, {"name": "x", "kaufjahr": kj, "ekPct": None, "tilgung": None}, i), with_irr=False)
     referenz = mk(0)[-1]["vermoegen"]
     y0 = p["startjahr"]
     punkte = []

@@ -57,7 +57,10 @@ class FinanceStore:
         with self.lock:
             r = self.conn.execute("SELECT plan, meta FROM plans WHERE scope=? AND name=?",
                                   (self._check(scope), name)).fetchone()
-        return (json.loads(r["plan"]), json.loads(r["meta"])) if r else None
+        if not r:
+            return None
+        from .intake import upgrade
+        return upgrade(json.loads(r["plan"])), json.loads(r["meta"])
 
     def save(self, scope: str, plan: dict, meta: dict, name: str = MAIN) -> None:
         now = iso()

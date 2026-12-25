@@ -17,6 +17,7 @@ RENDITE = {                # real, nach Steuern und Kosten
     "gemischt": 0.02,      # etwa halb Aktien, halb Zinsanlagen
     "konto": round((1 + TAGESGELD) / (1 + INFLATION) - 1, 4),
 }
+SCHWANKUNG = {"aktien": 0.15, "gemischt": 0.08, "konto": 0.0}  # Auf und Ab pro Jahr; Tagesgeld schwankt nicht wie die Börse
 LOHNENTWICKLUNG = 0.03     # nominal, langfristige Annahme (Rentenwert folgt den Löhnen)
 
 # Gesetzliche Rente (DRV)
@@ -26,6 +27,9 @@ BBG_RV = 101400.0          # Beitragsbemessungsgrenze RV/AV 2026, jährlich
 REGELALTER = 67            # für Jahrgänge ab 1964
 ABSCHLAG_MONAT = 0.003     # 0,3 % je Monat früher
 ZUSCHLAG_MONAT = 0.005     # 0,5 % je Monat später
+RENTE_FRUEHESTENS = 63     # vorgezogene Altersrente bzw. Antragsaltersgrenze bei Beamten; vorher gibt es keine Rente (DRV)
+WARTEZEIT_JAHRE = 35       # Versicherungsjahre für die Rente ab 63, sonst erst mit REGELALTER
+SCHULZEIT_MAX = 8          # Schule/Studium ab 17 zählt für die 35 Jahre mit, höchstens acht Jahre
 RENTENNIVEAU = [(2031, 0.48), (2035, 0.468), (2040, 0.464)]  # Haltelinie bis 2031, danach Rentenversicherungsbericht 2026
 
 # Beamtenversorgung
@@ -40,6 +44,7 @@ RV_AN, AV_AN = 0.093, 0.013
 KV_AN = 0.073 + 0.0145     # allgemeiner Satz halb + halber Ø-Zusatzbeitrag (2,9 %)
 PV_AN = 0.024              # 1,8 % + 0,6 Kinderlosenzuschlag (vorsichtig)
 BBG_KV = 69750.0
+KV_SELBST_MONAT = 280.0    # Mindestbeitrag freiwillig Versicherter ohne Einkommen: 1.318,33 € × (16,9 % KV + 4,2 % PV) = 278 € (BMG 2026)
 KV_RENTNER = 0.073 + 0.0145
 PV_RENTNER = 0.042         # Rentner tragen die PV allein (kinderlos 4,2 %)
 

@@ -588,7 +588,8 @@ neu aufbauen. Die Originale unter `documents/originals/` werden nie verändert.
 Rechnet ein Finanzleben Jahr für Jahr bis 100: Einkommen, Ausgaben, Miete, Konto, Depot, Rente und bis zu fünf
 Immobilien (Kauf, Kredit, Vermietung, Bestand). Der Rechenkern (`stan/finance/engine.py`) ist 1:1 aus Life
 (`finanzencashcrash/lifee`, `src/engine.ts`) bzw. der Excel „Lebenserwartungsbilder“ übernommen und wird gegen
-deren Werte geprüft (`tests/test_finance_engine.py`). Das Sprachmodell rechnet nie selbst.
+deren Werte geprüft (`tests/test_finance_engine.py`). `tests/test_finance_flow.py` spielt das ganze Gespräch durch (Fragen, Ergebnis, Nachfragen,
+PDF, Grafik), `tests/test_finance_logic.py` ändert Werte einzeln und prüft, ob das Ergebnis logisch bleibt. Das Sprachmodell rechnet nie selbst.
 
 Start: „Stan, rechne meinen Lebensplan“, „Wann kann ich in Rente?“, „Kaufen oder mieten?“ oder `/plan`.
 STAN fragt dann eine Sache pro Nachricht (etwa 15 Fragen, bei Immobilien mehr): Alter, Beruf (angestellt, verbeamtet,
@@ -604,6 +605,13 @@ Bauzins 10 J. 4,0 % (Anschluss 4,5 %), Tilgung 2 %, Inflation 2,5 %, Tagesgeld 2
 Besteuerungsanteil der Rente, Grunderwerbsteuer je Bundesland, Notar und Makler. **Jährlich aktualisieren**
 (Rentenwert im Juli, Steuer- und SV-Werte im Januar, Zinsen bei Bedarf).
 
+Aufhören und Rente sind zweierlei: Aufhören kann man jederzeit, gezahlt wird die gesetzliche Rente frühestens ab 63 und nur mit 35 Versicherungsjahren
+(Schule und Studium ab 17 zählen bis zu acht Jahre), sonst ab 67. Bis dahin lebt man im Plan vom Ersparten und zahlt die Krankenversicherung selbst
+(mindestens etwa 280 € im Monat). Die Renteninformation rechnet mit Beiträgen bis 67, wer früher aufhört, bekommt entsprechend weniger.
+Was als „möglich“ genannt wird (früheres Aufhören, zusätzliche Ausgaben im Ruhestand), muss in 85 von 100 Börsenverläufen gutgehen. Geld auf dem
+Konto schwankt nicht mit der Börse. Kaufpreise gelten in heutigem Geld und steigen bis zum Kauf mit 3 % im Jahr. Eine andere Inflation gilt auch für Ausgaben,
+Mieten, Renten und Hauspreise. Brutto statt netto rechnet STAN um und fragt nach. Im Studium fragt er, was du danach ausgeben wirst.
+
 Rente ohne Renteninformation: Netto -> Brutto (Steuerklasse I, vereinfacht), Entgeltpunkte aus Gehalt und Arbeitsjahren,
 Rentenniveau beim Rentenbeginn, 0,3 % Abschlag je Monat früher, dann Netto nach Kranken-/Pflegeversicherung und Steuer.
 Beamte: 1,79375 % je Dienstjahr (max. 71,75 %), 3,6 % Abschlag je Jahr früher, abzüglich Steuer und PKV.
@@ -618,8 +626,10 @@ Leben (Konto, Depot, Immobilie, Ereignisse wie Kauf, schuldenfrei, Depot leer) u
 (Arbeit, Rente, Mieteinnahmen, Entnahme aus Depot/Konto gegen die Ausgabenlinie). Danach frei fragen, zum Beispiel „mit 63 in Rente?“,
 „300 € mehr sparen“, „frühester Rentenbeginn“, „bestes Kaufjahr“, „Börse schlecht“, „Kauf oder Miete“,
 „wie viel für 500.000 € mit 50?“. Durchgespieltes wird mit „übernehmen“ zum Plan (alter Stand bleibt als
-Variante). Dauerhafte Änderungen („mein Netto ist jetzt 3.200“) rechnet er neu. „genauer“ fragt Details ab
-(Gehaltssteigerung, Rendite, Inflation, Notgroschen, einmalige Ausgaben).
+Variante). Dauerhafte Änderungen („mein Netto ist jetzt 3.200“) rechnet er neu, auch mehrere in einer Nachricht. Alles aus dem Fragebogen lässt sich
+später ändern (Beruf, Anlage, Erspartes ausgeben oder erhalten), jede Änderung vorher durchspielen und mit „mach das rückgängig“ zurücknehmen. Wer „neu“
+abbricht, behält den bisherigen Plan. Ist der Plan aus dem Vorjahr, sagt STAN das und rechnet mit deinen neuen Ständen ab jetzt weiter. „genauer“ fragt
+Details ab (Nebeneinkünfte, Notgroschen, einmalige Ausgaben und Einnahmen).
 
 Befehle: `/plan` (Ergebnis, ohne neue Fragen), `/plan pdf` (eine Seite, ohne Einzeljahre), `/plan grafik`,
 `/plan genauer`, `/plan neu`, `/plan varianten`, `/plan löschen ja`.
