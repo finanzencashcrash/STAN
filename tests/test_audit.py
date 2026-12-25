@@ -478,12 +478,12 @@ def test_cards_cover_the_whole_document_and_can_be_made_again(e):
 
 
 def test_logs_of_workflows_do_not_push_documents_out_of_sight(e):
-    from stan.agent import broker
+    from stan.agent import broker, standing
     d = add_document(e.app, "Mietvertrag Kiel.md", b"# Mietvertrag\nWohnung", "whatsapp")
     for n in range(20):
         add_document(e.app, f"skill-bewerbung-{n}.md", f"# Bewerbung {n}\nLauf {n * 7919}".encode(), "skill")
     assert d in broker.documents_line(e.app) and "skill-" not in broker.documents_line(e.app)
-    assert "Mietvertrag" in broker.context_block(e.app, e.conv(), "Hallo", [], 5000) and "Bewerbung 19" not in run_tool(ctx(e), "list_documents", {})
+    assert "Mietvertrag" in "".join(standing.parts(e.app, e.conv(), [], 5000)["dokumente"].lines) and "Bewerbung 19" not in run_tool(ctx(e), "list_documents", {})
 
 
 def test_shortened_lists_say_so():

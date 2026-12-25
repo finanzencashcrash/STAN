@@ -118,6 +118,7 @@ $("#f").onsubmit = async (e) => {
       const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
       const ev = /event: (\w+)/.exec(chunk)?.[1]; const data = JSON.parse(/data: (.*)/s.exec(chunk)?.[1] || "null");
       if (ev === "token") { acc += data; bubble.textContent = acc; }
+      if (ev === "neu") { acc = ""; bubble.textContent = "…"; }
       if (ev === "done") { bubble.remove(); add("assistant", data.text, data.stats); }
     }
     $("#msgs").scrollTop = 1e9;

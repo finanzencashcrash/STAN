@@ -104,6 +104,38 @@ CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein ger
        "und schließ jedes „ mit “.")
 
 
+class TextInside:
+    """Liest beim Schreiben von {"action": "answer", "text": "…"} den Text schon mit, damit er sofort zu sehen ist."""
+    START = re.compile(r'^\s*\{\s*"action"\s*:\s*"answer"\s*,\s*"text"\s*:\s*"')
+
+    def __init__(self, out: Callable[[str], None]):
+        self.out, self.raw, self.at, self.done = out, "", None, False
+
+    def __call__(self, delta: str) -> None:
+        if self.done:
+            return
+        self.raw += delta
+        if self.at is None:
+            if m := self.START.match(self.raw):
+                self.at = m.end()
+            else:
+                self.done = len(self.raw) > 60
+                return
+        end = self.at
+        while end < len(self.raw) and self.raw[end] != '"':
+            step = 1 if self.raw[end] != "\\" else 6 if self.raw[end + 1:end + 2] == "u" else 2
+            if end + step > len(self.raw):
+                break  # die Umschreibung (\n, \u00e4) kommt noch
+            end += step
+        self.done = end < len(self.raw) and self.raw[end] == '"'
+        piece = self.raw[self.at:end]
+        if re.search(r"\\u[dD][89abAB][0-9a-fA-F]{2}$", piece):  # erste Hälfte eines Zeichens
+            return
+        self.at = end
+        if piece:
+            self.out(json.loads(f'"{piece}"', strict=False))
+
+
 class LLMBadOutput(LLMError):
     """Das Modell hat geantwortet, aber unbrauchbar (abgeschnitten, kein JSON): Ein zweiter, kürzerer Versuch lohnt sich."""
 
@@ -202,6 +234,8 @@ class LLMClient:
         start = time.monotonic()
         if priority == "interactive":
             comp = self._run_chat(body, on_token)
+        elif priority == "ahead":
+            comp = self._run_ahead(body, 5 if wait_s is None else wait_s)
         else:
             comp = self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt)
         comp.text = THINK_RE.sub("", comp.text).strip()
@@ -235,6 +269,20 @@ class LLMClient:
             return self._generate(body, on_token)
         finally:
             self._last_chat = time.monotonic()
+            self._gen_lock.release()
+
+    def _run_ahead(self, body: dict, wait_s: float) -> Completion:
+        """Vorauslesen: gleich nach dem Gespräch, vor der übrigen Hintergrundarbeit, und sofort weg, wenn eine Nachricht kommt.
+        Wiederholt wird nichts: Der Server behält, was er bis dahin gelesen hat, und genau das braucht die Nachricht."""
+        if not self._gen_lock.acquire(timeout=wait_s):
+            raise LLMBusy("Sprachmodell ist belegt")
+        try:
+            if self._waiting:
+                raise LLMBusy("Eine Nachricht geht vor")
+            return self._generate(body, None, background=True)
+        except _Interrupted:
+            raise LLMBusy("Eine Nachricht geht vor") from None
+        finally:
             self._gen_lock.release()
 
     def _run_background(self, body: dict, on_token, wait_s: float, preempt: bool) -> Completion:
@@ -354,22 +402,24 @@ class LLMClient:
         return self._completion("".join(parts), last, finish, t0)
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
-             priority: str = "interactive", wait_s: float | None = None) -> dict:
-        """Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten).
+             priority: str = "interactive", wait_s: float | None = None, on_text: Callable[[str | None], None] | None = None) -> dict:
+        """on_text bekommt den Text einer Antwort schon beim Schreiben. Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten).
         Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
         before = None
         for n in range(3):
             d = self._json(messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}], schema, slot=slot,
-                           max_tokens=max_tokens, priority=priority, wait_s=wait_s)
+                           max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text)
             cut = _cut_texts(d)
             if not cut or cut == before:  # zweimal genau so geschrieben: dann ist es so gemeint
                 break
             before = cut
+            if on_text:
+                on_text(None)
         return d
 
-    def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None) -> dict:
+    def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text=None) -> dict:
         comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority,
-                         wait_s=wait_s)
+                         wait_s=wait_s, on_token=TextInside(on_text) if on_text else None)
         text = comp.text.strip()
         if text.startswith("```"):
             text = re.sub(r"^```\w*\n?|```$", "", text).strip()

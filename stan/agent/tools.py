@@ -153,10 +153,11 @@ def t_search(ctx, a):
         return _fmt({"treffer": [], "hinweis": "Keine Belege gefunden. Andere Begriffe versuchen oder das Dokument direkt mit "
                                                "read_document lesen; sonst die Lücke benennen, nicht raten. " + only})
     out = []
-    for h in hits:
+    from .broker import excerpt
+    for n, h in enumerate(hits):  # die besten ausführlich, von den übrigen die Stelle um den Treffer: Jedes Stück zu viel kostet Lesezeit
         ctx.touch(h.document_id)
-        out.append({"beleg": h.cite(), "typ": h.source_type, "titel": h.title,
-                    "status": h.status, "text": clip(h.text, 900)})
+        out.append({"beleg": h.cite(), "titel": h.title, **({"status": h.status} if h.status != "active" else {}),
+                    "text": clip(h.text, 900) if n < 2 else excerpt(h.text, a["query"], 420)})
     return _fmt({"treffer": out, **({"hinweis": only} if only else {})})
 
 

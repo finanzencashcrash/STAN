@@ -281,8 +281,7 @@ def test_calendar_tools_via_agent(gapp):
     rep = gapp.agent.handle(conv, "Stan, trag mir am 5.2. um 14 Uhr Zahnarzt ein")
     assert not rep.approvals and len(gapp.fake_google.events) == 1  # ausdrücklich beauftragt: direkt eingetragen
     first = [c for c in gapp.llm.calls if c[0] == "json"][0]
-    user = next(m["content"] for m in first[1] if "<kontext>" in m["content"])
-    assert "Datumshilfe:" in user
+    assert "Datumshilfe:" in first[1][1]["content"] and any("Jetzt:" in m["content"] for m in first[1])
 
 
 def test_import_mail_attachment(gapp):

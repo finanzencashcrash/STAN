@@ -1,11 +1,10 @@
 """Context Broker (Blueprint §9.4, E04).
 
-Prompt-Aufbau mit stabilem Präfix für den llama.cpp-Prompt-Cache:
+Prompt-Aufbau, der nur hinten wächst (standing.py), für den llama.cpp-Prompt-Cache:
 
-  [System: statisch je Rolle]  [Zusammenfassung]  [Verlauf …]  [aktuelle Nachricht + Kontextblock + Werkzeuge]
+  [System + Werkzeuge]  [Stand]  [Verlauf …, dazwischen Nachträge zum Stand]  [Uhrzeit, Belege, aktuelle Nachricht]
 
-Alles Dynamische (Uhrzeit, Belege, Katalog, Werkzeuge) steht NUR in der letzten Nachricht. Dadurch bleibt der
-Präfix zwischen Turns identisch und muss nicht neu verarbeitet werden.
+Nur das Letzte gilt für eine einzige Nachricht. Alles davor bleibt Zeichen für Zeichen gleich und wird nicht noch einmal gelesen.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from ..util import approx_tokens, berlin, compact_ids
+from ..util import approx_tokens, berlin, fold, stem
 
 # Statischer Präfix (wird vom Prompt-Cache wiederverwendet). Anweisungen bewusst knapp und auf Englisch:
 # ~40 % weniger Tokens als dieselben Regeln auf Deutsch; Antwortsprache bleibt Deutsch.
@@ -26,6 +25,7 @@ Voice:
 Facts:
 - Document facts only with citation [D3@page:2] / [T2], only where it says so. Asked for a fact, no evidence: say so plainly.
 - Results marked „Teil“, „Auszug“, „gekürzt“ were shortened by your tools, not by the author. Read on (read_more) before judging the whole or calling it incomplete.
+- <stand>: what you know (notes, tasks, documents); the newest <stand neu> counts.
 - Small talk, moods: talk like someone who knows him, no documents.
 - Table numbers via table_query, math via calc. Never compute in your head.
 - Use the working-set document. Unclear which file: ask.
@@ -71,8 +71,6 @@ NUDGE_INSTRUCTION = ("That was only an announcement – nothing has been execute
                      "Call the matching tool now. If a detail is missing, ask one concrete question. "
                      "Never ask whether to go on: go on. Too much for one reply: keep_working finishes it in the background. "
                      "If nothing is to be done, give the actual result.")
-
-MAX_TABLES_PER_DOC = 5  # große PDFs liefern oft dutzende Tabellen: nur wenige beschreiben, Rest per Werkzeug
 
 ANSWER_INSTRUCTION = ("Write the reply now. German, short, citations in [ ]. Report only what the tool results above "
                       "show was done; say plainly what was not executed. No announcements. Plain text, never JSON. {hint}")
@@ -171,57 +169,44 @@ def date_help() -> str:
     return "Datumshilfe: " + ", ".join(f"{wd[d.weekday()]} {d.strftime('%Y-%m-%d')}" for d in days)
 
 
-def context_block(app, conv, text: str, working_set: list[str], budget_tokens: int) -> str:
+HITS, HIT_CHARS = 3, 380
+
+
+def _fits_question(asked: list[str], text: str) -> bool:
+    """Trifft die Stelle die Frage oder nur ein Allerweltswort daraus? Jedes unpassende Stück kostet Lesezeit und lenkt ab; suchen kann das Modell immer selbst."""
+    folded = fold(text)
+    return sum(w in folded for w in asked) >= min(3, (len(asked) + 1) // 2)
+
+
+def moment_block(app, conv, text: str) -> str:
+    """Was nur für diese eine Nachricht gilt: Uhrzeit und passende Textstellen. Alles Bleibende steht im Stand (standing.py)."""
     from ..util import BERLIN, utcnow
     now = utcnow().astimezone(BERLIN)
     wd = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     parts = [f"Jetzt: {wd[now.weekday()]}, {berlin()} (Europe/Berlin)"]
-    used = approx_tokens("\n".join(parts))
-    if working_set:
-        lines = ["Arbeitsset – Dokumente dieser Unterhaltung (in dieser Reihenfolge relevant):"]
-        for did in working_set:
-            m = app.documents.manifest(conv.scope, did)
-            if not m:
-                continue
-            lines.append("- " + app.documents.catalog_line(m))
-            ds_ids = m.get("dataset_ids") or []
-            for n, ds_id in enumerate(ds_ids[:MAX_TABLES_PER_DOC]):
-                ds = app.tables.get(conv.scope, ds_id)
-                if not ds:
-                    continue
-                sample = app.tables.sample(conv.scope, ds, 3) if n < 3 else None
-                desc = "  " + ds.describe(sample).replace("\n", "\n  ")
-                if len(desc) > 1400:
-                    desc = desc[:1400] + " …"
-                if used + sum(approx_tokens(x) for x in lines) + approx_tokens(desc) > budget_tokens:
-                    break
-                lines.append(desc)
-            if len(ds_ids) > MAX_TABLES_PER_DOC:
-                lines.append(f"  … und {len(ds_ids) - MAX_TABLES_PER_DOC} weitere Tabellen ({compact_ids(ds_ids[MAX_TABLES_PER_DOC:], 2)}); "
-                             "mit describe_table einzeln ansehen.")
-        block = "\n".join(lines)
-        parts.append(block)
-        used += approx_tokens(block)
-    others = [m for m in app.documents.look(conv.scope).active if m["document_id"] not in working_set
-              and not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
-    if others:
-        block = "Weitere Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in others[-15:]) \
-            + (f"; dazu {len(others) - 15} ältere (list_documents)" if len(others) > 15 else "")
-        parts.append(block)
-        used += approx_tokens(block)
-
-    hits = app.search(conv.scope).search(text, k=5, document_ids=None)
-    if hits:
-        lines = ["Vorab gefundene Belege (automatisch gesucht, oft unpassend; nur nutzen, wenn die Nachricht danach fragt):"]
-        for h in hits:
-            snippet = re.sub(r"\s+", " ", h.text)[:700]
-            line = f"- [{h.cite()}] {h.title}: {snippet}"
-            if used + approx_tokens(line) > budget_tokens:
-                break
-            lines.append(line)
-            used += approx_tokens(line)
-        parts.append("\n".join(lines))
+    if asked := _asked(text):
+        hits = [h for h in app.search(conv.scope).search(text, k=HITS + 3) if _fits_question(asked, f"{h.title} {h.text}")][:HITS]
+        if hits:
+            parts.append("\n".join(["Vorab gefundene Belege (automatisch gesucht, nur Anfang; nur nutzen, wenn die Nachricht danach fragt):",
+                                    *(f"- [{h.cite()}] {h.title}: {excerpt(h.text, text, HIT_CHARS)}" for h in hits)]))
     return "\n\n".join(parts)
+
+
+def _asked(question: str) -> list[str]:
+    from ..retrieval.search import words
+    return [fold(stem(w)) for w in words(question) if len(w) >= 4 or w.isdigit()]
+
+
+def excerpt(text: str, question: str, room: int) -> str:
+    """Der Ausschnitt, in dem die meisten Wörter der Frage stehen."""
+    flat = re.sub(r"\s+", " ", text).strip()
+    if len(flat) <= room:
+        return flat
+    low, asked = flat.lower().replace("ä", "a").replace("ö", "o").replace("ü", "u"), _asked(question)
+    places = [m.start() for w in asked for m in re.finditer(re.escape(w), low)]
+    best = max(places, key=lambda p: (sum(w in low[max(0, p - 60):p - 60 + room] for w in asked), -p), default=0)
+    start = max(0, min(best - 60, len(flat) - room))
+    return ("…" if start else "") + flat[start:start + room] + ("…" if start + room < len(flat) else "")
 
 
 _ID = re.compile(r"^([A-Z]{1,3}\d+|keiner|allgemein)$")
@@ -365,10 +350,23 @@ def render_entry(h: dict) -> str:
 
 
 def history_messages(app, conv) -> list[dict]:
-    """Aktiver Verlauf komplett (kein gleitendes Fenster – das würde den Cache-Präfix jedes Mal zerstören).
-    Begrenzt wird blockweise über compact_history()."""
-    out, done = [], []
+    """Der aktive Verlauf, das Protokoll zur letzten Antwort als eigene Nachricht am Ende."""
+    out, log_ = weave(app, conv)
+    return [*out, {"role": "user", "content": log_}] if log_ else out
+
+
+def weave(app, conv, items: list[dict] = ()) -> tuple[list[dict], str]:
+    """Aktiver Verlauf komplett (kein gleitendes Fenster – das würde den Cache-Präfix jedes Mal zerstören), dazwischen die Nachträge zum Stand.
+    Begrenzt wird blockweise über compact_history(). Dazu das Protokoll zur letzten Antwort, das vor die nächste Nachricht gehört."""
+    out, done = [{"role": "user", "content": i["text"]} for i in items if i["after"] == 0], []
+    later: dict[int, list[str]] = {}
+    for i in items:
+        if i["after"]:
+            later.setdefault(i["after"], []).append(i["text"])
+    before = 0
     for h in app.sessions.history(conv.conv_id, limit=200):
+        out += [{"role": "user", "content": t} for n in sorted(later) if before <= n < h["id"] for t in later.pop(n)]
+        before = h["id"]
         if h["role"] == "assistant":
             out.append({"role": "assistant", "content": strip_log(h["content"])})
             done.append(protocol(h))
@@ -376,11 +374,10 @@ def history_messages(app, conv) -> list[dict]:
         # Das Protokoll steht vor der nächsten Nachricht und nicht in STANs eigener Antwort: Dort hat er es nachgeahmt statt zu handeln
         out.append({"role": h["role"], "content": "\n".join([*(x for x in done if x), h["content"]])})
         done = []
-    if any(done):
-        out.append({"role": "user", "content": "\n".join(x for x in done if x)})
+    out += [{"role": "user", "content": t} for n in sorted(later) for t in later[n]]
     if out and out[0]["role"] != "user":  # Verlauf beginnt mit einer Meldung von STAN (Erinnerung, neue Mail)
         out.insert(0, {"role": "user", "content": "(keine Nachricht – STAN meldet sich von selbst)"})
-    return out
+    return out, "\n".join(x for x in done if x)
 
 
 SUMMARY_SECTIONS = ("Erledigt", "Offen", "Verlauf")
@@ -447,17 +444,20 @@ def summarize(app, previous: str, dropped: list[dict]) -> str:
     return out[:SUMMARY_CHARS]
 
 
+MAX_ROWS = 160  # viele kurze Nachrichten: rechtzeitig, bevor history() vorn etwas weglässt
+
+
 def compact_history(app, conv, budget_tokens: int) -> bool:
     """Überschreitet der Verlauf das Budget, wird die ältere Hälfte archiviert und strukturiert zusammengefasst.
     Passiert selten und blockweise, damit der Präfix lange stabil bleibt."""
     hist = app.sessions.history(conv.conv_id, limit=200)
     total = sum(approx_tokens(render_entry(h)) for h in hist)
-    if total <= budget_tokens:
+    if total <= budget_tokens and len(hist) <= MAX_ROWS:
         return False
     keep, used = 0, 0
     for h in reversed(hist):
         used += approx_tokens(render_entry(h))
-        if used > budget_tokens // 2:
+        if used > budget_tokens // 2 or keep >= MAX_ROWS // 2:
             break
         keep += 1
     keep = max(2, keep - keep % 2)

@@ -113,7 +113,7 @@ def create_app(app, worker=None) -> FastAPI:
             try:
                 c = conv()
                 with app.channels.turn(f"{c.channel}:{c.peer}"):  # zwei Fenster, ein Gespräch: nacheinander
-                    reply = app.agent.handle(c, text, attachments, on_token=lambda t: q.put(("token", t)))
+                    reply = app.agent.handle(c, text, attachments, on_token=lambda t: q.put(("token", t) if t is not None else ("neu", "")))
                 if reply.files:
                     reply.text += "\n\nDateien abgelegt: " + ", ".join(app.finance.export(c.scope, reply.files))
                 q.put(("done", {"text": reply.text, "stats": reply.stats, "steps": reply.steps}))

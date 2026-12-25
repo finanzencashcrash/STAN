@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
+CREATE INDEX IF NOT EXISTS messages_open ON messages(conv_id, archived, id);
+CREATE TABLE IF NOT EXISTS standing (conv_id TEXT PRIMARY KEY, data TEXT NOT NULL);
 """
 
 
@@ -178,10 +180,27 @@ class SessionStore:
             self.conn.execute("UPDATE conversations SET updated_at=? WHERE conv_id=?", (iso(), conv_id))
 
     def history(self, conv_id: str, limit: int = 40) -> list[dict]:
-        rows = self.conn.execute("SELECT role, content, meta, created_at FROM messages WHERE conv_id=? AND archived=0 "
+        rows = self.conn.execute("SELECT id, role, content, meta, created_at FROM messages WHERE conv_id=? AND archived=0 "
                                  "ORDER BY id DESC LIMIT ?", (conv_id, limit)).fetchall()
-        return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"]), "ts": r["created_at"]}
+        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": json.loads(r["meta"]), "ts": r["created_at"]}
                 for r in reversed(rows)]
+
+    def span(self, conv_id: str) -> tuple[int, int]:
+        """Nummern der ersten und letzten Nachricht im aktiven Verlauf (0, 0 = leer)."""
+        r = self.conn.execute("SELECT COALESCE(MIN(id), 0) a, COALESCE(MAX(id), 0) b FROM messages WHERE conv_id=? AND archived=0", (conv_id,)).fetchone()
+        return r["a"], r["b"]
+
+    def standing(self, conv_id: str) -> dict | None:
+        """Der Stand, wie er im Gespräch steht (agent/standing.py)."""
+        r = self.conn.execute("SELECT data FROM standing WHERE conv_id=?", (conv_id,)).fetchone()
+        return json.loads(r["data"]) if r else None
+
+    def set_standing(self, conv_id: str, st: dict | None) -> None:
+        with self._lock, self.conn:
+            if st is None:
+                self.conn.execute("DELETE FROM standing WHERE conv_id=?", (conv_id,))
+            else:
+                self.conn.execute("INSERT OR REPLACE INTO standing(conv_id, data) VALUES (?, ?)", (conv_id, json.dumps(st, ensure_ascii=False)))
 
     def since(self, after: int, *, scope: str, role: str, limit: int, days: int) -> list[dict]:
         """Nachrichten nach Nummer `after` aus Gesprächen dieser Rolle (auch bereits zusammengefasste), älteste zuerst."""
@@ -246,3 +265,4 @@ class SessionStore:
             self.conn.execute("UPDATE messages SET archived=1 WHERE conv_id=?", (conv_id,))
             self.conn.execute("UPDATE conversations SET summary='', working_set='[]', state='{}' WHERE conv_id=?",
                               (conv_id,))
+            self.conn.execute("DELETE FROM standing WHERE conv_id=?", (conv_id,))

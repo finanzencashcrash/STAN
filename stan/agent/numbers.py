@@ -37,8 +37,8 @@ def unsupported(text: str, seen: str, long_ints: bool = False) -> list[str]:
 
 
 FORMAL = re.compile(r"[\wäöüß,;)–-][ \t]+(?:Sie|Ihnen|Ihr|Ihre[mnrs]?)\b")
-FORMAL_HINT = ("Darin steht „Sie/Ihnen/Ihr“. Ist damit der Owner gemeint, schreib ihn mit „du“ an und gib die ganze Antwort noch einmal, sonst "
-               "unverändert. Ist es ein Text an andere, bleibt die Anrede dort, wie sie ist: dann dieselbe Antwort noch einmal.")
+FORMAL_HINT = ("Darin steht „Sie/Ihnen/Ihr“. Ist damit der Owner gemeint, schreib ihn mit „du“ an und gib die ganze Antwort noch einmal. "
+               "Ist es ein Text an andere, bleibt die Anrede dort, wie sie ist: dann wie_zuvor.")
 
 
 def formal(text: str) -> bool:

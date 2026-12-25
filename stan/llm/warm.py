@@ -1,8 +1,8 @@
 """Prompt-Cache warm halten (CPU: das Einlesen des Prompts ist der teuerste Teil).
 
 - Start: gesicherte Slots laden; wo das nicht geht, den festen Systemprompt einmal vorberechnen.
-- Hat sich der feste Anfang geändert (Update, neu Gemerktes, neuer Skill), liest STAN ihn samt Verlauf in Ruhe neu ein,
-  damit nicht die nächste Nachricht darauf wartet.
+- Nach jeder Antwort und jeder Meldung liest STAN voraus, was vor der nächsten Nachricht schon feststeht (agent/standing.py). Kommt sie mittendrin,
+  bricht er ab; das bis dahin Gelesene bleibt.
 - Laufend (Worker) und beim Beenden: Slots sichern, damit ein Neustart keinen Kaltstart bedeutet.
 Alles ist best effort: Fehler werden protokolliert, blockieren aber nie den Betrieb.
 """
@@ -22,21 +22,19 @@ def slot_file(slot: int) -> str:
     return f"stan-slot{slot}.bin"
 
 
-def warm_mark(conv, system: str) -> str:
-    return f"{conv.conv_id}:{sha256_bytes(system.encode())}"
-
-
 def refresh(app) -> bool:
-    """Das letzte Gespräch vorab einlesen, wenn der gesicherte Stand nicht mehr passt."""
+    """Vorauslesen: Alles, was vor der nächsten Nachricht schon feststeht, liest das Modell jetzt. Gibt es nichts Neues, passiert nichts."""
     conv = app.sessions.latest("owner", "owner")
     if not conv or not app.cfg.llm.warmup:
         return False
-    mark = warm_mark(conv, app.agent.warm_text(conv))
+    with app.channels.turn(f"{conv.channel}:{conv.peer}"):  # nicht mitten in einer Antwort
+        messages = app.agent.warm_messages(conv)
+    slot = conv.slot(app.cfg.llm.slots)
+    mark = f"{slot}:{sha256_bytes(repr(messages).encode())}"
     if getattr(app, "warm_mark", None) == mark:
         return False
-    app.llm.chat(app.agent.warm_messages(conv), slot=conv.slot(app.cfg.llm.slots), max_tokens=1, priority="background", preempt=False)
+    app.llm.chat(messages, slot=slot, max_tokens=1, priority="ahead", wait_s=300)
     app.warm_mark = mark
-    log.info("Gespräch neu eingelesen: %s", conv.conv_id)
     return True
 
 
@@ -62,15 +60,14 @@ def _startup(app, wait_s: float) -> dict:
         if cfg.persist_slots and app.llm.slot_action(slot, "restore", slot_file(slot)):
             out["geladen"].append(slot)
             continue
-        if cfg.warmup and slot < max(1, cfg.slots - 1):  # der letzte Slot gehört der Hintergrundarbeit
+        if cfg.warmup and slot < max(1, cfg.slots - 1) and not app.sessions.latest("owner", "owner"):  # der letzte Slot gehört der Hintergrundarbeit
             try:
                 app.llm.chat([{"role": "system", "content": system}, {"role": "user", "content": "."}],
                              slot=slot, max_tokens=1, priority="background", preempt=False)
                 out["vorgewärmt"].append(slot)
             except Exception as exc:
                 log.info("Vorwärmen Slot %s fehlgeschlagen: %s", slot, exc)
-    row = app.db.one("SELECT value FROM meta WHERE key='warm_mark'")
-    app.warm_mark = row["value"] if row and out["geladen"] else None  # nach einem Update passt die Sicherung nicht mehr
+    app.warm_mark = None  # immer einmal vorauslesen: Passt die Sicherung, dauert es einen Augenblick, sonst wartet wenigstens nicht die erste Nachricht darauf
     try:
         refresh(app)
     except Exception as exc:
@@ -84,7 +81,5 @@ def save_all(app, wait_s: float = 10) -> list[int]:
         return []
     saved = [s for s in range(max(1, app.cfg.llm.slots)) if app.llm.slot_action(s, "save", slot_file(s), wait_s=wait_s)]
     if saved:
-        with app.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('warm_mark', ?)", (getattr(app, "warm_mark", None) or "",))
         log.info("Slots gesichert: %s", saved)
     return saved

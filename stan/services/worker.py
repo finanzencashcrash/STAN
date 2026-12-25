@@ -35,6 +35,7 @@ class Worker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._timer: threading.Thread | None = None
+        self._ahead: threading.Thread | None = None
         self._inbox_state: dict[str, tuple[int, float, int]] = {}
         self._last_round: str | None = None  # Aufgabe, die gerade eine Runde hatte: Danach sind erst die anderen dran
         self.owner = f"worker-{id(self):x}"
@@ -46,10 +47,23 @@ class Worker:
         # eigener Faden: Erinnerungen und Mailabruf warten nicht, bis ein minutenlanger Ablauf fertig ist
         self._timer = threading.Thread(target=self._run, args=(self.timers,), name="stan-timer", daemon=True)
         self._timer.start()
+        # noch einer: Vorauslesen fängt gleich nach der Antwort an, auch wenn gerade ein Auftrag läuft
+        self._ahead = threading.Thread(target=self._read_ahead, name="stan-vorauslesen", daemon=True)
+        self._ahead.start()
+
+    def _read_ahead(self) -> None:
+        while not self._stop.is_set():
+            self.app.ahead.wait(self.interval)
+            self.app.ahead.clear()
+            try:
+                self.keep_warm()
+            except Exception:
+                log.exception("Vorauslesen fehlgeschlagen")
 
     def stop(self) -> None:
         self._stop.set()
-        for t in (self._timer, self._thread):
+        self.app.ahead.set()
+        for t in (self._timer, self._thread, self._ahead):
             if t:
                 t.join(timeout=30)
 
@@ -109,7 +123,6 @@ class Worker:
         app.ledger.heal()
         if getattr(app, "warm_done", None) is False:
             return  # erst das Gespräch bereit machen, dann die eigenen Aufgaben
-        self.keep_warm()
         self.save_slots()
         if app.resources.background_paused():
             return
@@ -323,11 +336,11 @@ class Worker:
     def keep_warm(self) -> None:
         from ..llm.warm import refresh
         llm = self.app.__dict__.get("llm")
-        if getattr(self.app, "warm_done", False) and hasattr(llm, "slot_action") and not llm.busy():
+        if getattr(self.app, "warm_done", False) and hasattr(llm, "slot_action") and not self.app.stop.active() and llm.health().get("ok"):
             try:
                 refresh(self.app)
             except LLMError as exc:
-                log.info("Vorab einlesen später: %s", exc)
+                log.debug("Vorauslesen später: %s", exc)
 
     def save_slots(self) -> None:
         """Prompt-Cache regelmäßig sichern, aber nur, wenn das Modell gerade nichts zu tun hat."""

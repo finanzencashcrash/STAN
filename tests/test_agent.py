@@ -39,7 +39,7 @@ def test_working_set_picks_grade_table_not_other_excel(app):
     captured = {}
 
     def step(msgs):
-        captured["ctx"] = last_user_content(msgs)
+        captured["ctx"] = "\n".join(m["content"] for m in msgs[1:])
         ds = app.tables.get("owner", "T1")
         return {"action": "table_query", "args": {"dataset_id": "T1",
                 "sql": f'SELECT ROUND(SUM(note*ects)/SUM(ects),2) AS schnitt FROM "{ds.sql_table}"'}}
@@ -203,12 +203,14 @@ def test_prefix_stable_between_turns(app):
     second = app.llm.calls[-1][1]
     assert first[0] == second[0]                  # Systemprompt identisch
     assert "Jetzt:" not in first[0]["content"]    # nichts Dynamisches im Präfix
-    assert second[1]["content"] == "Hallo" and second[2]["content"] == "Antwort 1"
+    assert second[1] == first[1] and second[1]["content"].startswith("<stand>")  # der Stand steht vorn und bleibt stehen
+    assert second[2]["content"] == "Hallo" and second[3]["content"] == "Antwort 1"
 
 
 def test_history_compaction_is_blockwise(app):
     conv = owner_conv(app)
-    app.cfg.agent.history_tokens = 200
+    app.cfg.agent.history_tokens, app.cfg.llm.context_tokens = 200, 9000
+    app.agent._history_budget = lambda: 200
     for i in range(12):
         app.llm.answers = ["x" * 120]
         app.agent.handle(conv, f"Hallo {i} " + "y" * 100)
@@ -235,7 +237,7 @@ def test_style_prompt_small_and_emoji_free(app):
     from stan.util import approx_tokens
     conv = app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
     sp = broker.system_prompt(app, conv)
-    assert approx_tokens(sp) < 690 and "JARVIS" in sp and "No emojis" in sp
+    assert approx_tokens(sp) < 720 and "JARVIS" in sp and "No emojis" in sp
     app.llm.steps = [{"action": "answer", "text": "Guten Abend."}]
     app.agent.handle(conv, "Hallo")
     call = app.llm.calls[-1]  # was sich je Nachricht ändert, bleibt klein; der große Anfang liegt im Cache

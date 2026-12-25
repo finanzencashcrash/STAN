@@ -105,7 +105,7 @@ def test_open_items_are_visible_and_can_be_ticked_off(e):
     run_tool(ctx(e), "add_task", {"section": "Deadlines", "text": "Antrag abgeben", "due": "2020-01-01"})
     e.app.llm.steps = [{"action": "answer", "text": "x"}]
     e.say("Hallo")
-    assert "Antrag abgeben" in e.app.llm.calls[-1][1][-1]["content"] and "überfällig" in e.app.llm.calls[-1][1][-1]["content"]
+    assert re.search("Antrag abgeben.*überfällig", e.app.llm.calls[-1][1][1]["content"])
     assert "Vorhanden" in run_tool(ctx(e), "task_done", {"text": "gibt es nicht"})
     assert "abgehakt" in run_tool(ctx(e), "task_done", {"text": "Antrag"}) and not e.app.memory.open_items()
 
@@ -572,7 +572,7 @@ def test_learns_only_what_the_owner_really_said_and_tells_him(e):
     assert "Ich habe einen Hund" in asked[1][-1]["content"]  # ein falscher Beleg wird einmal zurückgegeben
     e.app.llm.steps = [{"action": "answer", "text": "Klar."}] * 2
     assert "Anja" in e.say("Alles gut bei dir?") and "Anja" not in e.say("Und sonst?")  # genau einmal genannt
-    assert "Anja" in e.app.llm.calls[-1][1][1]["content"]
+    assert any(m["content"].startswith("<stand neu>") and "Anja" in m["content"] for m in e.app.llm.calls[-1][1])
 
 
 def test_learning_replaces_outdated_facts_and_never_rereads(e):
@@ -963,7 +963,8 @@ def test_remembering_does_not_reread_the_fixed_prompt(e):
     e.say("Merk dir, ich mag Tee")
     e.say("Und sonst?")
     last = e.app.llm.calls[-1][1]
-    assert last[0]["content"] == before and "Mag Tee" in last[1]["content"]
+    assert last[0]["content"] == before and "Mag Tee" not in last[1]["content"]
+    assert [m["content"] for m in last if m["content"].startswith("<stand neu>")] == ["<stand neu>\nMerkliste (vom Owner, gilt immer):\n- N1: Mag Tee\n</stand neu>"]
     z = e.app.sessions.last_times(1)[0][1]
     assert set(z) >= {"gesamt", "warten", "lesen", "schreiben"}
 

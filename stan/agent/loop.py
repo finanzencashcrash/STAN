@@ -26,11 +26,10 @@ from typing import Callable
 
 from ..schemas import fits
 from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote, open_choice
-from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
 from ..ops.ledger import KINDS
 from ..util import canonical_json, clip, compact_ids, first, truncate_tokens
-from . import broker
+from . import broker, standing
 from .numbers import FORMAL_HINT, formal, unsupported
 from .router import Route, route
 from .tools import TOOLS, TurnContext, direct, run_tool, tools_for
@@ -592,35 +591,28 @@ class Agent:
             parts.append(broker.skills_line(self.app) if self.app.cfg.skills.enabled else "")
         return "\n\n".join(x for x in parts if x)
 
-    def _notes(self, conv) -> str:
-        """Merkliste und Zusammenfassung ändern sich öfter. Stünden sie im Systemprompt, müsste das Modell nach jedem „merk dir“
-        die ganze Werkzeugliste neu einlesen (auf der CPU eine Minute)."""
-        parts = [broker.facts_block(self.app) if conv.role == "owner" else "",
-                 "Frühere Unterhaltung (Stichpunkte):\n" + conv.summary if conv.summary else ""]
-        notes = "\n\n".join(x for x in parts if x)
-        return f"<notizen>\n{notes}\n</notizen>\n\n" if notes else ""
+    def _history_budget(self) -> int:
+        """Gelesen wird der Verlauf nur einmal, länger kostet also kaum etwas und STAN weiß mehr vom Gespräch."""
+        return max(self.cfg.history_tokens, self.app.cfg.llm.context_tokens // 5)
 
-    def _assemble(self, conv, system: str, last: str) -> list[dict]:
-        history = broker.history_messages(self.app, conv)
-        if history and history[-1]["role"] == "user":  # Protokoll zur letzten Antwort
-            last = f"{history.pop()['content']}\n{last}"
-        messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": last}]
-        messages[1]["content"] = self._notes(conv) + messages[1]["content"]
-        return messages
+    def _assemble(self, conv, system: str, last: str, ws: list[str], *, idle: bool = False) -> list[dict]:
+        room = min(self.cfg.context_tokens, max(200, (self.app.cfg.llm.context_tokens - 9000) // 4))  # 9000: Werkzeuge und Platz für die Antwort
+        history, done = broker.weave(self.app, conv, standing.sync(self.app, conv, ws, room, idle=idle))
+        return [{"role": "system", "content": system}, *history, {"role": "user", "content": f"{done}\n{last}" if done else last}]
 
     def warm_messages(self, conv) -> list[dict]:
-        """Alles, was vor der nächsten Nachricht schon feststeht."""
-        return self._assemble(conv, self.static_prompt(conv), ".")
-
-    def warm_text(self, conv, system: str | None = None) -> str:
-        return (system or self.static_prompt(conv)) + self._notes(conv)
+        """Alles, was vor der nächsten Nachricht schon feststeht. In der Pause ist auch Zeit, einen langen Verlauf zusammenzufassen."""
+        if broker.compact_history(self.app, conv, self._history_budget() * 3 // 4):
+            standing.rewrite(self.app, conv)
+        return self._assemble(conv, self.static_prompt(conv), ".", broker.resolve_working_set(self.app, conv, "", []), idle=True)
 
     # ---------------- LLM-Turn ----------------
     def _turn(self, conv, r: Route, new_docs: list[str], on_token, quoted: str | None = None,
               seen: list[str] | None = None, foreign: bool = False, live: Live | None = None) -> Reply:
         app, live = self.app, live or Live()
         t_start = time.monotonic()
-        broker.compact_history(app, conv, self.cfg.history_tokens)
+        if broker.compact_history(app, conv, self._history_budget()):
+            standing.rewrite(app, conv)
         refs = " ".join(dict.fromkeys(QREF.findall(quoted.upper()))) if quoted else ""
         ws = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
         tools = tools_for(app, conv.role)
@@ -638,12 +630,12 @@ class Agent:
         static = self._static(conv, tools, ctx, inline)
         if static and self.cfg.tools_in_system:
             system += "\n\n" + static
-        if conv.role == "owner":
-            app.warm_mark = warm_mark(conv, self.warm_text(conv, system))  # genau dieser Anfang liegt gleich im Prompt-Cache
-        messages = self._assemble(conv, system, "")
-        cblock = broker.context_block(app, conv, r.text, ws, self.cfg.context_tokens)
-        cblock += "\n\n" + broker.date_help()
-        for extra in (broker.open_items_block(app) if conv.role == "owner" else "", broker.running_block(app, conv),
+        messages = self._assemble(conv, system, "", ws)
+        while sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN > n_ctx * 0.6 and broker.compact_history(app, conv, self._history_budget() // 3):
+            standing.rewrite(app, conv)  # sehr lange einzelne Nachrichten: lieber zusammenfassen als am Ende keinen Platz für die Arbeit haben
+            messages = self._assemble(conv, system, "", ws)
+        cblock = broker.moment_block(app, conv, r.text)
+        for extra in (broker.running_block(app, conv),
                       app.selfcheck.lessons_block(r.text, 3, least=2) if conv.role == "owner" else ""):
             if extra:
                 cblock += "\n\n" + extra
@@ -689,6 +681,16 @@ class Agent:
         counted = open_end = False
         invalid = 0
 
+        held: dict | None = None  # Antwort, zu der nachgefragt wurde. „wie_zuvor“ schickt sie los, ohne sie noch einmal zu schreiben (je Satz zwei Sekunden)
+
+        def ask_again(decision: dict, hint: str) -> None:
+            nonlocal held
+            held = decision
+            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+            messages.append(_note(hint, r.text))
+            if on_token:
+                on_token(None)  # das schon Gezeigte gilt nicht mehr
+
         def heard(decision: dict | None = None) -> bool:
             """Neues vom Owner in die laufende Arbeit holen."""
             nonlocal look_only
@@ -702,6 +704,8 @@ class Agent:
                              "Neue, bricht er ab, hör auf und sag, was schon geschehen ist. Deine nächste Antwort geht auf beide Nachrichten ein."})
             r.text += f"\n{said}"
             ctx.message = r.text
+            if on_token:
+                on_token(None)
             steps.append({"dazu": said[:200]})
             look_only = False
             asked.clear()
@@ -719,7 +723,7 @@ class Agent:
                     heard()
                     # je Schritt neu: eben gefundene oder angelegte Kennungen (M…, K…, ENT…, D…) sind sofort benutzbar
                     schema = self._step_schema(ctx, [t for t in tools if t.name in READS] if look_only else tools, inline,
-                                               max_chars=answer_tokens * 3)
+                                               max_chars=answer_tokens * 3, held=held is not None)
                     if time.monotonic() > deadline:
                         forced_reason = "Zeitbudget erreicht"
                         break
@@ -728,7 +732,7 @@ class Agent:
                         break
                     room = n_ctx - 200 - int(sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN)
                     try:
-                        decision = app.llm.json(messages, schema, slot=slot, max_tokens=min(step_tokens, max(min_out, room)))
+                        decision = app.llm.json(messages, schema, slot=slot, max_tokens=min(step_tokens, max(min_out, room)), on_text=on_token if inline else None)
                     except LLMUnavailable:
                         raise
                     except LLMError as exc:
@@ -753,6 +757,10 @@ class Agent:
                         messages.append({"role": "user", "content": f"Ungültiger Schritt: {why}. Korrigiere oder antworte."})
                         continue
                     invalid = 0
+                    if decision.get("action") == "wie_zuvor":
+                        decision = held
+                        if on_token:
+                            on_token(decision.get("text") or "")
                     action = decision.get("action")
                     if action == "answer":
                         if heard(decision):
@@ -766,23 +774,20 @@ class Agent:
                             look_only = stand in LOOK_FIRST
                             asked.add("look" if look_only else stand)
                             steps.append({"stand": stand, "text": text_[:200]})
-                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append(_note(hint, r.text))
+                            ask_again(decision, hint)
                             continue
                         odd = [] if counted or not text_ else unsupported(text_, seen_text(messages))
                         if odd:
                             counted = True
                             steps.append({"numbers": odd[:8]})
-                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append(_note(NUMBERS_HINT.format(", ".join(odd[:8])), r.text))
+                            ask_again(decision, NUMBERS_HINT.format(", ".join(odd[:8])))
                             continue
                         kind, hint = self._reads_well(text_, asked, messages, conv) if text_ else ("", "")
                         if hint:
                             asked.add(kind)
                             look_only = kind != "wiederholt"  # nur neu formulieren, nichts auslösen
                             steps.append({"stand": kind, "text": text_[:200]})
-                            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-                            messages.append(_note(hint, r.text))
+                            ask_again(decision, hint)
                             continue
                         if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet
                             text_ = " "
@@ -826,8 +831,6 @@ class Agent:
             if (forced_reason in TOO_BIG or open_end and inline_text) and self._can_hand_over(conv, ctx, steps):
                 return self._hand_over(conv, r, ctx, ws, steps, messages, slot, t_start, quoted)
             if inline_text and not forced_reason:
-                if on_token:
-                    on_token(inline_text)
                 last = getattr(app.llm, "last", None)
                 return self._finish(conv, r, ctx, ws, steps, inline_text, last.stats() if last else "", t_start, quoted, open_end)
             hint = r.mode_hint
@@ -839,6 +842,8 @@ class Agent:
             else:
                 final_msgs = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + (f"\n\n{hint}" if hint else "")}]
             room = n_ctx - 200 - int(sum(len(m["content"]) for m in final_msgs) / CHARS_PER_TOKEN)
+            if on_token:
+                on_token(None)
             comp = app.llm.chat(final_msgs, slot=slot, max_tokens=max(answer_tokens, min(4 * answer_tokens, room)), on_token=on_token)
             text = unwrap_answer(comp.text)
             if tool_call(text):  # hier läuft kein Werkzeug mehr, und so etwas geht nie raus
@@ -900,6 +905,7 @@ class Agent:
         app.sessions.add(conv.conv_id, "assistant", text, ameta)
         log.info("turn steps=%d %.1fs %s", len(steps), time.monotonic() - t_start, stats)
         log.info("Zeit %s", ameta["zeit"])
+        app.ahead.set()
         return Reply(text, ctx.pending_approvals or [], steps, stats, files=[*(ctx.final[1] if ctx.final else []), *(ctx.files or [])])
 
     def _can_hand_over(self, conv, ctx, steps: list[dict]) -> bool:
@@ -938,10 +944,10 @@ class Agent:
         if stand in LOOK_FIRST:  # nachsehen statt aufgeben oder fragen, wo man nachsehen soll
             rest = [t.name for t in tools if t.name in LOOKUPS and t.name not in used]
             return ("Fehlt dir dafür etwas, das in Kalender, Mails, Dokumenten oder früheren Gesprächen stehen könnte? Dann sieh jetzt nach"
-                    + (f" (noch nicht nachgesehen: {', '.join(rest)})" if rest else "") + ". Sonst gib dieselbe Antwort noch einmal.")
+                    + (f" (noch nicht nachgesehen: {', '.join(rest)})" if rest else "") + ". Sonst wie_zuvor.")
         if stand == "geht_nicht":
             return ("Was genau will der Owner? Geh dafür deine Werkzeuge noch einmal einzeln durch, auch die für deine eigenen Aufgaben und "
-                    "Einstellungen. Tut eines (oder mehrere nacheinander) das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, sag, was fehlt.")
+                    "Einstellungen. Tut eines (oder mehrere nacheinander) das Gewünschte, rufe es jetzt auf. Geht es wirklich nicht, sag, was fehlt (steht es schon da: wie_zuvor).")
         if stand == "noch_offen":
             return broker.NUDGE_INSTRUCTION
         if stand == "wartet":
@@ -949,7 +955,7 @@ class Agent:
                     "Antworte noch einmal, ohne etwas als erledigt zu melden.")
         if stand == "ausgefuehrt" and not used:
             return ("In dieser Runde lief kein Werkzeug, ausgeführt ist also nichts. Rufe das passende Werkzeug jetzt auf. War es "
-                    "schon vorher erledigt (steht im Verlauf), gib dieselbe Antwort noch einmal.")
+                    "schon vorher erledigt (steht im Verlauf), dann wie_zuvor.")
         return ""
 
     @staticmethod
@@ -966,7 +972,7 @@ class Agent:
         return ("sie", FORMAL_HINT) if "sie" not in asked and formal(text) else ("", "")
 
     @staticmethod
-    def _step_schema(ctx, tools, inline: bool = False, max_chars: int = 3000) -> dict:
+    def _step_schema(ctx, tools, inline: bool = False, max_chars: int = 3000, held: bool = False) -> dict:
         def variant(props):
             return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
         # ohne Text: die Antwort wird danach ausführlich geschrieben
@@ -976,6 +982,8 @@ class Agent:
             variants.insert(0, variant({"action": {"const": "answer"},
                                         "text": {"type": "string", "maxLength": max(600, min(6000, max_chars))},
                                         "stand": {"enum": list(broker.STANDS)}}))
+        if held:
+            variants.append(variant({"action": {"const": "wie_zuvor"}}))
         for t in tools:
             variants.append({"type": "object", "additionalProperties": False, "required": ["action", "args"],
                              "properties": {"action": {"const": t.name}, "args": t.schema(ctx)}})
@@ -1015,13 +1023,13 @@ SHORTENED = "\n…[hier von dir selbst gekürzt, um Platz zu schaffen. Das Origi
 
 
 NUMBERS_HINT = ("Diese Zahlen stehen in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
-                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, unverändert lassen; sonst berichtigen oder streichen. "
+                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, dann wie_zuvor; sonst berichtigen oder streichen. "
                 "Danach die ganze Antwort noch einmal, alles Übrige vollständig behalten.")
 REPEAT_HINT = ("Fast genau das hast du ihm schon einmal geantwortet, und er schreibt wieder: Es hat ihm nicht geholfen. Lies seine letzten Nachrichten "
                "neu, ohne deine alten Antworten zu übernehmen. Was will er wirklich? Geh es mit deinen Werkzeugen an oder antworte anders. "
-               "Hat er nur dasselbe noch einmal gefragt, ist dieselbe Antwort in Ordnung.")
+               "Hat er nur dasselbe noch einmal gefragt, ist die Antwort in Ordnung: dann wie_zuvor.")
 INTERNAL_HINT = ("Darin stehen interne Namen: {}. Damit kann er nichts anfangen. Schreib die ganze Antwort noch einmal und sag in normalen Worten, "
-                 "was gemeint ist. Hat er ausdrücklich nach diesen Namen gefragt, lass sie stehen.")
+                 "was gemeint ist. Hat er ausdrücklich nach diesen Namen gefragt, lass sie stehen: dann wie_zuvor.")
 INTERNAL = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
 LOOK_FIRST = ("rueckfrage", "nicht_gefunden")
 READS = {"pc_read", "read_more", "job_search", "search", "list_documents", "read_document", "table_query", "describe_table", "calc", "chat_search", "memory", "list_reminders",
@@ -1033,7 +1041,8 @@ LOOKUPS = ("search", "mail_search", "calendar_list", "chat_search", "web_search"
 def _note(hint: str, message: str) -> dict:
     """Rückfrage des Programms an das Modell. Ohne klaren Rahmen antwortet es darauf statt dem Owner („Nein, calendar_delete ist …“)."""
     return {"role": "user", "content": f"[Interner Hinweis, der Owner sieht ihn nicht und hat das nicht gesagt] {hint}\n"
-                                       f"Deine Antwort geht weiter an ihn, auf seine Nachricht: «{message[:600]}». Den Hinweis nicht erwähnen."}
+                                       f"Deine Antwort geht weiter an ihn, auf seine Nachricht: «{message[:600]}». Den Hinweis nicht erwähnen."
+                                       + (' (wie_zuvor = {"action": "wie_zuvor"}: Deine letzte Antwort geht unverändert raus, nicht noch einmal abschreiben.)' if "wie_zuvor" in hint else "")}
 
 
 def turn_times(llm, t_start: float, steps: list[dict]) -> dict:

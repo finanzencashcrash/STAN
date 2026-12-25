@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from functools import cached_property
 from pathlib import Path
 
@@ -46,6 +47,7 @@ class App:
         self.outbox = Outbox(self.db)
         self.stop = Stop(self.layout.stop_file)
         self.executor = Executor(self)
+        self.ahead = threading.Event()  # im Gespräch ist etwas dazugekommen: vorauslesen
 
         from .memory.store import MemoryStore
         self.memory = MemoryStore(self.layout)

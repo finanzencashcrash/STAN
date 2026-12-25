@@ -109,14 +109,13 @@ def test_worker_saves_slots_periodically_and_respects_vision(app):
 
 def test_many_tables_do_not_blow_the_context(app):
     """Regression: PDF mit 39 Tabellen schickte 20k Token an einen Slot mit 16k."""
-    from conftest import make_pdf
-    from stan.agent import broker
+    from stan.agent import standing
     from stan.util import approx_tokens
     d = ingest_many_tables(app, 39)
     conv = owner_conv(app)
-    ctx = broker.context_block(app, conv, "Was steht in D1?", [d], 5000)
+    ctx = standing.sync(app, conv, [d], 5000)[0]["text"]
     assert approx_tokens(ctx) < 5200 and "weitere Tabellen" in ctx
-    assert ctx.count("Tabelle `") <= broker.MAX_TABLES_PER_DOC
+    assert ctx.count("Tabelle `") <= standing.MAX_TABLES_PER_DOC
     app.cfg.llm.context_tokens = 7000  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
     app.llm.answers = ["ok"]
     app.agent.handle(conv, "Zeig mir D1")
@@ -206,13 +205,14 @@ def test_changed_prompt_is_read_before_the_next_message(app):
     app.llm.steps = [{"action": "answer", "text": "Hi."}]
     app.agent.handle(conv, "was geht")
     assert app.llm.calls[-1][1][0]["content"] == app.agent.static_prompt(conv)  # vorgewärmt wird genau das, was gesendet wird
+    assert app.ahead.is_set()  # die Antwort ist raus: sofort vorauslesen
     llm = WarmLLM(restore_ok={0, 1})
     app.__dict__["llm"] = llm
-    assert not warm.refresh(app)  # nichts geändert
+    assert warm.refresh(app) and not warm.refresh(app)  # einmal, danach gibt es nichts Neues
+    assert llm.chats[0][0] == conv.slot(app.cfg.llm.slots) and llm.chats[0][2:] == (1, "ahead")
+    app.executor.run("fact.add", {"text": "Der Owner trinkt Tee."}, role="owner")
+    assert warm.refresh(app) and not warm.refresh(app)
     app.warm_done = True
     warm.save_all(app)
-    assert warm.startup(app, wait_s=1)["geladen"] == [0, 1] and not llm.chats  # Neustart ohne Änderung
-    app.executor.run("fact.add", {"text": "Der Owner trinkt Tee."}, role="owner")
-    warm.startup(app, wait_s=1)  # wie nach einem Update: Sicherung passt nicht mehr zum neuen Anfang
-    assert len(llm.chats) == 1 and llm.chats[0][0] == conv.slot(app.cfg.llm.slots) and llm.chats[0][3] == "background"
-    assert not warm.refresh(app)
+    llm.chats.clear()
+    assert warm.startup(app, wait_s=1)["geladen"] == [0, 1] and len(llm.chats) == 1  # nach einem Neustart: prüfen, ob die Sicherung noch passt
