@@ -62,6 +62,7 @@ HELP = """STAN-Befehle:
 • /skills – eigene Abläufe · /skill NAME – anzeigen · /skill NAME EINGABE – ausführen (z. B. Stellenanzeige)
 • „Lern dir aus dem GitHub-Repo besitzer/name … an“ – neue Fähigkeit holen (fragt vorher)
 • Antwort per Zitat: „ok“ auf eine Freigabe-Nachricht genügt
+• /update – neue Fassung holen · /bericht – Fehlerbericht ohne private Inhalte
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
 Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
 
@@ -197,6 +198,8 @@ class Agent:
         if r.command in ("ok", "nein") and not attachments and conv.role == "owner":
             return self._decide_and_go(conv, r.command_args.strip().upper(), r.command == "ok", on_token)
         if r.command and not attachments:
+            if r.command == "bericht" and conv.role == "owner":  # geht auch, wenn das Modell weg ist
+                return Reply("Fehlerbericht ohne private Inhalte, zum Weiterleiten an Claude:", files=[app.selfcheck.report(r.command_args)])
             return Reply(self._command(conv, r))
         reply = self._turn(conv, r, new_docs, on_token, quoted=quoted, seen=seen_images, live=live)
         if ingest_notes:
@@ -359,6 +362,9 @@ class Agent:
             app.sessions.reset(conv.conv_id)
             app.finance.store.clear_flow(conv.scope)  # offene Fragen des Lebensplans beenden
             return "Unterhaltung zurückgesetzt. Gespeichertes Wissen bleibt erhalten."
+        if c == "update" and owner:
+            res = app.executor.run("self.update", {}, scope="owner", role="owner")
+            return res.data["antwort"] if res.ok else f"Update nicht gestartet: {res.message}"
         if c in ("docs", "dokumente"):
             docs = [m for m in app.documents.list(conv.scope) if not app.documents.is_log(m)]
             return "\n".join(first([app.documents.catalog_line(m) for m in reversed(docs)], 80)) or "Noch keine Dokumente."
@@ -636,7 +642,8 @@ class Agent:
         messages = self._assemble(conv, system, "")
         cblock = broker.context_block(app, conv, r.text, ws, self.cfg.context_tokens)
         cblock += "\n\n" + broker.date_help()
-        for extra in (broker.open_items_block(app) if conv.role == "owner" else "", broker.running_block(app, conv)):
+        for extra in (broker.open_items_block(app) if conv.role == "owner" else "", broker.running_block(app, conv),
+                      app.selfcheck.lessons_block(r.text, 3, least=2) if conv.role == "owner" else ""):
             if extra:
                 cblock += "\n\n" + extra
         if seen:

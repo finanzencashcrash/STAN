@@ -21,7 +21,7 @@ class Route:
 
 COMMANDS = {"neu", "reset", "status", "stop", "weiter", "ok", "nein", "docs", "dokumente", "alias", "hilfe", "help",
             "freigaben", "briefing", "aufgaben", "senden", "lernen", "karten", "mails", "termine", "wetter", "news",
-            "erinnerungen", "woche", "recherche", "skill", "skills", "checks", "check"}
+            "erinnerungen", "woche", "recherche", "skill", "skills", "checks", "check", "update", "bericht"}
 # Ansprache „Stan, …“ / „Hey Stan …“ wird entfernt – der Name ist fest, der Rest ist die eigentliche Nachricht.
 ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hallo|moin|servus|ok|okay|sag mal)[\s,]+)?stan\b[\s,:!.?-]*", re.I)
 

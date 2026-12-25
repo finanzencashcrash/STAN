@@ -85,6 +85,7 @@ def cmd_serve(args) -> int:
         from .channels.whatsapp import WhatsAppChannel
         app.channels.register("whatsapp", WhatsAppChannel(app))
     app.warm_done = False
+    app.selfcheck.watch_logs()
     worker = Worker(app)
     worker.start()
     if n := app.channels.resume():

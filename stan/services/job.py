@@ -38,7 +38,7 @@ NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS, LON
 LIMITS = {"mail_draft": 80, "set_reminder": 50, "kairos_capture": 50}
 # Alles, was STAN kann, geht auch hier. Ausgenommen ist nur, was selbst einen Lauf oder ein Gespräch startet – mit Grund, ein Test prüft das
 NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "work_list": "die Einträge arbeitet dieser Lauf selbst ab", "check_run": "der Lauf erledigt das Nachsehen selbst",
-            "quiz_start": "braucht den Owner", "lernkurs": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen"}
+            "quiz_start": "braucht den Owner", "lernkurs": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen", "selbstkontrolle": "gehört zum Gespräch, der Lauf wird ohnehin geprüft"}
 # Diese stehen ausführlich im Prompt, die übrigen mit Namen und Zweck (Einzelheiten: tool_info), sonst bliebe kein Platz für die Arbeit
 OWN_RUNS = {"skill_run", "research"}  # starten im Gespräch einen eigenen Lauf; hier laufen sie mit, und der Auftrag arbeitet mit dem Ergebnis weiter
 CORE = ("read_more", "web_search", "web_open", "job_search", "mail_search", "mail_read", "mail_draft", "mail_drafts", "calendar_list", "search", "read_document", "list_documents",
@@ -162,15 +162,28 @@ def step(app, task, lease) -> bool:
         new, p["remarks"] = said[p.get("remarks", 0):], len(said)
         return new, app.ledger.stop_wanted(task.task_id)
 
-    d = round_(app, p, Kind(), heartbeat, lambda: app.ledger.save_payload(lease, p), remarks, news)
+    def save() -> None:
+        app.ledger.save_payload(lease, p)
+
+    d = round_(app, p, Kind(), heartbeat, save, remarks, news)
     if d is None:
+        heartbeat()
+        app.selfcheck.review(p)
+        save()
+        return True
+    if not d.get("unfinished") and (gap := app.selfcheck.missing(p, d["text"])):
+        p["notes"].append("Berichtsentwurf:\n" + clip(d["text"], 3000))
+        p["todo"] = "Beim Gegencheck mit dem Auftrag fehlte noch: " + "; ".join(gap)
+        save()
         return True
     text = d["text"] + ("\n\nOffen geblieben:\n" + "\n".join(f"• {o}" for o in d["offen"]) if d.get("offen") else "")
     if len(_remarks(app, task.task_id)) > p.get("remarks", 0):  # kam während der letzten Runde dazu
         p["notes"].append("Berichtsentwurf vor der neuen Ansage:\n" + text)
-        app.ledger.save_payload(lease, p)
+        save()
         return True
     _deliver(app, p, text)
+    if app.selfcheck.worth_learning(p):
+        app.ledger.add("lessons", {"goal": p["goal"], "schritte": [x["z"] for x in p["log"][-90:]]}, priority=8, max_attempts=2, dedupe_key=f"lehren:{task.task_id}")
     return False
 
 
@@ -401,6 +414,9 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
         parts.append("Schon aufgerufen (nicht wiederholen):\n" + "\n".join(reversed(lines)))
     if p["docs"]:
         parts.append("In diesem Auftrag angelegt oder geändert: " + ", ".join(p["docs"]))
+    if p.get("hinweis"):
+        parts.append(f"Deine Selbstkontrolle sagt, so kommst du nicht weiter. Geh jetzt anders vor: {p['hinweis']}")
+    parts.append(app.selfcheck.lessons_block(p["goal"] + " " + " ".join({x["n"] for x in p["log"]})))
     if kind.note:
         parts.append(kind.note)
     if last:
@@ -438,6 +454,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
             or " ".join(str(args.get(k) or "") for k in ("name", "thema", "input")).strip()
         ref = m.group(0) if (m := re.search(r"→ L\d+", act.get("text") or "")) else ""
         did = ok and act.get("status") not in (None, "gelesen", "fehler")
+        p["schritte"] = p.get("schritte", len(p["log"])) + 1
         p["log"] = (p["log"] + [{"k": key, "n": name, "ok": ok, **({"tat": True} if did else {}), "z": " ".join(x for x in (name, clip(str(what), 160, ""), ref if ok else "Fehler: " + clip(
             str(act.get("text") or "ging nicht"), 240, "")) if x)}])[-400:]
         p["private"] = p["private"] or name in PRIVATE or name == "read_more" and _was_private(ctx, args["ergebnis"])

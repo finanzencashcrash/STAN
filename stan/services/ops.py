@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.trust import DIRECT, below
 
 
 def _stop_set(app, args, scope):
@@ -38,7 +39,26 @@ def _backup(app, args, scope):
         raise OperationError(str(exc)) from exc
 
 
+def _update(app, a, scope):
+    from .update import UpdateError, start
+    try:
+        return OpResult({"antwort": start(app)})
+    except UpdateError as exc:
+        raise OperationError(str(exc)) from exc
+
+
+def _forget_lesson(app, a, scope):
+    with app.db.tx() as c:
+        if not c.execute("DELETE FROM lessons WHERE id=?", (a["nr"],)).rowcount:
+            raise OperationError(f"Lehre {a['nr']} gibt es nicht")
+    return OpResult({"gelöscht": a["nr"]})
+
+
 def register(ex) -> None:
+    ex.register(Operation("self.update", {"type": "object", "additionalProperties": False, "properties": {}}, _update, roles={"owner", "runtime"}, approval=below(DIRECT),
+                          describe=lambda app, a, scope: ("STAN aktualisieren und neu starten", "Holt die neue Fassung vom eigenen Repository."), side_effects=["Neustart"]))
+    ex.register(Operation("self.forget_lesson", {"type": "object", "additionalProperties": False, "required": ["nr"], "properties": {"nr": {"type": "integer", "minimum": 1}}},
+                          _forget_lesson, roles={"owner", "runtime"}, side_effects=["Lehre löschen"]))
     register_reminders(ex)
     from .checks import register as register_checks
     register_checks(ex)

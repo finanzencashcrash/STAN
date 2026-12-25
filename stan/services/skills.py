@@ -42,7 +42,7 @@ NOT_A_STEP = {
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
                     "Löschen gehört nicht in eine feste Kette"),
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
-                     "keep_working", "work_list", "background_tasks", "research", "quiz_start", "lernkurs", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
+                     "keep_working", "work_list", "background_tasks", "selbstkontrolle", "research", "quiz_start", "lernkurs", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
     **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter")}
 REF_RE = r"^(eingabe|schritt[1-9]\d?|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“

@@ -174,6 +174,11 @@ class App:
         return Learning(self)
 
     @cached_property
+    def selfcheck(self):
+        from .services.selfcheck import SelfCheck
+        return SelfCheck(self)
+
+    @cached_property
     def courses(self):
         from .learning.course import Courses
         return Courses(self)

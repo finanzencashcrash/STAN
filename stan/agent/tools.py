@@ -1464,7 +1464,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "web_search", "web_open", "job_search", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "selbstkontrolle", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
@@ -1520,6 +1520,25 @@ def t_background(ctx, a):
     hint = "Nachgeholt wird im Hintergrund, der Reihe nach." if a["was"] == "nachholen" and n else "Laufendes hält nach dem aktuellen Schritt an." if halt else ""
     return _fmt({"status": "erledigt" if names else "nichts zu tun", "anzahl": n + len(halt), "betrifft": names, "hinweis": hint})
 
+
+def t_self(ctx, a):
+    app = ctx.app
+    if a["was"] == "zeigen":
+        return _fmt(app.selfcheck.overview())
+    if a["was"] == "bericht":
+        ctx.final = ("Hier ist der Fehlerbericht. Er enthält keine Inhalte aus Chats, Mails oder Dokumenten, du kannst ihn so an Claude weitergeben.", [app.selfcheck.report(a.get("anlass", ""))])
+        ctx.record("selbstkontrolle", "erledigt", text="Fehlerbericht")
+        return _fmt({"status": "erledigt"})
+    if a["was"] == "lehre_loeschen":
+        return _exec(ctx, "self.forget_lesson", {"nr": a.get("nr") or 0})
+    return _exec(ctx, "self.update", {})
+
+
+TOOLS["selbstkontrolle"] = Tool(
+    "selbstkontrolle", "Dich selbst betreffend: was=zeigen (was an dir klemmt, wo du umgesteuert hast, was du aus Aufträgen gelernt hast), bericht (Fehlerbericht ohne private Inhalte als Datei, "
+    "wenn etwas an dir nicht funktioniert; anlass), lehre_loeschen (nr), update (neue Fassung von dir holen und neu starten, wenn der Owner „update dich“ will).",
+    lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
+        "was": {"enum": ["zeigen", "bericht", "lehre_loeschen", "update"]}, "anlass": {"type": "string", "maxLength": 200}, "nr": {"type": "integer", "minimum": 1}}}, t_self, owner_only=True)
 
 TOOLS["background_tasks"] = Tool(
     "background_tasks", "Deine eigenen Hintergrundaufgaben (Dokumente aufbereiten, Recherchen, Lernkarten, Prüfungen, Abläufe): was=zeigen, was läuft, "

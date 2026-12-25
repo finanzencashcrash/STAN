@@ -72,7 +72,7 @@ def test_every_tool_is_available_everywhere_or_has_a_reason(e):
     assert not chat - set(SKILL_TOOLS) - set(NOT_A_STEP), "In Abläufen fehlt etwas ohne Grund"
     assert not (set(SKILL_TOOLS) | set(NOT_A_STEP) | set(job.NOT_HERE) | set(job.CORE)) - set(TOOLS)
     assert not set(SKILL_TOOLS) & set(NOT_A_STEP)
-    assert set(job.NOT_HERE) == {"keep_working", "work_list", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks"}  # nur, was sich selbst starten oder den Owner brauchen würde
+    assert set(job.NOT_HERE) == {"keep_working", "work_list", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks", "selbstkontrolle"}  # nur, was sich selbst starten oder den Owner brauchen würde
     assert checks.CHECK.only is None and worklist.ENTRY.only is None and job.Kind().only is None
 
 

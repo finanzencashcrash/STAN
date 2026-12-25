@@ -75,6 +75,11 @@ class Worker:
         if app.stop.active():
             return
         self.watch()
+        for name, fn in (("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update)):
+            try:
+                fn()
+            except Exception as exc:
+                log.warning("%s: %s", name, exc)
         try:
             app.reminders.deliver()
         except Exception as exc:
@@ -86,6 +91,10 @@ class Worker:
                 log.warning("Lernfrage: %s", exc)
         self.scan_inbox()
         self.connectors()
+
+    def after_update(self) -> None:
+        from .update import finish
+        finish(self.app)
 
     def jobs(self) -> None:
         """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
@@ -188,6 +197,8 @@ class Worker:
             elif task.kind == "learn":
                 from .reflect import learn
                 app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
+            elif task.kind == "lessons":
+                app.ledger.finish(lease, "done", result={"gelernt": app.selfcheck.learn(task.payload)})
             elif task.kind == "skill_run":
                 self.run_skill(task, lease)
             elif task.kind in ("work_list", "job"):
@@ -248,6 +259,8 @@ class Worker:
         """Noch einmal versuchen oder hängen lassen. Was der Owner selbst beauftragt hat, verschwindet dabei nie wortlos."""
         app = self.app
         final = task.attempts >= task.max_attempts
+        if final and app.selfcheck.rescue(task, lease, error):
+            return
         app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
         if final and task.kind == "course":
             app.courses.gave_up(task.payload)
@@ -257,7 +270,11 @@ class Worker:
             what = p.get("title") or p.get("goal") or p.get("topic") or p.get("name") or p.get("document_id") or ""
             notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
             again = "Ich versuche es in ein paar Stunden von selbst noch einmal." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll."
-            app.channels.notify_owner(f"{names[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}")
+            tried = p.get("rettung")
+            if tried:
+                again = f"Ich habe es {tried}-mal auf anderem Weg versucht und komme allein nicht weiter. Im Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst."
+            app.channels.notify_owner(f"{names[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}",
+                                      files=[app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None)
 
     def run_skill(self, task, lease) -> None:
         """Skill-Lauf: Schritte nacheinander, Ergebnis an Owner und in den Chatverlauf. Der Stand liegt nach jedem Schritt in der Aufgabe,
@@ -356,8 +373,10 @@ class Worker:
             if due(app, key, minutes):
                 try:
                     fn()
+                    app.selfcheck.connector(key, None)
                 except Exception as exc:
                     log.warning("%s fehlgeschlagen: %s", key, exc)
+                    app.selfcheck.connector(key, exc)
         lc = app.cfg.learning
         now = datetime.now(BERLIN)
         if lc.enabled and lc.daily_reminder and now.hour >= lc.reminder_hour:

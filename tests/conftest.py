@@ -22,6 +22,7 @@ class FakeLLM:
         self.json_max_tokens: list = []
         self.means: dict = {}
         self.last = None
+        self.verdicts: list = []  # was die Selbstkontrolle sagt; ohne Vorgabe ist alles in Ordnung
 
     # Was das (gespielte) Modell auf eine offene Frage hin versteht; alles nicht Genannte ist eine Antwort
     MEANS = {"weiß nicht": "weiss_nicht", "keine Ahnung": "weiss_nicht", "zurück": "zurueck", "pause": "pause", "abbrechen": "abbrechen",
@@ -32,6 +33,11 @@ class FakeLLM:
             text = messages[-1]["content"].split("<nachricht>\n")[1].split("\n</nachricht>")[0]
             got = self.means.get(text) or self.MEANS.get(text, "antwort")
             return {"art": got, "wert": ""} if isinstance(got, str) else {"art": got[0], "wert": got[1]}
+        props = schema.get("properties", {})
+        if "voran" in props or "erfuellt" in props or "lehren" in props:
+            ask = next(k for k in ("voran", "erfuellt", "lehren") if k in props)
+            i = next((i for i, v in enumerate(self.verdicts) if ask in v), None)
+            return self.verdicts.pop(i) if i is not None else {"voran": {"voran": True, "grund": "", "anderer_weg": ""}, "erfuellt": {"erfuellt": True, "fehlt": []}, "lehren": {"lehren": []}}[ask]
         self.calls.append(("json", messages, schema))
         self.json_max_tokens.append(max_tokens)
         if not self.steps:
