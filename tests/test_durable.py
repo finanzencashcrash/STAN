@@ -375,6 +375,32 @@ def test_go_on_restarts_an_order_that_stands_still(e):
     assert t.status == "ready" and t.attempts == 0 and len(e.app.ledger.unfinished()) == 1  # derselbe Auftrag, kein zweiter
 
 
+def test_full_notebook_that_cannot_be_condensed_does_not_stop_the_order(e):
+    """Runde 15 fing nie an: Schon das Zusammenfassen der Notizen riss jedes Mal ab."""
+    from stan.llm.client import LLMBadOutput
+
+    def cut(messages):
+        assert "verdichtest" in messages[0]["content"]
+        raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", "x")
+    tid = _job(e)
+    p = e.app.ledger.get(tid).payload
+    p["notes"] = [f"[Runde {i}] Firma {i}: https://firma{i}.de/stelle " + "y" * 600 for i in range(14)]
+    with e.app.db.tx() as c:
+        c.execute("UPDATE tasks SET payload=? WHERE task_id=?", (json.dumps(p), tid))
+    e.app.llm.steps = [cut, dict(DONE)]
+    Worker(e.app).jobs()
+    assert e.app.ledger.get(tid).status == "done"
+    prompt = e.app.llm.calls[-1][1][1]["content"]
+    assert "https://firma13.de/stelle" in prompt and "read_more L" in prompt
+
+
+def test_asking_about_a_running_order_is_not_answered_with_nothing_done(e):
+    _job(e)
+    later = {"action": "answer", "text": "Läuft noch, ich melde mich.", "stand": "noch_offen"}
+    e.app.llm.steps = [dict(later) for _ in range(4)]
+    assert "Ausgeführt ist damit noch nichts" not in e.app.agent.handle(e.conv(), "Wie weit bist du?").text
+
+
 def test_errors_spread_over_a_long_job_do_not_add_up(e):
     from stan.llm.client import LLMError
 

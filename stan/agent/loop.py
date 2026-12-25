@@ -859,7 +859,9 @@ class Agent:
         acted = any(a["status"] in ("erledigt", "freigabe", "gestartet") for a in actions) or bool(ctx.pending_approvals)
         # Sagt das Modell auch nach der Nachfrage, dass etwas offen ist, steht das ehrlich dabei – und im Verlauf markiert,
         # damit das Muster nicht in späteren Turns nachgeahmt wird.
-        announce = open_end and not acted
+        # Arbeitet schon ein Auftrag daran, stimmt das nicht: „läuft noch“ ist dann die Auskunft
+        announce = open_end and not acted and not (conv.role == "owner" and any(
+            t.kind in ("job", "work_list") and t.status in ("running", "ready", "retry_wait") for t in app.ledger.unfinished().values()))
         if announce:
             text += "\n\n(Hinweis: Ausgeführt ist damit noch nichts. Ein „mach“ genügt.)"
         waiting = "\n".join(a.preview for a in ctx.pending_approvals or [])

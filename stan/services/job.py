@@ -244,16 +244,21 @@ def _notebook(app, p: dict, ctx, heartbeat) -> str:
     text = "\n".join(p["notes"])
     if len(text) <= NOTES_CHARS:
         return text
-    d = app.llm.json([{"role": "system", "content": "Du verdichtest Arbeitsnotizen. Doppeltes und Erledigtes ohne Wert weg. Namen, Zahlen, Bewertungen, "
-                                                    "Links und Kennungen (D…, L…) bleiben wörtlich. Nichts erfinden."},
-                      {"role": "user", "content": f"Auftrag: {p['goal']}\n\nNotizen:\n{text}"}],
-                     _obj({"notizen": {"type": "string", "minLength": 200, "maxLength": NOTES_CHARS * 2 // 3}}),
-                     slot=max(0, app.cfg.llm.slots - 1), max_tokens=3200, priority="background", wait_s=900)
+    messages = [{"role": "system", "content": "Du verdichtest Arbeitsnotizen. Doppeltes und Erledigtes ohne Wert weg. Namen, Zahlen, Bewertungen, "
+                                              "Links und Kennungen (D…, L…) bleiben wörtlich. Nichts erfinden."},
+                {"role": "user", "content": f"Auftrag: {p['goal']}\n\nNotizen:\n{text}"}]
+    room = NOTES_CHARS * 2 // 3
+    try:
+        short = app.llm.json(messages, _obj({"notizen": {"type": "string", "minLength": 200, "maxLength": room}}),
+                             slot=max(0, app.cfg.llm.slots - 1), max_tokens=4000, priority="background", wait_s=900)["notizen"]
+    except LLMBadOutput as exc:  # ohne diesen Ausweg fängt keine Runde mehr an: das Neueste wörtlich behalten, der Rest ist nachlesbar
+        log.info("Notizen nicht verdichtet: %s", exc)
+        short = "(Ältere Notizen nur in der ausführlichen Fassung, bei Bedarf nachlesen.)\n…" + text[-room:]
     heartbeat()
     key = _keep(ctx, "notizbuch", text)
     ctx.kept.add(key)
     p["kept"] = [*p["kept"], key]
-    p["notes"] = [f"(ausführliche Fassung: read_more {key})\n{d['notizen']}"]
+    p["notes"] = [f"(ausführliche Fassung: read_more {key})\n{short}"]
     return p["notes"][0]
 
 

@@ -53,7 +53,7 @@ def working_on(app) -> list[str]:
             moved = app.db.one("SELECT updated_at FROM tasks WHERE task_id=?", (t.task_id,))["updated_at"]
             steps = f", {len(t.payload['log'])} Schritte" if t.kind == "job" and t.payload.get("log") else ""
             out.append(f"• {task_title(app, t)}: {states[t.status]}{steps}, zuletzt {datetime.fromisoformat(moved).astimezone(BERLIN):%d.%m. %H:%M}"
-                       + (f" ({t.last_error[:120]})" if t.last_error else ""))
+                       + (f" ({t.last_error[:120]})" if t.last_error and t.status not in ("running", "ready") else ""))
     return first(out, 10)
 
 
