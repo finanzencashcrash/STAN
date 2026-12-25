@@ -1679,6 +1679,9 @@ def t_keep_working(ctx, a):
     running = {h: t for h, t in app.ledger.unfinished().items() if t.kind == "job"}
     if a.get("zu") in running:
         job.add_remark(app, running[a["zu"]].task_id, a["auftrag"])
+        if running[a["zu"]].status == "blocked" and app.ledger.resolve([running[a["zu"]].task_id], "retry"):  # sonst läge die Ergänzung bei einem Auftrag, an dem niemand arbeitet
+            ctx.record("keep_working", "gestartet", text=f"wieder aufgenommen: {a['auftrag']}")
+            return _fmt({"status": "wieder aufgenommen", "hinweis": "Stand still, läuft jetzt ab dem letzten Stand weiter und berücksichtigt das. Dem Owner nur das kurz sagen."})
         ctx.record("keep_working", "erledigt", text=f"ergänzt: {a['auftrag']}")
         return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab dem nächsten Schritt."})
     said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
@@ -1690,7 +1693,7 @@ def t_keep_working(ctx, a):
 
 TOOLS["keep_working"] = Tool(
     "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist: viele Seiten sichten, alles bewerten, Liste oder Dokument daraus pflegen. "
-    "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = laufender Auftrag A…, wenn der Owner dazu etwas ergänzt oder ändert.",
+    "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = vorhandener Auftrag A…, wenn der Owner dazu etwas ergänzt oder ändert oder er weitergehen soll.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["auftrag"], "properties": {
         "auftrag": {"type": "string", "minLength": 10, "maxLength": 2500},
         "zu": {"enum": [h for h, t in c.app.ledger.unfinished().items() if t.kind == "job"] or ["A0"]}}}, t_keep_working, owner_only=True, arg_tokens=1200)

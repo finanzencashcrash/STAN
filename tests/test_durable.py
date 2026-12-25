@@ -358,6 +358,23 @@ def test_order_stuck_on_a_too_long_step_goes_on_after_a_restart(e):
     assert e.app.ledger.get(tid).status == "ready" and e.app.ledger.get(tid).attempts == 0
 
 
+def test_go_on_restarts_an_order_that_stands_still(e):
+    """„Mach weiter“ hing nur eine Notiz an einen Auftrag, an dem niemand mehr arbeitete."""
+    from stan.agent import broker
+    tid = _job(e)
+    assert "Du arbeitest im Hintergrund" in broker.running_block(e.app, e.conv())
+    with e.app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='blocked', attempts=3, last_error='abgeschnitten'")
+    block = broker.running_block(e.app, e.conv())
+    assert "Steht still" in block and "abgeschnitten" in block and "Du arbeitest" not in block
+    nr = next(iter(e.app.ledger.unfinished()))
+    e.app.llm.steps = [{"action": "keep_working", "args": {"auftrag": "Der Owner will, dass es weitergeht", "zu": nr}},
+                       {"action": "answer", "text": "Läuft wieder.", "stand": "ausgefuehrt"}]
+    e.app.agent.handle(e.conv(), "mach weiter")
+    t = e.app.ledger.get(tid)
+    assert t.status == "ready" and t.attempts == 0 and len(e.app.ledger.unfinished()) == 1  # derselbe Auftrag, kein zweiter
+
+
 def test_errors_spread_over_a_long_job_do_not_add_up(e):
     from stan.llm.client import LLMError
 

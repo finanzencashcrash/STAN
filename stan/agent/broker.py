@@ -293,9 +293,12 @@ def facts_block(app) -> str:
 def running_block(app, conv) -> str:
     """Was in diesem Gespräch gerade läuft oder pausiert – das Modell entscheidet, ob die Nachricht dazu gehört."""
     if conv.role == "owner" and (jobs := {h: t for h, t in app.ledger.unfinished().items() if t.kind == "job"}):
-        return "\n".join(f"Du arbeitest im Hintergrund an {h}: {t.payload['goal'][:300]} (Runde {t.payload['round']}, {len(t.payload['log'])} Schritte)"
+        stuck = ("blocked", "outcome_unknown")
+        return "\n".join((f"Steht still, niemand arbeitet daran (Grund: {(t.last_error or 'unbekannt')[:160]}), Auftrag {h}: " if t.status in stuck else f"Du arbeitest im Hintergrund an {h}: ")
+                         + f"{t.payload['goal'][:300]} (Runde {t.payload['round']}, {len(t.payload['log'])} Schritte)"
                          + (f"\nStand: {t.payload['notes'][-1][:500]}" if t.payload["notes"] else "") + (f"\nOffen: {t.payload['todo'][:300]}" if t.payload["todo"] else "")
-                         for h, t in jobs.items()) + "\nErgänzt oder ändert der Owner das: keep_working mit zu=A…"
+                         for h, t in jobs.items()) + "\nErgänzt oder ändert der Owner das: keep_working mit zu=A…" + (
+                             " Das bringt auch einen stillstehenden wieder in Gang, auch bei einem bloßen „mach weiter“." if any(t.status in stuck for t in jobs.values()) else "")
     fl = app.finance.store.flow(conv.scope)
     if fl and fl["mode"] == "paused":
         return "Offen: Lebensplan-Fragebogen pausiert (weitermachen: lebensplan was=weiter)."
