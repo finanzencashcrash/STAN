@@ -7,10 +7,11 @@ aus Agenten oder Tools.
 from __future__ import annotations
 
 import sqlite3
-import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from ..sqlite import Connection
 
 SCHEMA_VERSION = 1
 
@@ -146,14 +147,9 @@ CREATE TABLE IF NOT EXISTS notifications (
 class Database:
     def __init__(self, path: Path, schema: str = SCHEMA):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=30)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn = Connection(self.path)
         self.conn.execute("PRAGMA foreign_keys=ON")
-        with self._lock:
+        with self.conn.lock:
             self.conn.executescript(schema)
             if schema is SCHEMA and "result_json" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(executions)")}:
                 self.conn.execute("ALTER TABLE executions ADD COLUMN result_json TEXT")
@@ -161,20 +157,12 @@ class Database:
                               (str(SCHEMA_VERSION),))
 
     @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self.conn
-            except BaseException:
-                self.conn.execute("ROLLBACK")
-                raise
-            else:
-                self.conn.execute("COMMIT")
+    def tx(self) -> Iterator[Connection]:
+        with self.conn:
+            yield self.conn
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-        with self._lock:
-            return list(self.conn.execute(sql, params))
+        return self.conn.execute(sql, params).fetchall()
 
     def one(self, sql: str, params: tuple = ()) -> sqlite3.Row | None:
         rows = self.query(sql, params)
@@ -184,10 +172,8 @@ class Database:
         """Konsistente Kopie über die SQLite-Backup-API (nicht blind DB+WAL kopieren)."""
         target.parent.mkdir(parents=True, exist_ok=True)
         dst = sqlite3.connect(target)
-        with self._lock:
-            self.conn.backup(dst)
+        self.conn.backup(dst)
         dst.close()
 
     def close(self) -> None:
-        with self._lock:
-            self.conn.close()
+        self.conn.close()

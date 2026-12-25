@@ -105,7 +105,8 @@ async function forward(payload) {
     return false;
   }
 }
-const relay = new Relay(forward);
+const relay = new Relay(forward, { dir: path.join(AUTH_DIR, "..", "whatsapp-eingang") });
+relay.run(); // was vor einem Neustart liegen blieb
 setInterval(() => {
   if (state !== "open" || relay.queue.length) return;
   since = null; // das Nachholen ist durch

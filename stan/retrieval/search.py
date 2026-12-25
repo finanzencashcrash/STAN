@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
-import threading
 from dataclasses import dataclass
 
 import numpy as np
 
+from ..sqlite import Connection
 from ..util import fold, inside_query, iso, split_frontmatter, stem, substring_index
 
 SCHEMA = """
@@ -102,12 +102,7 @@ class SearchService:
         self.app = app
         self.scope = scope
         path = app.layout.search_db(scope)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")  # der Index lässt sich jederzeit neu aufbauen
+        self.conn = Connection(path, sync="NORMAL")  # der Index lässt sich jederzeit neu aufbauen
         self.conn.create_function("fold", 1, fold, deterministic=True)
         self.conn.executescript(SCHEMA)
         self._inside = substring_index(self.conn, "chunks_tri", "chunks", "fold({0}title || ' ' || {0}text)")
@@ -115,7 +110,7 @@ class SearchService:
     # ---------- Indexierung ----------
     def _replace(self, ref_id: str, rows: list[tuple]) -> None:
         embs = self._embed([r[6] for r in rows]) if rows else []
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("DELETE FROM chunks WHERE ref_id=?", (ref_id,))
             for i, r in enumerate(rows):
                 emb = embs[i].astype(np.float32).tobytes() if len(embs) else None
@@ -152,7 +147,7 @@ class SearchService:
             self._replace(ds_id, [r for r in rows if r[2] == ds_id])
 
     def set_document_status(self, document_id: str, status: str) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("UPDATE chunks SET status=? WHERE document_id=?", (status, document_id))
 
     def index_knowledge(self, knowledge_id: str) -> None:
@@ -176,7 +171,7 @@ class SearchService:
         self._replace(knowledge_id, rows)
 
     def rebuild(self) -> dict:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("DELETE FROM chunks")
         n_docs = n_know = 0
         for m in self.app.documents.list(self.scope, include_superseded=True):
@@ -221,7 +216,7 @@ class SearchService:
 
         fq = fts_query(query)
         if fq:
-            with self._lock:
+            with self.conn.lock:
                 rows = self._rows([r[0] for r in self.conn.execute(
                     f"SELECT c.rowid FROM chunks_fts c WHERE chunks_fts MATCH ? AND {where} ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT 40", [fq] + params)])
             for rank, r in enumerate(rows):
@@ -232,7 +227,7 @@ class SearchService:
         if parts:
             score = " + ".join(["(instr(t, ?) > 0)"] * len(parts))
             hits = " UNION ALL ".join(["SELECT rowid AS i FROM chunks_tri WHERE chunks_tri MATCH ?"] * len(parts))
-            with self._lock:
+            with self.conn.lock:
                 rows = self._rows([r[0] for r in self.conn.execute(f"SELECT c.i FROM (SELECT i, i AS rowid, COUNT(*) AS n FROM ({hits}) GROUP BY i) c WHERE {where} ORDER BY c.n DESC, c.i LIMIT 40",
                                                                    [inside_query(p) for p in parts] + params)]) if self._inside else \
                     self.conn.execute(f"SELECT *, {score} AS r FROM (SELECT c.*, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where}) "
@@ -242,7 +237,7 @@ class SearchService:
                 rows_by_id.setdefault(r["chunk_id"], r)
         # exakte Zahlen/Codes zusätzlich wörtlich suchen (z. B. „1,7“, „BWL-201“)
         for lit in re.findall(r"\b[\w-]*\d[\w.,/-]*\b", query)[:3]:
-            with self._lock:
+            with self.conn.lock:
                 near, first = ("c.rowid IN (SELECT rowid FROM chunks_tri WHERE chunks_tri MATCH ?) AND ", [inside_query(fold(lit))]) if self._inside and len(fold(lit)) >= 3 else ("", [])
                 rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE {near}instr(c.text, ?) > 0 AND {where} LIMIT 20", first + [lit] + params).fetchall()
             for rank, r in enumerate(rows):
@@ -251,7 +246,7 @@ class SearchService:
         if self.app.embedder:
             try:
                 qv = self.app.embedder.embed_query(query)
-                with self._lock:
+                with self.conn.lock:
                     rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE c.embedding IS NOT NULL AND {where}",
                                              params).fetchall()
                 if rows:

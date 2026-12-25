@@ -356,16 +356,30 @@ class Worker:
 
     # ---------------- Ausfälle ----------------
     OUTAGE_MIN = 10
+    HEAL_MIN = 4  # das Modell lädt bis zu zwei Minuten, so lange ist Schweigen normal
+    UNITS = {"modell": "stan-llm", "whatsapp": "stan-whatsapp"}
+
+    def _heal(self, key: str, minutes: float) -> None:
+        """Was hängt, erst selbst neu starten. Nur im laufenden Dienst (nicht in Tests und Messungen) und höchstens alle halbe Stunde."""
+        from . import heal
+        from .mailwatch import due
+        hangs = key == "modell" and getattr(self.app.llm, "stalled", 0) >= 2
+        if getattr(self.app, "live", False) and key in self.UNITS and (hangs or minutes >= self.HEAL_MIN) and due(self.app, f"heal:{key}", 30) and heal.restart(self.UNITS[key]) and hangs:
+            self.app.llm.stalled = 0
 
     def watch(self) -> None:
         """Merken, wenn etwas dauerhaft ausfällt, und es einmal sagen. Sonst fällt es erst auf, wenn wochenlang keine Mail mehr geprüft wurde."""
+        from . import tune
         from .mailwatch import due
         app = self.app
-        if not due(app, "watch", 1):
+        if not due(app, "watch", 1) or tune.running(app.cfg):  # beim Ausmessen ist das Modell mit Absicht aus
             return
+        if getattr(app, "live", False):
+            tune.tidy(app.cfg)
         down = {}
-        if not app.llm.health().get("ok"):
-            down["modell"] = "Das Sprachmodell ist nicht erreichbar. Auf dem PC hilft meist: systemctl --user restart stan-llm"
+        if getattr(app.llm, "stalled", 0) >= 2 or not app.llm.health().get("ok"):
+            down["modell"] = ("Das Sprachmodell antwortet nicht, auch ein Neustart hat nicht geholfen. Deine Nachrichten hebe ich auf. "
+                              "Auf dem PC zeigt das hier den Grund: journalctl --user -u stan-llm -n 30")
         wa = app.channels.get("whatsapp")
         if wa and hasattr(wa, "connected") and not wa.connected():
             down["whatsapp"] = "WhatsApp ist nicht verbunden. Was ich dir schicken wollte, reiche ich nach. Bleibt es dabei, in der Web-Oberfläche neu koppeln."
@@ -381,7 +395,10 @@ class Worker:
                         c.execute("DELETE FROM meta WHERE key=?", (f"ausfall:{key}",))
                 continue
             since, _, told = (row["value"] if row else now.isoformat()).partition("|")
-            tell = not told and (now - datetime.fromisoformat(since)).total_seconds() >= (0 if key == "google" else self.OUTAGE_MIN * 60)
+            minutes = (now - datetime.fromisoformat(since)).total_seconds() / 60
+            if not (key == "whatsapp" and wa.status() in ("qr", "logged_out")):  # abgemeldet: Da hilft nur neu koppeln
+                self._heal(key, minutes)
+            tell = not told and minutes >= (0 if key == "google" else self.OUTAGE_MIN)
             if not row or tell:
                 with app.db.tx() as c:
                     c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"ausfall:{key}", since + ("|gemeldet" if tell else "")))

@@ -86,6 +86,10 @@ class Reminders:
         return {"id": f"R{rid}", "text": text, "wann": fmt_due(int(when.timestamp())),
                 "wiederholung": repeat_de(recur, every, until)}
 
+    def since(self, scope: str, text: str, ts: str) -> dict | None:
+        r = self.app.db.one("SELECT * FROM reminders WHERE scope=? AND text=? AND created_at>=? ORDER BY id DESC", (scope, text, ts))
+        return {"id": f"R{r['id']}", "text": r["text"], "wann": fmt_due(r["due_ts"]), "wiederholung": repeat_de(r["recur"], r["every"], r["until"])} if r else None
+
     def list(self, scope: str, limit: int = 1000) -> list[dict]:
         rows = self.app.db.query("SELECT * FROM reminders WHERE scope=? AND status='active' ORDER BY due_ts LIMIT ?",
                                  (scope, limit))

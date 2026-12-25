@@ -145,7 +145,11 @@ class LLMBadOutput(LLMError):
 
 
 class LLMUnavailable(LLMError):
-    pass
+    """Nicht erreichbar, startet gerade oder mitten in der Antwort weg: Kommt es wieder, geht dieselbe Anfrage noch einmal."""
+
+
+class LLMHiccup(LLMError):
+    """Ausrutscher des Servers (Fehler 5xx, Zeitüberschreitung): Ein zweiter Versuch hilft oft."""
 
 
 class LLMBusy(LLMError):
@@ -176,6 +180,7 @@ class _Interrupted(Exception):
 
 class LLMClient:
     PAUSE_S = 10       # so lange nach einem Gespräch fängt der Hintergrund nichts Neues an (zwischen zwei Schritten liegen Sekunden)
+    WAIT_S = 180       # so lange wartet ein Gespräch, wenn das Modell neu startet (Laden dauert bis zu zwei Minuten)
     MAX_INTERRUPTS = 5  # danach läuft eine Hintergrundanfrage zu Ende, sonst käme sie an einem gesprächigen Tag nie durch
 
     def __init__(self, cfg: LLMConfig):
@@ -190,6 +195,7 @@ class LLMClient:
         self._bg_stream = None
         self._last_chat = float("-inf")
         self.last: Completion | None = None
+        self.stalled = 0  # so oft hintereinander kam gar nichts: Ab zweimal startet der Worker den Modelldienst neu
         self.answered_at = time.time()  # Lebenszeichen für die Selbstkontrolle
         self.history: list[dict] = []  # letzte Messwerte fürs Cockpit
 
@@ -230,21 +236,28 @@ class LLMClient:
             body["chat_template_kwargs"] = {"enable_thinking": False}
         if json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
-            body["temperature"] = min(body["temperature"], 0.2)
+            body["temperature"] = min(body["temperature"], 0.2) if temperature is None else temperature
         start = time.monotonic()
         if priority == "interactive":
-            comp = self._run_chat(body, on_token)
+            comp = self._steady(lambda: self._run_chat(body, on_token), on_token)
         elif priority == "ahead":
             comp = self._run_ahead(body, 5 if wait_s is None else wait_s)
         else:
             comp = self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt)
         comp.text = THINK_RE.sub("", comp.text).strip()
-        self.last, self.answered_at = comp, time.time()
+        self.last, self.answered_at, self.stalled = comp, time.time(), 0
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
                                          "gen": comp.completion_tokens, "ms": comp.total_ms, "chat": priority == "interactive", "start": start,
                                          "wait_ms": max(0.0, (time.monotonic() - start) * 1000 - comp.total_ms),
                                          "read_ms": comp.prompt_ms, "write_ms": comp.gen_ms}])[-50:]
         return comp
+
+    def _patience(self, body: dict) -> httpx.Timeout:
+        """Wie lange Stille normal ist, richtet sich nach der Arbeit: Lesen mit mindestens 40 Token je Sekunde, Schreiben mit 4 (gemessen sind 120 und 14).
+        Mit einer festen Grenze fiele ein hängender Server erst nach zehn Minuten auf."""
+        parts = [p for m in body["messages"] for p in (m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}])]
+        t = 90 + sum(len(p.get("text") or "") for p in parts) / 3 / 40 + 240 * sum("image_url" in p for p in parts) + (0 if body["stream"] else body["max_tokens"] / 4)
+        return httpx.Timeout(min(self.cfg.request_timeout_s, t), connect=5.0)
 
     def _generate(self, body: dict, on_token, background: bool = False) -> Completion:
         t0 = time.monotonic()
@@ -253,6 +266,33 @@ class LLMClient:
         data = self._post(body, background).json()
         choice = (data.get("choices") or [{}])[0]
         return self._completion((choice.get("message") or {}).get("content") or "", data, choice.get("finish_reason"), t0)
+
+    def _steady(self, run: Callable[[], Completion], on_token) -> Completion:
+        """Eine Anfrage ändert nichts, sie darf also wiederholt werden: Ein Neustart oder Ausrutscher des Modells kostet Zeit, nicht die Antwort."""
+        end, left = time.monotonic() + self.WAIT_S, 2
+        while True:
+            try:
+                return run()
+            except LLMUnavailable:
+                if self.last is None or not self._back(end):  # hat es noch nie geantwortet, läuft es wohl gar nicht: gleich sagen
+                    raise
+            except LLMHiccup:
+                left -= 1
+                if left < 0:
+                    raise
+                time.sleep(2)
+                self._back(end)
+            if on_token:
+                on_token(None)  # der halbe Text gilt nicht mehr
+
+    def _back(self, end: float) -> bool:
+        """Warten, bis das Modell wieder bereit ist."""
+        while True:
+            if self.health().get("ok"):
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(2)
 
     def _run_chat(self, body: dict, on_token) -> Completion:
         with self._count_lock:
@@ -340,23 +380,31 @@ class LLMClient:
 
     def _post(self, body: dict, background: bool = False) -> httpx.Response:
         try:
-            r = self._bg_http.post("/v1/chat/completions", json=body, extensions={"trace": self._trace}) if background \
-                else self._http.post("/v1/chat/completions", json=body)
+            wait = self._patience(body)
+            r = self._bg_http.post("/v1/chat/completions", json=body, timeout=wait, extensions={"trace": self._trace, "timeout": wait.as_dict()}) if background \
+                else self._http.post("/v1/chat/completions", json=body, timeout=wait)
         except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
             if background and self._waiting:
                 raise _Interrupted from exc
-            raise LLMError(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
+            raise LLMUnavailable(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
         except httpx.ConnectError as exc:
             raise LLMUnavailable(f"llama-server unter {self.cfg.base_url} nicht erreichbar") from exc
         except httpx.TimeoutException as exc:
-            raise LLMError("Zeitüberschreitung beim Sprachmodell") from exc
+            self.stalled += 1
+            raise LLMHiccup("Zeitüberschreitung beim Sprachmodell") from exc
         finally:
             if background:
                 with self._count_lock:
                     self._bg_stream = None
-        if r.status_code >= 400:
-            raise LLMError(f"llama-server Fehler {r.status_code}: {r.text[:300]}")
+        self._check(r.status_code, r.text)
         return r
+
+    @staticmethod
+    def _check(status: int, text: str) -> None:
+        if status == 503:
+            raise LLMUnavailable("Das Modell lädt noch")
+        if status >= 400:
+            raise (LLMHiccup if status >= 500 else LLMError)(f"llama-server Fehler {status}: {text[:300]}")
 
     def _completion(self, text: str, data: dict, finish: str | None, t0: float) -> Completion:
         usage = data.get("usage") or {}
@@ -374,9 +422,9 @@ class LLMClient:
         last: dict = {}
         finish = None
         try:
-            with self._http.stream("POST", "/v1/chat/completions", json=body) as r:
+            with self._http.stream("POST", "/v1/chat/completions", json=body, timeout=self._patience(body)) as r:
                 if r.status_code >= 400:
-                    raise LLMError(f"llama-server Fehler {r.status_code}: {r.read()[:300]!r}")
+                    self._check(r.status_code, r.read().decode(errors="replace"))
                 for line in r.iter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -398,7 +446,12 @@ class LLMClient:
         except httpx.ConnectError as exc:
             raise LLMUnavailable(f"llama-server unter {self.cfg.base_url} nicht erreichbar") from exc
         except httpx.TimeoutException as exc:
-            raise LLMError("Zeitüberschreitung beim Sprachmodell") from exc
+            self.stalled += 1
+            raise LLMHiccup("Zeitüberschreitung beim Sprachmodell") from exc
+        except httpx.TransportError as exc:
+            raise LLMUnavailable(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
+        if not finish and not last.get("timings"):  # mitten im Text zu Ende: Der Server ist weg, nicht fertig
+            raise LLMUnavailable("Verbindung zum Sprachmodell abgerissen")
         return self._completion("".join(parts), last, finish, t0)
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
@@ -407,8 +460,16 @@ class LLMClient:
         Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
         before = None
         for n in range(3):
-            d = self._json(messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}], schema, slot=slot,
-                           max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text)
+            ask = messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}]
+            for fresh in range(3):
+                try:
+                    d = self._json(ask, schema, slot=slot, max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text, fresh=bool(fresh))
+                    break
+                except LLMBadOutput as exc:
+                    if exc.partial or fresh == 2:  # zu lang hilft nur kürzer. Leeres oder Kauderwelsch ist ein Ausrutscher: einfach noch einmal, mit anderem Zufall
+                        raise
+                    if on_text:
+                        on_text(None)
             cut = _cut_texts(d)
             if not cut or cut == before:  # zweimal genau so geschrieben: dann ist es so gemeint
                 break
@@ -417,8 +478,8 @@ class LLMClient:
                 on_text(None)
         return d
 
-    def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text=None) -> dict:
-        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority,
+    def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text=None, fresh: bool = False) -> dict:
+        comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority, temperature=0.7 if fresh else None,
                          wait_s=wait_s, on_token=TextInside(on_text) if on_text else None)
         text = comp.text.strip()
         if text.startswith("```"):
@@ -428,6 +489,9 @@ class LLMClient:
         if comp.finish_reason == "length":
             raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", text)
         try:
-            return json.loads(text)
+            d = json.loads(text)
         except json.JSONDecodeError as exc:
             raise LLMBadOutput(f"kein gültiges JSON: {text[:120]}") from exc
+        if not isinstance(d, dict) or not d and schema.get("required", schema.get("oneOf")):
+            raise LLMBadOutput(f"kein Datensatz: {text[:120]}")
+        return d

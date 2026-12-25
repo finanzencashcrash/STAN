@@ -64,7 +64,7 @@ def test_a_message_during_work_reaches_the_running_job(e):
     go.set()
     until(lambda: e.wa.texts)
     assert e.wa.texts == ["Gemacht, mit blau."]
-    until(lambda: not e.app.channels.post.left())  # beide Nachrichten sind beantwortet
+    until(lambda: not e.app.channels.post.left() and not e.app.channels.post.waiting())  # beide Nachrichten sind beantwortet
 
 
 def test_stop_works_at_once_while_a_job_is_running(e):
@@ -81,7 +81,7 @@ def test_stop_works_at_once_while_a_job_is_running(e):
     until(lambda: e.app.stop.active())
     until(lambda: e.wa.texts)  # die Bestätigung wartet nicht auf die laufende Arbeit
     go.set()
-    until(lambda: not e.app.channels.post.left())
+    until(lambda: not e.app.channels.post.left() and not e.app.channels.post.waiting())
     assert not e.app.memory.facts()
 
 
@@ -95,17 +95,17 @@ def test_unanswered_message_is_taken_up_after_a_restart_without_repeating_what_i
     seen = []
     e.app.llm.steps = [lambda m: seen.append(m[-1]["content"]) or step("answer", text="Fertig.")]
     assert hub.resume() == 1
-    until(lambda: not hub.post.left())
+    until(lambda: not hub.post.left() and not hub.post.waiting())
     assert "Neustart unterbrochen" in seen[0] and 'nicht wiederholen: fact.add {"text": "Schon gemerkt"}' in seen[0] and "Fertig." in e.wa.texts[-1]
     assert any("a" in m["title"] for m in e.app.documents.list("owner"))  # der Anhang war mit gesichert
 
 
-def test_a_message_that_kills_stan_twice_is_not_tried_a_third_time(e):
+def test_a_message_that_keeps_killing_stan_is_given_up(e):
     hub = e.app.channels
     i = hub.post.put("whatsapp", {"channel": "whatsapp", "peer": ME, "text": "Gift", "reply_to": ME}, [])
-    hub.post.begin([i])
-    hub.post.begin([i])
-    assert restart(e).resume() == 0 and "zweimal abgebrochen" in e.wa.texts[-1] and not e.app.llm.calls
+    for _ in range(3):
+        hub.post.begin([i])
+    assert restart(e).resume() == 0 and "mehrmals abgestürzt" in e.wa.texts[-1] and not e.app.llm.calls
 
 
 # ---------------- Ausgang ----------------

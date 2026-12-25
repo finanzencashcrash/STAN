@@ -19,7 +19,7 @@ from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResul
 from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
 from ..services.reminders import RECUR, repeat_de
 from ..util import BERLIN, payload_hash
-from .google import GoogleError, build_times, fmt_when
+from .google import GoogleError, GoogleUncertain, build_times, fmt_when
 from .web import WebError
 
 
@@ -43,7 +43,7 @@ def _need(app, stage: str) -> None:
 def _call(fn, *a, **kw):
     try:
         return fn(*a, **kw)
-    except (httpx.TimeoutException, httpx.NetworkError) as exc:
+    except (httpx.TimeoutException, httpx.NetworkError, GoogleUncertain) as exc:
         raise ExternalUncertain(f"Verbindung zu Google unterbrochen: {exc}") from exc
     except GoogleError as exc:
         raise OperationError(str(exc)) from exc
@@ -85,6 +85,19 @@ def _draft(app, a, scope):
                      **({"cc": info["cc"]} if info.get("cc") else {}), "betreff": info["subject"], **({"anhänge": names} if names else {}),
                      **({"abgehängt": info["entfernt"]} if info.get("entfernt") else {})},
                     target_ref=f"gmail:draft:{info['handle']}")
+
+
+def _draft_there(app, a, scope, since):
+    if a.get("draft"):  # Ändern: zweimal dasselbe ist wie einmal
+        return None
+    for d in app.google.drafts(5)[0]:
+        if _same(d["body"], a["body"]) and (not a.get("to") or a["to"] in d["to"]):
+            return {"entwurf": d["handle"], "an": d["to"] or "(noch leer)", "betreff": d["subject"], **({"anhänge": d["attachments"]} if d["attachments"] else {})}
+    return None
+
+
+def _same(a: str, b: str) -> bool:
+    return " ".join(a.split()) == " ".join(b.split())
 
 
 def _draft_describe(app, a, scope):
@@ -437,7 +450,7 @@ def register(ex) -> None:
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
                        "reply_to": HANDLE, "draft": HANDLE,
                        "attachments": {"type": "array", "maxItems": 15, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
-        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe,
+        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there,
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
@@ -475,7 +488,7 @@ def register(ex) -> None:
         "repeat": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "repeat_until": DATE}
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
-                          _create, roles={"owner", "runtime", "system"}, approval=_event_approval, external=True,
+                          _create, roles={"owner", "runtime", "system"}, approval=_event_approval, external=True, repeatable=True,  # schaut selbst nach, ob er schon steht
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: v for k, v in ev.items()

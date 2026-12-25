@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { classify, extraText, OutboundCache, quotedOf, Relay, textOf, selfIdsOf, isSelfChat } from "./lib.mjs";
@@ -79,6 +82,21 @@ test("Relay hält Nachrichten in der Reihenfolge, bis STAN sie annimmt", async (
   await first;
   assert.deepEqual(got, ["a", "b"]);
   assert.equal(r.queue.length, 0);
+});
+
+test("Relay: Ein Neustart des Helfers verliert keine Nachricht, eine kaputte Datei hält nichts auf", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-"));
+  const before = new Relay(() => new Promise(() => {}), { dir }); // STAN nimmt nichts an, dann ist der Helfer weg
+  before.push({ id: 1 });
+  before.push({ id: 2 });
+  fs.writeFileSync(path.join(dir, "0-kaputt.json"), "{");
+  const got = [];
+  const after = new Relay(async (x) => (got.push(x.id), true), { dir });
+  await after.run();
+  await after.push({ id: 3 });
+  assert.deepEqual(got, [1, 2, 3]);
+  assert.deepEqual(fs.readdirSync(dir), ["0-kaputt.json.kaputt"]);
+  fs.rmSync(dir, { recursive: true });
 });
 
 test("Nachholen: was während der Pause kam, aber kein alter Verlauf", () => {

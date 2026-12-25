@@ -193,7 +193,8 @@ def register_reminders(ex) -> None:
                        "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
                        "recur": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
-        _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"]))
+        _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"],
+        applied=lambda app, a, s, since: app.reminders.since(s, a["text"], since)))
     ex.register(Operation("reminder.change", {
         "type": "object", "additionalProperties": False, "required": ["id"], "minProperties": 2,
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},

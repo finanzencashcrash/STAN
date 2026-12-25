@@ -108,7 +108,15 @@ class SimLLM(LLMClient):
                           "timings": {"cache_n": start, "prompt_ms": read_ms, "predicted_ms": write_ms}})
 
     def _say(self, body) -> str:
-        step = self.script.pop(0) if self.script else {"action": "answer", "text": "Alles klar.", "stand": "auskunft"}
+        if self.script:
+            step = self.script.pop(0)
+        else:  # auf eine Rückfrage zur fertigen Antwort: dieselbe noch einmal
+            try:
+                step = json.loads(body["messages"][-2]["content"])
+                step = step if step["action"] == "answer" else {}
+            except (ValueError, KeyError, TypeError, IndexError):
+                step = {}
+            step = step or {"action": "answer", "text": "Alles klar.", "stand": "auskunft"}
         step = step(body["messages"]) if callable(step) else step
         if "response_format" not in body:
             return step if isinstance(step, str) else step.get("text", "Alles klar.")

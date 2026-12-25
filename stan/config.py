@@ -256,6 +256,12 @@ class PCConfig:
 
 
 @dataclass
+class ExtensionsConfig:
+    """Fremde Programme und Dienste über MCP (stan/connectors/extensions.py). Eingetragen sind sie in erweiterungen.json."""
+    enabled: bool = True
+
+
+@dataclass
 class Config:
     root: Path
     config_path: Path
@@ -280,6 +286,7 @@ class Config:
     checks: ChecksConfig = field(default_factory=ChecksConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
     pc: PCConfig = field(default_factory=PCConfig)
+    extensions: ExtensionsConfig = field(default_factory=ExtensionsConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
@@ -338,6 +345,7 @@ def load_config(path: str | Path | None = None, root_override: str | Path | None
         checks=_merge(ChecksConfig, data.get("checks")),
         github=_merge(GitHubConfig, data.get("github")),
         pc=_merge(PCConfig, data.get("pc")),
+        extensions=_merge(ExtensionsConfig, data.get("extensions")),
     )
     cfg.secrets = _read_secrets(cfg.secrets_path)
     return cfg
@@ -474,6 +482,10 @@ pc:
   enabled: true
   ask: false               # true: vor jedem ändernden Befehl fragen
   private: []              # weitere Ordner, die STAN nie sehen soll, z. B. ["Dokumente/Tagebuch"]
+
+# Fremde Dienste und Programme anbinden (MCP); jedes neue erst nach deinem „ja“
+extensions:
+  enabled: true
 
 notify:
   ntfy_url: null           # z. B. https://ntfy.sh – Topic in secrets.env: STAN_NTFY_TOPIC

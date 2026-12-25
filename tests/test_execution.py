@@ -159,13 +159,13 @@ def test_old_unstructured_summary_is_migrated(app):
 
 
 # ---------------- Schleife und Budget ----------------
-def test_two_invalid_steps_stop_early(app):
-    app.llm.steps = [{"action": "set_reminder", "args": {}}, {"action": "set_reminder", "args": {"x": 1}}, REMIND]
+def test_three_invalid_steps_stop_early(app):
+    app.llm.steps = [{"action": "set_reminder", "args": {}}, {"action": "set_reminder", "args": {"x": 1}}, {"action": "set_reminder", "args": {}}, REMIND]
     app.llm.answers = ["Das hat nicht geklappt."]
     r = app.agent.handle(owner_conv(app), "Erinnere mich in einer Stunde an den Müll")
     assert [s for s in r.steps if s.get("invalid")] and not any(s.get("tool") for s in r.steps)
     assert "set_reminder" in r.steps[0]["invalid"]  # verständliche Meldung statt „not valid under any“
-    assert sum(1 for c in app.llm.calls if c[0] == "json") == 2
+    assert sum(1 for c in app.llm.calls if c[0] == "json") == 3
 
 
 def test_fit_messages_shrinks_old_tool_results():

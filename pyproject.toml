@@ -20,6 +20,8 @@ dependencies = [
   "lxml>=5",
   "pymupdf>=1.24",
   "numpy>=1.26",
+  "mcp>=2.0,<3",
+  "uv>=0.5",
 ]
 
 [project.optional-dependencies]

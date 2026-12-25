@@ -86,11 +86,15 @@ def cmd_serve(args) -> int:
         app.channels.register("whatsapp", WhatsAppChannel(app))
     app.warm_done = False
     app.selfcheck.watch_logs()
+    app.live = True
     worker = Worker(app)
     worker.start()
     if n := app.channels.resume():
         logging.info("%s unbeantwortete Nachricht(en) von vor dem Neustart wieder aufgenommen", n)
     import threading
+    from .services import heal
+    ending = threading.Event()
+    threading.Thread(target=heal.guard, args=(app, ending), name="stan-waechter", daemon=True).start()
     from .llm import warm
     threading.Thread(target=warm.startup, args=(app,), name="stan-warmup", daemon=True).start()
     api = create_app(app, worker)
@@ -102,7 +106,10 @@ def cmd_serve(args) -> int:
     try:
         uvicorn.run(api, host=host, port=args.port or app.cfg.web.port, log_level="warning")
     finally:
+        ending.set()
         worker.stop()
+        for name in list(app.extensions.links):
+            app.extensions.stop(name)
         warm.save_all(app, wait_s=30)
     return 0
 
@@ -146,6 +153,32 @@ def cmd_kairos(args) -> int:
     print(f"Kairos: {'an' if app.cfg.kairos.enabled else 'aus'} · Tailscale-IP: {app.cfg.kairos.host or tailscale_ip() or 'nicht gefunden'}"
           f" · Token: {'✓' if token(app) else '✗'}")
     print("Letzter Stand: " + ("keiner" if age is None else f"vor {age:.1f} h") + f" · Warteschlange: {app.kairos.store.queued_count()}")
+    return 0
+
+
+def cmd_extension(args) -> int:
+    """Angebundene Programme (MCP): was eingetragen ist, und Zugänge, die nicht in den Chat gehören."""
+    import re
+    app = _app(args)
+    ext = app.extensions
+    if args.action == "schluessel":
+        if not args.name or not re.fullmatch(r"[A-Z][A-Z0-9_]{2,60}", args.name):
+            print("Aufruf: stan erweiterung schluessel NAME (den Namen nennt dir STAN)")
+            return 1
+        import getpass
+        value = getpass.getpass(f"{args.name} (Eingabe bleibt unsichtbar): ").strip()
+        if not value or "\n" in value:
+            print("Nichts gespeichert.")
+            return 1
+        sec = app.cfg.secrets_path
+        lines = [ln for ln in (sec.read_text(encoding="utf-8").splitlines() if sec.exists() else []) if not ln.startswith(f"{args.name}=")]
+        sec.write_text("\n".join([*lines, f"{args.name}={value}"]) + "\n", encoding="utf-8")
+        os.chmod(sec, 0o600)
+        print("Gespeichert. Sag STAN, dass er es noch einmal versuchen soll.")
+        return 0
+    entries = ext.entries()
+    print("\n".join(f"{n}: {e.get('zweck') or e.get('url') or ' '.join([e.get('command', ''), *e.get('args', [])])}" + (f"  (fehlt: {', '.join(m)})" if (m := ext.missing(e)) else "")
+                    + ("  (ohne Rückfrage)" if e.get("frei") else "") for n, e in entries.items()) or "Noch nichts angebunden. Sag STAN im Chat, welchen Dienst er nutzen soll.")
     return 0
 
 
@@ -411,6 +444,11 @@ def cmd_identity(args) -> int:
     return 0
 
 
+def _node_path() -> str:
+    from .connectors.extensions import node_path
+    return node_path()
+
+
 def cmd_doctor(args) -> int:
     import shutil
     app = _app(args)
@@ -435,6 +473,9 @@ def cmd_doctor(args) -> int:
     print(f"Google (Gmail/Kalender): {'aus' if not g.enabled else ('✓ verbunden, Stufe ' + g.stage) if app.google.connected() else '✗ nicht angemeldet (stan google login)'}")
     o = app.cfg.online
     print(f"Websuche: {o.searxng_url or 'aus'} · Wetter: {o.weather_place or 'aus'} · Newsfeeds: {len(o.news_feeds)}")
+    from .connectors import browser
+    node = shutil.which("node", path=_node_path())
+    print(f"Webseiten bedienen: {'✓' if node and browser.find() else '– Node 20 fehlt' if not node else '✓ (Browser wird beim ersten Mal geladen)'} · Erweiterungen: {', '.join(app.extensions.entries()) or 'keine'}")
     v = app.cfg.voice
     print(f"Sprachnachrichten: Transkription {'✓' if app.voice.can_transcribe() else '– aus/fehlt (pip install stan[stt])'}"
           f" · Sprachantwort {'✓' if app.voice.can_speak() else 'aus' if not v.reply_with_voice else '✗ Piper/Modell/ffmpeg fehlt'}")
@@ -538,11 +579,37 @@ def cmd_bench(args) -> int:
             results[f"{name}_{kind}"] = {"median_s": statistics.median(secs), "max_s": max(secs)}
         results[name + "_runs"] = runs
     print("\nRichtwerte (9700X, MoE ~3B aktiv): Einlesen 100–250 t/s, Schreiben 20–35 t/s, warm > 80 % Cache.")
-    print("Viel weniger Cache bei „warm“: Slots/--cache-reuse prüfen. Langsames Schreiben: RAM-Takt (EXPO) prüfen.")
+    print("Langsamer? `stan tune` misst die schnellste Einstellung für diesen PC aus. Hilft das nicht: RAM-Takt (EXPO) im BIOS prüfen.")
     out = app.layout.root / "implementation" / "reports" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"model": app.cfg.llm.model_id, "llm": h, "results": results}, ensure_ascii=False, indent=2))
     print(f"Bericht: {out}")
+    return 0
+
+
+def cmd_tune(args) -> int:
+    """Schnellste Einstellung des Modellservers auf diesem PC ausmessen und übernehmen."""
+    import signal
+
+    from .config import load_config
+    from .services import tune
+
+    def leave(*_):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # Fenster zu heißt aufhören, aber aufgeräumt: Das Modell muss wieder an
+        signal.signal(sig, leave)
+    cfg = load_config(args.config, args.root)
+    print("Ich probiere verschiedene Einstellungen aus. Das dauert etwa 10 bis 20 Minuten, abbrechen geht mit Strg+C.")
+    try:
+        r = tune.tune(cfg, keep=not args.nur_messen)
+    except KeyboardInterrupt:
+        print("\nAbgebrochen, nichts verändert. Das Modell läuft wieder an.")
+        return 1
+    except (RuntimeError, OSError) as exc:
+        print(exc)
+        return 1
+    tune.save(cfg, r)
+    print("\n" + tune.report(r))
     return 0
 
 
@@ -612,6 +679,13 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("kairos", help="Kairos-Verbindung: token | status")
     s.add_argument("action", choices=["token", "status"], nargs="?", default="status")
     s.set_defaults(fn=cmd_kairos)
+    s = sub.add_parser("tune", help="Ausmessen, mit welchen Einstellungen das Modell auf diesem PC am schnellsten ist, und sie übernehmen")
+    s.add_argument("--nur-messen", action="store_true", help="nichts ändern")
+    s.set_defaults(fn=cmd_tune)
+    s = sub.add_parser("erweiterung", help="Angebundene Programme: liste | schluessel NAME")
+    s.add_argument("action", choices=["liste", "schluessel"], nargs="?", default="liste")
+    s.add_argument("name", nargs="?")
+    s.set_defaults(fn=cmd_extension)
     s = sub.add_parser("backup", help="Backup: check | run | restore-test ZIEL")
     s.add_argument("action", choices=["check", "run", "restore-test"])
     s.add_argument("target", nargs="?")

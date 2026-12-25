@@ -14,7 +14,7 @@ den Betrieb beschreibt [`docs/BETRIEB.md`](docs/BETRIEB.md).
 
 | Problem mit OpenClaw | Was STAN anders macht |
 |---|---|
-| Minutenlanges „Kontext laden“ vor jeder Antwort | llama.cpp mit **festem Cache-Slot pro Gespräch** und `cache_prompt`. Der Systemprompt ist statisch und kommt immer zuerst, alles Wechselnde steht in der letzten Nachricht. Bis dahin ist der Präfix schon berechnet, pro Antwort kommen nur die neuen Token dazu. |
+| Minutenlanges „Kontext laden“ vor jeder Antwort | llama.cpp mit **festem Cache-Slot pro Gespräch** und `cache_prompt`. Das Gespräch wächst nur hinten, nichts davor ändert sich je. Pro Nachricht liest das Modell nur, was wirklich neu ist, und seine eigene Antwort schon in der Pause. |
 | Riesige Prompts (alle Tools, alle Skills, ganze Dateien) | Eine feste, kurze Werkzeugliste, die immer gleich bleibt und deshalb schon berechnet ist. Das Modell entscheidet selbst, was es braucht; Stichwörter lösen nichts aus. Verlauf und Tool-Ergebnisse haben feste Token-Budgets, ältere Teile werden zusammengefasst. |
 | Endlosschleifen und Abbrüche an „dummen Limits“ | Jeder Schritt ist **grammatikbeschränktes JSON** (`response_format: json_schema`) und wird zusätzlich validiert. Wiederholte Tool-Aufrufe werden erkannt. Nach `max_steps` oder dem Zeitbudget wird eine Antwort erzwungen, statt abzubrechen. Thinking ist aus. |
 | Excel und Notenübersicht vermischt, Noten nicht gefunden | Jedes Dokument bekommt eine **kurze ID** (D1, D2 …), jede Tabelle eine eigene Datenbanktabelle (T1, T2 …). Ein **Working Set** pro Gespräch legt fest, über welche Dokumente gerade gesprochen wird: zuletzt hochgeladen > ausdrücklich genannt > Name/Alias passt. Tools nehmen nur echte IDs an (Enums im Schema). Zahlen aus Tabellen kommen per SQL, nicht aus dem Gedächtnis des Modells. Neue Versionen ersetzen alte sichtbar (`supersedes`). |
@@ -76,8 +76,11 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 - **Bewerbungen und Verträge:** Bewerbungsstand aus Mails, Abos und feste Kosten aus Kontoauszügen, Erinnerung vor Kündigungsfristen.
 - **Lernen:** Lernkarten aus deinen Skripten, jede mit Fundstelle. Antworten mit unbelegten Zahlen werden verworfen. Geführte Abfrage per WhatsApp: STAN fragt, bewertet deine Antwort und zeigt die Musterlösung. Wiederholungen nach festem Plan (wie Karteikarten-Apps), Export als TSV.
 - **Online:** Websuche über selbst gehostetes SearXNG (persönliche Begriffe nur auf deinen direkten Auftrag oder mit Freigabe), Webseiten lesen (keine Zugriffe ins lokale Netz), News-Feeds mit Stichwortfilter, Wetter über Open-Meteo (nur Stadtgenauigkeit).
+- **Browser:** bedient Webseiten wie ein Mensch (suchen, filtern, Formulare, Hoch- und Herunterladen), mit leerem eigenem Profil. Persönliches schickt er nur nach deinem „ja“ ab.
+- **Erweiterungen (MCP):** bindet auf Zuruf fertige Programme an (Notion, Spotify, Home Assistant und tausende mehr), abgeschottet und in fester Fassung.
+- **Zuverlässig:** Nachrichten und Antworten liegen auf der Platte, bis sie erledigt sind. Hänger, Abstürze und Ausfälle von Modell, WhatsApp oder Google fängt STAN selbst ab, ohne etwas zu verlieren oder doppelt zu tun.
 - **Dateien erstellen:** Briefe, Berichte und Tabellen als PDF, Word, Excel oder CSV, direkt in den Chat oder als Mail-Anhang.
-- **Skills lernen:** Anleitungen (`SKILL.md`) aus GitHub übernehmen oder selbst schreiben, nach deinem „ja“ dauerhaft nutzbar. Fremder Code wird nie ausgeführt.
+- **Skills lernen:** Anleitungen (`SKILL.md`) aus GitHub übernehmen oder selbst schreiben, nach deinem „ja“ dauerhaft nutzbar. Mitgelieferte Programme führt er dabei nie aus.
 - **Assistenz im Chat:** Erinnerungen mit Wiederholung („werktags um 7:30 …“), Wochenplan sonntags und per `/woche`, Suche im gesamten Chatverlauf, Hintergrundrecherche mit Quellenbericht als Dokument, schnelle Folgenachrichten werden zusammengefasst, Zitat-Antworten verstehen den Bezug („ok“ auf eine Freigabe genügt), Zwischenmeldung bei langen Antworten.
 - **Sprache und Bilder (optional, lokal):** Sprachnachrichten werden transkribiert und wie Text behandelt, Antwort auf Wunsch als Sprachnachricht (Piper). Fotos beschreibt ein zweiter llama-server mit Vision-Modell.
 - **Handy-Push:** ntfy mit neutralem Text auf dem Sperrbildschirm („Freigabe erforderlich“, „Termin in Kürze“). Inhalte gibt es nur in WhatsApp oder der Web-UI.
@@ -87,7 +90,7 @@ Ansprache: STAN heißt fest STAN. „Stan, …“ oder „Hey Stan“ am Anfang 
 
 ## Bewusst nicht drin
 
-GPU-Pfade, Graph-Datenbank (P7), Skill-Inkubator/MCP (E09), NAS-/Geräte-Sync (E10, es gibt nur den lokalen Inbox-Ordner), Wakeword/Live-Sprachsteuerung, Paketverfolgung und automatischer Trading-Log-Import sind nicht gebaut oder stehen auf `proposed`. Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Browser-Automation, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
+GPU-Pfade, Graph-Datenbank (P7), NAS-/Geräte-Sync (E10, es gibt nur den lokalen Inbox-Ordner), Wakeword/Live-Sprachsteuerung, Paketverfolgung und automatischer Trading-Log-Import sind nicht gebaut oder stehen auf `proposed`. Ebenso nicht: Handy-Apps als ferngesteuerte Geräte, eine gemeinsame Zeichenfläche und Anstöße von außen über das Internet (Webhooks). Die meisten OpenClaw-Bausteine (Plugin-Marktplatz, Multi-Agenten, Cloud-Provider) sind entfernt. Sie haben die Prompts aufgebläht und waren die Quelle der Hänger.
 
 ## Entwicklung
 

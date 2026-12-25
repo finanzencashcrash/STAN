@@ -255,8 +255,8 @@ class Checks:
 
 # ---------------- Ausführung ----------------
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
-           "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell", "vertraege"}
-WEB = {"web_search", "web_open", "job_search"}
+           "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell", "vertraege", "erweiterung"}
+WEB = {"web_search", "web_open", "job_search", "browser"}
 LIMITS = {"mail_draft": 10, "set_reminder": 10, "kairos_capture": 10, "calendar_add": 10, "calendar_change": 10, "calendar_delete": 5, "remove_document": 5}  # je Lauf; ein Lauf wiederholt sich, ein Auftrag nicht
 
 REPORT = """- "report": Erst, wenn alles aus dem Auftrag getan ist. relevant=true nur, wenn es etwas gibt, das {owner} wissen oder tun sollte.

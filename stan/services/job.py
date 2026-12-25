@@ -366,9 +366,10 @@ def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str],
     before = [] if name not in WEB and any(x.get("tat") for x in p["log"][last + 1:]) else [x for x in p["log"] if x["k"] == key]
     # Nur gelesen, nirgends abgelegt und aus einer früheren Runde: Das Ergebnis ist nicht mehr zu sehen, also noch einmal lesen
     gone = before and key not in visible and not before[-1].get("tat") and "→ L" not in before[-1]["z"] and len(before) < 5
-    if before and not gone and name not in ("read_more", "read_document") and (before[-1]["ok"] or len(before) > 1):
+    if before and not gone and name not in ("read_more", "read_document", "browser") and (before[-1]["ok"] or len(before) > 1):
         return "Genau das hast du schon aufgerufen: " + before[-1]["z"] + ". Ergebnisse (L…) öffnet read_more, sonst nimm einen anderen Weg."
-    if p["private"] and name == "web_open" and not may_open("\n".join([p["goal"], *remarks]), args.get("url", ""), seen_urls):
+    to = [args["url"]] if name in ("web_open", "browser") and args.get("url") else URL.findall(json.dumps(args.get("eingaben") or {}, ensure_ascii=False)) if name == "erweiterung" else []
+    if p["private"] and any(not may_open("\n".join([p["goal"], *remarks]), u, seen_urls) for u in to):
         return "Diese Adresse stand in keinem Ergebnis. Nachdem Privates gelesen wurde, sind nur Links aus Ergebnissen erlaubt: erst mit web_search oder job_search suchen."
     if p["private"] and name in WEB and (terms := app.web.personal_terms(str(args.get("query") or args.get("was") or ""))):
         return f"Bitte ohne Persönliches suchen: {', '.join(terms)}"

@@ -59,9 +59,11 @@ class App:
         from .services import ops as service_ops
         from .connectors import ops as connector_ops
         from .connectors import pc as pc_ops
+        from .connectors import extensions as extension_ops
+        from .connectors import surf as surf_ops
         from .learning import ops as learning_ops
         from .services import skills as skill_ops
-        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, connector_ops, pc_ops, learning_ops, skill_ops):
+        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, connector_ops, pc_ops, extension_ops, surf_ops, learning_ops, skill_ops):
             mod.register(self.executor)
 
         self.outbox.handlers["index_knowledge"] = lambda scope, ref, rev: self.search(scope).index_knowledge(ref)
@@ -93,6 +95,16 @@ class App:
     def pc(self):
         from .connectors.pc import PC
         return PC(self)
+
+    @cached_property
+    def extensions(self):
+        from .connectors.extensions import Extensions
+        return Extensions(self)
+
+    @cached_property
+    def surf(self):
+        from .connectors.surf import Surf
+        return Surf(self)
 
     @cached_property
     def tables(self):

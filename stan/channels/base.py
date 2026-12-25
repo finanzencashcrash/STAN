@@ -12,12 +12,14 @@ import logging
 import queue
 import random
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cached_property
 
+from ..llm.client import LLMError, LLMUnavailable
 from ..util import phone
 
 log = logging.getLogger("stan.channels")
@@ -69,7 +71,7 @@ def belongs(a: Inbound, b: Inbound) -> bool:
 AT_ONCE = re.compile(r"^\s*[/!](stop|weiter|status|hilfe|help|freigaben|erinnerungen|aufgaben|docs|dokumente)\b", re.I)
 # gilt einer Freigabefrage, nicht der laufenden Arbeit
 YES_NO = re.compile(r"^\s*((ja|jo|ok|okay|nein|nee|passt)\b[\s.!]*$|(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$)", re.I)
-READY_WAIT_S = 900
+MAX_CRASHES = 3
 
 
 @dataclass
@@ -79,6 +81,10 @@ class Item:
     reply: object
     ids: list[int] = field(default_factory=list)
     note: str = ""
+    said: list[str] = field(default_factory=list)  # was währenddessen dazukam: gehört bei einem neuen Anlauf dazu
+    begun: bool = False
+    fails: int = 0
+    told: bool = False     # dass das Modell gerade fehlt, sagt STAN einmal
 
 
 class ChannelHub:
@@ -132,16 +138,6 @@ class ChannelHub:
                 return pid, "shared"
         return None
 
-    def dedupe(self, msg: Inbound) -> bool:
-        if not msg.message_id:
-            return False
-        key = f"msg:{msg.channel}:{msg.message_id}"
-        with self.app.db.tx() as c:
-            if c.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone():
-                return True
-            c.execute("INSERT INTO meta(key, value) VALUES (?, '1')", (key,))
-        return False
-
     # ---------------- Wohin mit Meldungen ----------------
     def _owner_wrote(self, msg: Inbound, ident: tuple[str, str]) -> None:
         """Den Chat merken, aus dem der Owner schreibt: Dort kommen Antworten nachweislich an, also gehen auch Berichte und Erinnerungen dorthin.
@@ -187,10 +183,14 @@ class ChannelHub:
         if ident is None:
             log.info("ignoriere Nachricht von nicht autorisiertem Absender auf %s", msg.channel)
             return False
-        if self.dedupe(msg):
+        key = msg.message_id and f"msg:{msg.channel}:{msg.message_id}"
+        if key and self.app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):  # von vor dem Umzug in den Briefkasten
+            return False
+        i = self.post.put(msg.channel, {k: v for k, v in asdict(msg).items() if k != "attachments"}, msg.attachments, key)
+        if i is None:
             return False
         self._owner_wrote(msg, ident)
-        item = Item(msg, ident, reply_fn, [self.post.put(msg.channel, {k: v for k, v in asdict(msg).items() if k != "attachments"}, msg.attachments)])
+        item = Item(msg, ident, reply_fn, [i])
         key = f"{msg.channel}:{msg.group_id or msg.peer}"
         if ident[1] == "owner" and key in self._busy and not msg.attachments and AT_ONCE.match(msg.text):
             threading.Thread(target=self._process, args=(key, item), daemon=True, name="command").start()
@@ -217,15 +217,32 @@ class ChannelHub:
                 self.post.done([r["id"]])
                 continue
             reply = ch.replier(msg.reply_to or msg.peer)
-            if r["versuche"] >= 2:  # dieselbe Nachricht hat STAN zweimal mitgerissen: nicht ein drittes Mal
-                self.post.done([r["id"]])
-                self._answer(msg, reply, f"Bei deiner Nachricht „{msg.text[:200] or 'Datei'}“ bin ich zweimal abgebrochen. Schick sie mir bitte noch einmal, am besten in kleineren Teilen.")
+            if (said := self._already_answered(msg, ident, r)) is not None:  # fertig, aber der Absturz kam vor dem Abschicken
+                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer) if said else None, text=said)
+                continue
+            if r["versuche"] >= MAX_CRASHES:  # dieselbe Nachricht hat STAN mehrmals mitgerissen: nicht noch einmal
+                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer), text=f"Bei deiner Nachricht „{msg.text[:200] or 'Datei'}“ bin ich mehrmals abgestürzt. Schick sie mir bitte noch einmal, am besten in kleineren Teilen.")
                 continue
             self._enqueue(f"{msg.channel}:{msg.group_id or msg.peer}", Item(msg, ident, reply, [r["id"]], self._interrupted(r["angefangen"])))
             n += 1
+        try:
+            self.flush()
+        except Exception as exc:
+            log.warning("Zustellung später: %s", exc)
         return n
 
-    def _interrupted(self, since: float | None) -> str:
+    def _already_answered(self, msg: Inbound, ident: tuple[str, str], row: dict) -> str | None:
+        """Steht die Antwort auf diese Nachricht schon im Verlauf? „“ = ja, zusammen mit einer anderen Nachricht, die sie mitnimmt."""
+        from ..util import iso
+        conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, *ident)
+        hist, since = self.app.sessions.history(conv.conv_id, 40), iso(datetime.fromtimestamp(row["ts"], timezone.utc))
+        for h, nxt in zip(hist, hist[1:]):
+            ids = h["meta"].get("post") or []
+            if row["id"] in ids and h["ts"] >= since and nxt["role"] == "assistant":
+                return nxt["content"] if row["id"] == ids[0] else ""
+        return None
+
+    def _interrupted(self, since: float | None, why: str = "wurde STAN durch einen Neustart unterbrochen") -> str:
         if not since:
             return ""
         from ..util import clip, iso
@@ -233,7 +250,7 @@ class ChannelHub:
                                  "(SELECT 1 FROM audit_events a WHERE a.execution_id=x.execution_id AND a.actor_role!='system') ORDER BY created_at",
                                  (iso(datetime.fromtimestamp(since, timezone.utc)),))
         done = "; ".join(f"{r['operation']} {clip(r['args_json'] or '', 160)}" + (" (lief gerade, Ergebnis unklar)" if r["state"] != "committed" else "") for r in rows[-25:])
-        return ("Bei dieser Nachricht wurde STAN durch einen Neustart unterbrochen und fängt noch einmal an. "
+        return (f"Bei dieser Nachricht {why} und fängt noch einmal an. "
                 + (f"Seitdem schon ausgeführt, nicht wiederholen: {done}" if done else "Ausgeführt war noch nichts."))
 
     def _drain(self, key: str, q: queue.Queue) -> None:
@@ -256,6 +273,11 @@ class ChannelHub:
             self._busy.add(key)
             try:
                 self._process(key, item, q)
+            except Exception:  # etwa Platte voll: Dieser Faden muss weiterleben, sonst antwortet STAN hier nie wieder
+                log.exception("Nachricht bleibt im Briefkasten")
+                item.fails += 1
+                time.sleep(min(300, 5 * 2 ** item.fails))
+                _put_back(q, item)
             finally:
                 self._busy.discard(key)
 
@@ -287,22 +309,54 @@ class ChannelHub:
                 text = f"{text}\n{spoken}".strip()
             item.ids += nxt.ids
             out.append(f"(auf „{m.quoted[:300]}“) {text}" if m.quoted else text)
+            item.said.append(out[-1])
         return out
 
-    def _model_ready(self, msg: Inbound, reply_fn) -> None:
-        """Nach dem Einschalten lädt das Modell noch: kurz Bescheid sagen und dann antworten, statt mit einem Fehler abzuweisen."""
+    def _model_ready(self, item: Item) -> None:
+        """Lädt das Modell noch oder ist es ausgefallen: einmal Bescheid sagen und warten, statt mit einem Fehler abzuweisen. Die Nachricht liegt so lange
+        im Briefkasten, auch über einen Neustart hinweg."""
+        msg = item.msg
         if msg.channel != "whatsapp" or msg.text.lstrip().startswith(("/", "!")) or self.app.llm.health().get("ok"):
             return
-        self._answer(msg, reply_fn, "Das Sprachmodell startet noch. Ich antworte, sobald es bereit ist.")
-        end = time.monotonic() + READY_WAIT_S
-        while time.monotonic() < end and not self.app.stop.active():
+        if not item.told:
+            item.told = True
+            self._answer(msg, item.reply, "Das Sprachmodell startet noch. Ich antworte, sobald es bereit ist.")
+        while not self.app.stop.active():
             time.sleep(3)
             if self.app.llm.health().get("ok"):
                 return
 
+    TRIES = 3
+
+    def _ask(self, key: str, item: Item, q: queue.Queue | None, text: str, attachments: list, heard: list[str], spoken: bool):
+        """Die Antwort holen. Fällt das Modell mittendrin aus oder geht im Programm etwas schief, fängt STAN von selbst noch einmal an und weiß,
+        was schon ausgeführt ist: Der Owner soll nichts zweimal schreiben müssen."""
+        msg, note, n = item.msg, item.note, 0
+        while True:
+            self._model_ready(item)
+            if item.said:
+                text, item.said = "\n".join([text, *item.said]).strip(), []
+            since, patient = time.time(), msg.channel == "whatsapp" and n < self.TRIES
+            try:
+                with self.turn(key):
+                    conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, *item.ident)
+                    return self.app.agent.handle(conv, text, attachments, quoted=msg.quoted, note=note, spoken=spoken, ids=item.ids, patient=patient,
+                                                 incoming=lambda: self._listen(q, item, heard))
+            except LLMUnavailable:
+                why = "fiel das Sprachmodell kurz aus. STAN wartet, bis es wieder da ist,"
+            except Exception as exc:
+                stuck = isinstance(exc, (sqlite3.OperationalError, OSError))  # Platte voll oder Datenbank belegt: vergeht oft, aber nicht in Sekunden
+                n += 0.2 if stuck else 1
+                if not patient:
+                    raise
+                log.warning("Neuer Anlauf für diese Nachricht: %s: %s", type(exc).__name__, exc, exc_info=not isinstance(exc, LLMError))
+                why = "ging beim ersten Mal im Programm etwas schief. STAN hat sie noch"
+                time.sleep(20 if stuck else 2 * n)
+            note = "\n".join(x for x in (item.note, self._interrupted(since, why)) if x)
+
     def _process(self, key: str, item: Item, q: queue.Queue | None = None) -> None:
         msg, reply_fn = item.msg, item.reply
-        scope, role = item.ident
+        role, to = item.ident[1], (msg.channel, msg.reply_to or msg.peer)
         ch = self.get(msg.channel)
         started = time.monotonic()
         timer = None
@@ -311,48 +365,56 @@ class ChannelHub:
             timer = threading.Timer(after, lambda: ch.progress(msg.reply_to, random.choice(PROGRESS)))
             timer.daemon = True
             timer.start()
-        self.post.begin(item.ids)
+        if not item.begun:
+            self.post.begin(item.ids)
+            item.begun = True
         try:
             text, attachments, heard, spoken = msg.text, msg.attachments, [], False
+            if msg.problem and not text.strip() and not attachments:
+                return self._finish(item, reply_fn, msg.problem)
             if msg.problem:
                 self._answer(msg, reply_fn, msg.problem)
-                if not text.strip() and not attachments:
-                    return
             if msg.voice and attachments:
                 said, problem = self._transcribe(attachments[0])
                 if problem:
-                    self._answer(msg, reply_fn, problem)
-                    return
+                    return self._finish(item, reply_fn, problem)
                 text, attachments, spoken = (f"{text}\n{said}".strip() if text else said), [], True
                 heard.append(text)
             if q is None:  # Befehl neben der laufenden Arbeit
-                conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, scope, role)
-                self._answer(msg, reply_fn, self.app.agent.handle(conv, text).text)
-                return
-            self._model_ready(msg, reply_fn)
-            with self.turn(key):
-                conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, scope, role)
-                reply = self.app.agent.handle(conv, text, attachments, quoted=msg.quoted, note=item.note, spoken=spoken,
-                                              incoming=lambda: self._listen(q, item, heard))
+                conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, *item.ident)
+                return self._finish(item, reply_fn, self.app.agent.handle(conv, text).text)
+            try:
+                reply = self._ask(key, item, q, text, attachments, heard, spoken)
+            except Exception as exc:
+                log.exception("Verarbeitung fehlgeschlagen")
+                return self._finish(item, reply_fn, f"Interner Fehler ({type(exc).__name__}). Details stehen im Log.")
             if timer:
                 timer.cancel()
-            self._answer(msg, reply_fn, "".join(f"Verstanden: „{h}“\n\n" for h in heard) + reply.text)
-            self._send_files(msg.channel, msg.reply_to or msg.peer, reply.files)
+            self._finish(item, reply_fn, "".join(f"Verstanden: „{h}“\n\n" for h in heard) + reply.text, reply.files)
             n = self.app.cfg.notify  # für eigene Nachrichten (Chat mit dir selbst) meldet WhatsApp am Handy nichts
             if role == "owner" and msg.channel == "whatsapp" and n.answers and not getattr(reply, "handed_over", False) and time.monotonic() - started >= n.answers_after_s:
                 self.app.push.send("STAN: Fertig", "Die Antwort steht in WhatsApp.")
             if spoken and hasattr(ch, "send_voice") and self.app.voice.can_speak():
                 try:
-                    ch.send_voice(msg.reply_to or msg.peer, self.app.voice.synthesize(reply.text))
+                    ch.send_voice(to[1], self.app.voice.synthesize(reply.text))
                 except Exception as exc:
                     log.warning("Sprachantwort fehlgeschlagen: %s", exc)
-        except Exception as exc:
-            log.exception("Verarbeitung fehlgeschlagen")
-            self._answer(msg, reply_fn, f"Interner Fehler ({type(exc).__name__}). Details stehen im Log.")
         finally:
-            self.post.done(item.ids)
             if timer:
                 timer.cancel()
+
+    def _finish(self, item: Item, reply_fn, text: str, files=None) -> None:
+        """Nachricht erledigt und Antwort im Ausgang, beides in einem Zug. Zugestellt wird sofort, wenn es geht."""
+        msg = item.msg
+        if not hasattr(self.get(msg.channel), "replier"):
+            self._answer(msg, reply_fn, text)
+            return self.post.done(item.ids)
+        to = (msg.channel, msg.reply_to or msg.peer)
+        self.post.done(item.ids, to=to, text=text, files=files if files and hasattr(self.get(msg.channel), "send_media") else ())
+        try:
+            self.flush(*to, force=True)
+        except Exception as exc:  # liegt im Ausgang, der nächste Durchlauf stellt sie zu
+            log.warning("Zustellung später: %s", exc)
 
     # ---------------- Ausgang ----------------
     def _answer(self, msg: Inbound, reply_fn, text: str) -> None:

@@ -393,7 +393,9 @@ def register(ex) -> None:
         "properties": {"date": DATE, "type": STR, "domain": STR, "description": STR, "outcome": {"type": "string"},
                        "lessons": {"type": "string"}, "connections": {"type": "array", "items": {"type": "string"}},
                        "source_refs": {"type": "array", "items": SOURCE_REF}}},
-        _event_append, roles=allr, side_effects=["events/<year>.yaml append"]))
+        _event_append, roles=allr, side_effects=["events/<year>.yaml append"],
+        applied=lambda app, a, s, since: next(({"event_id": x["event_id"]} for x in (read_yaml(app.memory.events_file(s, int(a["date"][:4])), {}) or {}).get("events") or []
+                                               if x["description"] == a["description"] and str(x["date"]) == a["date"] and x["type"] == a["type"]), None)))
     ex.register(Operation("event.amend", {
         "type": "object", "required": ["event_id", "changes"], "additionalProperties": False,
         "properties": {"event_id": STR, "changes": {"type": "object", "minProperties": 1}}},
@@ -432,7 +434,8 @@ def register(ex) -> None:
         "type": "object", "required": ["section", "text"], "additionalProperties": False,
         "properties": {"section": {"enum": ["Fokus", "Aufgaben", "Deadlines", "Notizen"]}, "text": STR,
                        "due": {"type": ["string", "null"]}}},
-        _active_add, roles={"owner", "runtime"}, side_effects=["active_context.md append"]))
+        _active_add, roles={"owner", "runtime"}, side_effects=["active_context.md append"],
+        applied=lambda app, a, s, since: (a["section"], a["text"].strip() + (f" (bis {a['due']})" if a.get("due") else "")) in app.memory.open_items() and {"ok": True}))
     ex.register(Operation("active.change", {
         "type": "object", "required": ["match", "action"], "additionalProperties": False,
         "properties": {"match": {"type": "string", "minLength": 3}, "action": {"enum": ["done", "change"]}, "new": STR}},
@@ -441,7 +444,7 @@ def register(ex) -> None:
         "type": "object", "required": ["text"], "additionalProperties": False,
         "properties": {"text": {"type": "string", "minLength": 3, "maxLength": 400},
                        "replace": {"type": "string", "pattern": r"^N\d+$"}}},
-        _fact_add, roles={"owner", "runtime"}, approval=below(OWN),
+        _fact_add, roles={"owner", "runtime"}, approval=below(OWN), repeatable=True,  # was schon dasteht, kommt kein zweites Mal dazu
         describe=lambda app, a, s: (f"Dauerhaft merken: {a['text'][:80]}", a["text"]), side_effects=["memory/merkliste.md"]))
     ex.register(Operation("fact.remove", {
         "type": "object", "required": ["id"], "additionalProperties": False,

@@ -1,5 +1,8 @@
 // Reine Entscheidungslogik des Sidecars (ohne Netzwerk) – getrennt, damit sie testbar ist.
 
+import fs from "node:fs";
+import path from "node:path";
+
 export const OUTBOUND_TTL_MS = 3 * 86_400_000; // so lange kann nach einer Pause noch Nachgereichtes kommen
 
 export function jidToPhone(jid) {
@@ -42,13 +45,35 @@ export function extraText(m) {
   return "";
 }
 
-// Eingehendes hält hier, bis STAN es angenommen hat: Während eines Updates oder Neustarts geht nichts verloren.
+// Übergibt Nachrichten der Reihe nach an STAN und hebt sie auf, bis er sie angenommen hat. Mit dir liegt jede als Datei auf der Platte: WhatsApp liefert
+// eine zugestellte Nachricht nicht noch einmal, ein Neustart des Helfers würde sie sonst verschlucken.
 export class Relay {
-  constructor(deliver, { wait = 3000 } = {}) {
-    Object.assign(this, { deliver, wait, queue: [], running: false });
+  constructor(deliver, { wait = 3000, dir = null } = {}) {
+    Object.assign(this, { deliver, wait, dir, queue: [], running: false, n: 0 });
+    if (!dir) return;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const name of fs.readdirSync(dir).filter((x) => x.endsWith(".json")).sort()) {
+      const file = path.join(dir, name);
+      try {
+        this.queue.push({ item: JSON.parse(fs.readFileSync(file, "utf8")), file });
+      } catch {
+        fs.renameSync(file, `${file}.kaputt`);
+      }
+    }
+  }
+  keep(item) {
+    if (!this.dir) return null;
+    const file = path.join(this.dir, `${Date.now()}-${String(this.n++).padStart(6, "0")}.json`);
+    try {
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(item), { mode: 0o600 });
+      fs.renameSync(`${file}.tmp`, file);
+      return file;
+    } catch {
+      return null; // Platte voll: dann eben nur im Speicher
+    }
   }
   push(item) {
-    this.queue.push(item);
+    this.queue.push({ item, file: this.keep(item) });
     return this.run();
   }
   async run() {
@@ -56,8 +81,10 @@ export class Relay {
     this.running = true;
     let wait = this.wait;
     while (this.queue.length) {
-      if (await this.deliver(this.queue[0])) {
+      const { item, file } = this.queue[0];
+      if (await this.deliver(item)) {
         this.queue.shift();
+        if (file) fs.rmSync(file, { force: true });
         wait = this.wait;
       } else {
         await new Promise((r) => setTimeout(r, wait));

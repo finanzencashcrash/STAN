@@ -84,6 +84,8 @@ class Live:
     incoming: Callable[[], list[str]] = list
     note: str = ""
     spoken: bool = False
+    ids: list[int] = field(default_factory=list)  # Nummern dieser Nachrichten im Briefkasten
+    patient: bool = False  # Fällt das Modell aus, den Fehler weiterreichen statt ihn als Antwort zu schicken: Der Briefkasten versucht es noch einmal
 
 
 def approval_text(a) -> str:
@@ -105,7 +107,7 @@ class Agent:
     # ---------------- Eingang ----------------
     def handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
                on_token: Callable[[str], None] | None = None, quoted: str | None = None, note: str = "", spoken: bool = False,
-               incoming: Callable[[], list[str]] | None = None) -> Reply:
+               incoming: Callable[[], list[str]] | None = None, ids: list[int] | None = None, patient: bool = False) -> Reply:
         """incoming: was der Owner schreibt, während die Antwort entsteht. note: Hinweis des Programms zu dieser Nachricht (Neustart mittendrin)."""
         text = (text or "").strip()
         app, suffix = self.app, ""
@@ -125,7 +127,7 @@ class Agent:
                 if hit is not None and hit.text is not None:
                     return Reply(hit.text, files=hit.files)
                 suffix = hit.suffix if hit is not None else ""
-        reply = self._handle(conv, text, attachments, on_token, quoted, Live(incoming or list, note, spoken))
+        reply = self._handle(conv, text, attachments, on_token, quoted, Live(incoming or list, note, spoken, ids if ids is not None else [], patient))
         reply.text += suffix
         if conv.role == "owner" and not reply.approvals and not text.startswith(("/", "!")):
             from ..services.reflect import news
@@ -560,7 +562,7 @@ class Agent:
             if op == "pc.shell":
                 return f"Erledigt: {appr.payload['args']['befehl'][:300]}\nExit {res.data['exit']}\n{clip(res.data['ausgabe'], 6000, 'Ausgabe gekürzt')}", \
                     {"op": "pc_shell", "status": "erledigt", "code": code, "text": f"Exit {res.data['exit']}"}, res
-            details = ", ".join(f"{k}: {v}" for k, v in (res.data or {}).items()
+            details = ", ".join(f"{k}: {clip(str(v), 2000, 'gekürzt')}" for k, v in (res.data or {}).items()
                                 if isinstance(v, (str, int, float)) and k not in ("message_id", "thread_id", "sent", "gesendet"))
             return f"Erledigt: {appr.summary}" + (f"\n{details}" if details else ""), \
                 {"op": op, "status": "erledigt", "code": code, "text": appr.summary[:120]}, res
@@ -618,6 +620,9 @@ class Agent:
         tools = tools_for(app, conv.role)
         ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime",
                           self.cfg.tool_result_tokens, touched_docs=[], message=r.text, foreign=foreign, spoken=live.spoken)
+        if live.ids:
+            ctx.turn, ctx.since = f"nachricht:{live.ids[0]}", app.db.one("SELECT COALESCE(MAX(rowid), 0) n FROM executions")["n"]
+        ctx.post = live.ids
         answer_tokens = r.max_tokens or app.cfg.llm.max_answer_tokens
         n_ctx = app.cfg.llm.context_tokens
         # mehrstufige Aufträge: genug Schritte, Zeit und Platz je Ergebnis, auch bei älteren Konfigurationen
@@ -750,7 +755,7 @@ class Agent:
                         invalid += 1
                         why = explain_invalid(decision, schema)
                         steps.append({"invalid": why})
-                        if invalid >= 2:  # zweimal hintereinander ungültig: nicht weiter raten
+                        if invalid >= 3:  # dreimal hintereinander ungültig: nicht weiter raten
                             forced_reason = "Schrittentscheidung ungültig"
                             break
                         messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
@@ -798,7 +803,7 @@ class Agent:
                     look_only = False
                     args = decision.get("args") or {}
                     key = canonical_json([action, args])
-                    if key in calls and not calls[key].get("content", "").endswith(SHORTENED):
+                    if key in calls and action != "browser" and not calls[key].get("content", "").endswith(SHORTENED):
                         if not repeated:
                             repeated = True
                             messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
@@ -833,6 +838,8 @@ class Agent:
             if inline_text and not forced_reason:
                 last = getattr(app.llm, "last", None)
                 return self._finish(conv, r, ctx, ws, steps, inline_text, last.stats() if last else "", t_start, quoted, open_end)
+            if forced_reason == "Schrittentscheidung ungültig" and live.patient:
+                raise LLMBadOutput(forced_reason)
             hint = r.mode_hint
             if forced_reason:
                 hint += f" ({forced_reason}: answer with what you have, name open points.)"
@@ -851,15 +858,21 @@ class Agent:
                 text = unwrap_answer(comp.text)
                 if tool_call(text):
                     text = NO_ANSWER
-            text = (text or "(keine Antwort erzeugt)") + (UNFINISHED if comp.finish_reason == "length" else "")
+            if live.patient and (not text or text == NO_ANSWER or half_record(text)):
+                raise LLMBadOutput("keine brauchbare Antwort")
+            text = (text if text and not half_record(text) else NO_ANSWER) + (UNFINISHED if comp.finish_reason == "length" else "")
             stats = comp.stats()
         except LLMUnavailable as exc:
+            if live.patient:
+                raise
             text = f"Das Sprachmodell antwortet nicht ({exc}). Befehle wie /docs, /status und /freigaben gehen weiterhin."
             stats = ""
         except LLMError as exc:
             if "exceeds the available context" in str(exc) or "exceed_context" in str(exc):
                 text = "Das war zu viel auf einmal für den Arbeitsspeicher des Modells. Mit /neu das Gespräch leeren " \
                        "oder ein einzelnes Dokument per ID ansprechen (z. B. „D2“)."
+            elif live.patient:
+                raise
             else:
                 text = f"Das Sprachmodell hat sich verschluckt: {exc}"
             stats = ""
@@ -897,7 +910,7 @@ class Agent:
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
-        umeta = {**({"quoted": quoted[:300]} if quoted else {}), **({"spoken": True} if ctx.spoken else {})}
+        umeta = {**({"quoted": quoted[:300]} if quoted else {}), **({"spoken": True} if ctx.spoken else {}), **({"post": list(ctx.post)} if ctx.post else {})}
         app.sessions.add(conv.conv_id, "user", r.text, umeta)
         ameta = {"steps": len(steps), "stats": stats, "announce": announce, "zeit": turn_times(app.llm, t_start, steps)}
         if actions:
@@ -1000,6 +1013,11 @@ TOO_LONG = ("Dieser Schritt kam nicht an, er war zu lang. Noch einmal, kürzer. 
             "dann edit_document mit anhaengen.")
 
 
+def half_record(text: str) -> bool:
+    """Abgerissener oder interner Datensatz statt Text: geht nie an den Owner."""
+    return bool(re.match(r'\s*\{\s*"action"', text or ""))
+
+
 def too_long(exc: Exception) -> str:
     """Dem Modell zeigen, was es schreiben wollte und wo es abriss. Ohne das schreibt es denselben zu langen Schritt noch einmal."""
     text = getattr(exc, "partial", "")
@@ -1071,7 +1089,7 @@ def seen_text(messages: list[dict]) -> str:
 
 def proves(name: str, out: str) -> bool:
     """Belegt dieses Ergebnis eine Adresse? Nur was gelesen wurde, nicht was STAN selbst geschrieben hat und kein Fehler, der seine Eingabe wiederholt."""
-    return (name in READS or name in ("pc_shell", "research", "mail_attachment")) and '"fehler"' not in out[:200]
+    return (name in READS or name in ("pc_shell", "research", "mail_attachment", "browser", "erweiterung")) and '"fehler"' not in out[:200]
 
 
 def proof_text(messages: list[dict]) -> str:

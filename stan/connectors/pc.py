@@ -88,12 +88,20 @@ class PC:
         return [x for x in sorted(self.home.resolve().iterdir()) if x.is_dir() and not x.is_symlink() and not x.name.startswith(".") and x.name not in ("bin", "snap", "go")
                 and x != code and x not in code.parents and os.access(x, os.W_OK) and not any(x == p for p in own)]
 
-    def _argv(self, command: str, change: bool, area: bool = False) -> list[str]:
-        if not self.sandbox:
-            return ["/bin/bash", "-c", command]
+    def _hide(self) -> list[str]:
         hide = []
         for p in self.private():
             hide += ["--tmpfs", str(p), "--remount-ro", str(p)] if p.is_dir() else ["--ro-bind", "/dev/null", str(p)]
+        return hide
+
+    def veil(self, argv: list[str]) -> list[str]:
+        """Ein fremdes Programm normal laufen lassen, nur ohne Blick auf Zugangsdaten, Browserprofile und STANs eigenen Speicher."""
+        return [self.sandbox, "--bind", "/", "/", "--dev-bind", "/dev", "/dev", *self._hide(), "--die-with-parent", *argv] if self.sandbox else argv
+
+    def _argv(self, command: str, change: bool, area: bool = False) -> list[str]:
+        if not self.sandbox:
+            return ["/bin/bash", "-c", command]
+        hide = self._hide()
         base = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev"] if change and not area else self._look_only()
         if area:
             base += [y for x in self.work_folders() for y in ("--bind", str(x), str(x))]

@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+from ..sqlite import Connection
 from ..util import iso, utcnow
 
 SCHEMA = [
@@ -32,10 +32,8 @@ class KairosStore:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-        self.lock = threading.RLock()
-        self.conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn = Connection(path)
+        self.lock = self.conn.lock
         for s in SCHEMA:
             self.conn.execute(s)
         try:

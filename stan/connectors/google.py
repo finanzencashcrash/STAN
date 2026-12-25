@@ -68,6 +68,10 @@ class GoogleError(Exception):
     """API-Fehler mit verständlicher Meldung."""
 
 
+class GoogleUncertain(GoogleError):
+    """Geschrieben, aber keine Antwort: Es kann angekommen sein."""
+
+
 class GoogleNotConnected(GoogleError):
     pass
 
@@ -296,24 +300,28 @@ class Google:
             return self._client_for[1]
 
     RETRY_WAIT = 1.5
+    _down = 0.0  # bis dahin gilt das Netz als weg
 
     def _req(self, method: str, url: str, **kw):
         if not self.cfg.enabled:
             raise GoogleNotConnected("Google ist in stan.yaml nicht aktiviert (google.enabled: true)")
         renewed, wait = False, self.RETRY_WAIT
-        for attempt in range(4):
+        tries = 4 if time.monotonic() < self._down else 7  # eine Minute Geduld; ist das Netz länger weg, dann nicht jedes Mal von vorn
+        for attempt in range(tries):
             try:
                 r = self._http().request(method, url, headers={"Authorization": f"Bearer {self._access_token(force=renewed)}"}, **kw)
             except httpx.TransportError as exc:
-                if method != "GET" or attempt == 3:  # beim Schreiben ist unklar, ob es schon ankam
-                    raise GoogleError(f"Google nicht erreichbar: {exc}") from exc
+                unsent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))  # keine Verbindung: Es kann nichts angekommen sein
+                if method != "GET" and not unsent or attempt == tries - 1:  # sonst ist beim Schreiben unklar, ob es schon ankam
+                    self._down = time.monotonic() + 300 if unsent else self._down
+                    raise (GoogleError if unsent or method == "GET" else GoogleUncertain)(f"Google nicht erreichbar: {exc}") from exc
             else:
                 if r.status_code == 401 and not renewed:
                     renewed = True
                     continue
                 # zu viele Anfragen: nichts ist passiert, gleich noch einmal. Störung bei Google: nur beim Lesen wiederholen
                 busy = r.status_code == 429 or r.status_code == 403 and "ateLimitExceeded" in r.text or r.status_code >= 500 and method == "GET"
-                if not busy or attempt == 3:
+                if not busy or attempt >= 3:
                     break
             time.sleep(wait)
             wait *= 2
@@ -324,7 +332,7 @@ class Google:
                 msg = r.text[:200]
             if r.status_code == 403 and "scope" in msg.lower():
                 msg += " – Berechtigung fehlt, bitte einmal `stan google login` neu ausführen"
-            raise GoogleError(f"Google-API {r.status_code}: {msg}")
+            raise (GoogleUncertain if r.status_code >= 500 and method != "GET" else GoogleError)(f"Google-API {r.status_code}: {msg}")
         return r.json() if r.content else {}
 
     # ---------------- Gmail ----------------

@@ -53,6 +53,9 @@ class Operation:
     # Zweimal ausgeführt ist wie einmal (gleiche Datei, gleicher Inhalt): darf nach einem Neustart mitten darin einfach noch einmal laufen
     repeatable: bool = False
     allowed_during_stop: bool = False
+    # Steht die Wirkung schon da? Klärt nach einem Absturz oder einer verlorenen Antwort, ob es noch gewirkt hat. (app, args, scope, seit wann) -> das Ergebnis,
+    # wie run es geliefert hätte, oder None = hat nicht gewirkt
+    applied: Callable[[Any, dict, str, str], dict | None] | None = None
     describe: Callable[[Any, dict, str], tuple[str, str]] | None = None
     # liefert (target_ref, sha256 des aktuellen Zielzustands oder None)
     target_state: Callable[[Any, dict, str], tuple[str | None, str | None]] | None = None
@@ -93,7 +96,7 @@ class Executor:
         return bool(op.approval(self.app, args, scope, role))
 
     def run(self, name: str, args: dict, *, scope: str = "owner", role: str = "runtime",
-            task_id: str | None = None, approval_id: str | None = None, lease: Lease | None = None) -> ExecResult:
+            task_id: str | None = None, approval_id: str | None = None, lease: Lease | None = None, _again: bool = True) -> ExecResult:
         app = self.app
         op = self.ops.get(name)
         if not op:
@@ -167,6 +170,14 @@ class Executor:
                              approval_id, "OperationError")
             return ExecResult("failed", message=str(exc), execution_id=execution_id)
         except ExternalUncertain as exc:
+            there = self._there(op, args, scope, now)
+            if there:
+                self._set_state(execution_id, "committed", "Antwort verloren, Wirkung gefunden", None, there if task_id else None)
+                self._audit_safe(role, name, scope, "committed", task_id, execution_id, target_ref, before, None, approval_id, None)
+                return ExecResult("done", data=there, execution_id=execution_id)
+            if approval_id is None and _again and (there is False or op.repeatable):  # nicht angekommen, oder doppelt schadet nicht
+                self._set_state(execution_id, "failed", str(exc))
+                return self.run(name, args, scope=scope, role=role, task_id=task_id, lease=lease, _again=False)
             self._set_state(execution_id, "outcome_unknown", str(exc))
             self._audit_safe(role, name, scope, "outcome_unknown", task_id, execution_id, target_ref, before, None,
                              approval_id, "ExternalUncertain")
@@ -190,12 +201,47 @@ class Executor:
         """Wie run, aber für einen Arbeitsschritt (task_id) nur ein einziges Mal: Wird der Schritt nach einem Neustart noch einmal angefangen,
         kommt das Ergebnis vom ersten Mal zurück, statt dass etwas doppelt entsteht. nth: die wievielte Ausführung dieser Art im Schritt."""
         row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1 OFFSET ?", (task_id, name, nth))
+        if row and row["state"] != "committed":
+            there = self._there(self.ops[name], args, row["scope"], row["created_at"]) if row["args_sha256"] == payload_hash(args) else None
+            if there:
+                self._set_state(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
+                return ExecResult("done", data=there, execution_id=row["execution_id"])
+            if there is False:
+                self._set_state(row["execution_id"], "failed", "hatte nicht gewirkt")
+                row = None
         if row and row["state"] == "committed":
             return ExecResult("done", data=json.loads(row["result_json"] or "{}"), execution_id=row["execution_id"])
         if row and not self.ops[name].repeatable:
             return ExecResult("outcome_unknown", execution_id=row["execution_id"],
                               message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
         return self.run(name, args, task_id=task_id, **kw)
+
+    def again(self, name: str, args: dict, *, turn: str, since: int, **kw) -> ExecResult:
+        """Wie run, aber für eine Nachricht, die nach einem Abbruch noch einmal bearbeitet wird (turn): Was beim ersten Mal (bis since) mit genau denselben
+        Angaben schon ausgeführt wurde, kommt als Ergebnis zurück, statt ein zweites Mal zu passieren."""
+        op = self.ops.get(name)
+        row = op and self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND args_sha256=? AND state!='failed' AND rowid<=? ORDER BY rowid DESC LIMIT 1",
+                                     (turn, name, payload_hash(args), since))
+        if row and row["state"] != "committed":
+            there = self._there(op, args, row["scope"], row["created_at"])
+            if there:
+                self._set_state(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
+                return ExecResult("done", data=there, execution_id=row["execution_id"])
+            row = row if there is None else None
+        if row and row["state"] == "committed":
+            return ExecResult("done", data=json.loads(row["result_json"] or "{}"), execution_id=row["execution_id"])
+        if row and not op.repeatable:
+            self._set_state(row["execution_id"], "failed", "vom Modell geprüft")  # der nächste Aufruf mit denselben Angaben ist bewusst
+            return ExecResult("outcome_unknown", execution_id=row["execution_id"],
+                              message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
+        return self.run(name, args, task_id=turn, **kw)
+
+    def _there(self, op: Operation, args: dict, scope: str, since: str) -> dict | bool | None:
+        """Hat eine unklare Ausführung gewirkt? Dann ihr Ergebnis. False = nein, None = lässt sich nicht feststellen."""
+        try:
+            return (op.applied(self.app, args, scope, since) or False) if op.applied else None
+        except Exception:
+            return None
 
     def _set_state(self, execution_id: str, state: str, error: str | None, after: str | None = None, result: Any = None) -> None:
         with self.app.db.tx() as c:

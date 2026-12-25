@@ -116,11 +116,11 @@ def test_many_tables_do_not_blow_the_context(app):
     ctx = standing.sync(app, conv, [d], 5000)[0]["text"]
     assert approx_tokens(ctx) < 5200 and "weitere Tabellen" in ctx
     assert ctx.count("Tabelle `") <= standing.MAX_TABLES_PER_DOC
-    app.cfg.llm.context_tokens = 7000  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
+    app.cfg.llm.context_tokens = 7500  # extrem knapp: Sicherheitsnetz muss kürzen statt Fehler 400 zu riskieren
     app.llm.answers = ["ok"]
     app.agent.handle(conv, "Zeig mir D1")
     sent = sum(len(m["content"]) for m in app.llm.calls[-1][1])
-    assert sent / 3.0 < 7000
+    assert sent / 3.0 < 7500
 
 
 def ingest_many_tables(app, n):

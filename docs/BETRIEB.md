@@ -59,8 +59,9 @@ STAN schaltet Thinking zusätzlich per `chat_template_kwargs.enable_thinking=fal
 ### Warum es schnell bleibt
 
 - `--parallel 2`: zwei Slots, z. B. WhatsApp und Web gleichzeitig. Jedes Gespräch landet per Hash immer im selben Slot (`id_slot`).
-- `cache_prompt` + `--cache-reuse 256`: Der unveränderte Präfix (Systemprompt, Verlauf) wird nicht neu gerechnet. Im Status steht pro Antwort `cache_n`. Wenn der Wert hoch ist, wirkt der Cache.
-- Der Systemprompt ist **statisch**. Uhrzeit, Working Set, Belege und Aufgaben stehen nur in der letzten Nutzernachricht. So bleibt der Präfix byte-gleich, das prüft auch ein Test.
+- **Das Gespräch wächst nur hinten** (`stan/agent/standing.py`): Was das Modell einmal gelesen hat, bleibt Zeichen für Zeichen stehen. Aufgaben, Dokumente und Gemerktes stehen einmal da,
+  danach kommt nur noch, was sich geändert hat. Neuere Modelle (Qwen3.5, Qwen4) können nicht zurückspulen; eine einzige Änderung weiter vorne hieße, alles neu zu lesen. Tests prüfen das.
+- **Vorauslesen in der Pause:** Seine eigene Antwort und Meldungen dazwischen liest das Modell, während du nichts schreibst. Bei deiner nächsten Nachricht ist nur sie selbst neu.
 - `-c 32768` bei 2 Slots ergibt 16k Token pro Gespräch. Die Budgets in `stan.yaml` (`agent.history_tokens`, `agent.context_tokens`, `agent.tool_result_tokens`) halten jede Anfrage deutlich darunter. `stan doctor` warnt, wenn sie nicht passen.
 - Es gibt genau **einen** generierenden Aufruf zur Zeit (Lock). Hintergrundkompilierung läuft nur, wenn RAM und Last es erlauben (`resources.*`), und pausiert bei interaktiver Nutzung.
 
@@ -221,6 +222,14 @@ stan status
 
 ```bash
 stan bench --runs 3
+```
+
+```bash
+stan tune
+```
+
+```bash
+stan erweiterung
 ```
 
 ## Gmail und Kalender
@@ -411,8 +420,16 @@ Auf CPU bremst vor allem das Einlesen des Prompts. STAN hält ihn deshalb klein 
 - **Vorwärmen und Cache über Neustarts:** Beim Start lädt STAN die gesicherten Slot-Caches oder
   berechnet den Systemprompt vor (`llm.warmup`, `llm.persist_slots`). Gesichert wird alle 30 Minuten,
   wenn das Modell frei ist, und beim Beenden, in `~/.cache/stan/slots`.
-- **Schlanker Kontext:** Wetter, Erinnerungen, News, Chatsuche und Recherche bekommen keine Dokumentliste.
+- **STANs eigener Code** hält Dokumente und Einstellungen im Speicher und liest nur neu, was sich geändert hat. Auch mit tausend Dokumenten bleibt er unter einer Zehntelsekunde je Nachricht.
 - **Bildanalyse und Hintergrundjobs** laufen nicht gleichzeitig.
+
+**Einmal ausmessen lassen:** `stan tune` probiert auf deinem PC aus, mit wie vielen Kernen, welcher Portionsgröße und welchem Vorausraten das Modell am schnellsten ist, und übernimmt das Beste
+in `llama.env` (die alte Fassung liegt als `llama.env.vorher` daneben). Am Modell und an seiner Genauigkeit ändert sich nichts. Es dauert 10 bis 20 Minuten, solange antwortet STAN nicht; Nachrichten
+beantwortet er danach. Nach einem neuen Modell oder einer neuen llama.cpp-Version lohnt es sich wieder.
+
+```bash
+stan tune
+```
 
 Selbst einstellen (einmalig, kein Code):
 
@@ -425,8 +442,6 @@ Selbst einstellen (einmalig, kein Code):
    ```
 3. **llama-server:** In `~/.config/stan/llama.env` ist `LLAMA_EXTRA="-ctk q8_0 -ctv q8_0"`
    (8-Bit-KV-Cache) vorbelegt. Ein Draft-Modell für spekulatives Dekodieren steht dort als Kommentar.
-4. **Threads ausmessen:** `llama-bench -m MODELL -t 6,7,8 -p 512 -n 64`, das schnellste `-t` als
-   `LLAMA_THREADS` übernehmen.
 
 Messen, vorher und nachher:
 
@@ -437,6 +452,9 @@ stan bench --runs 3
 Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, Modellaufrufe,
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
+
+Zum Vergleichen von Fassungen gibt es drei Messungen, die kein Modell brauchen: `python bench/tempo.py` (ein Tag mit STAN, gerechnet mit den Geschwindigkeiten dieses PCs),
+`python bench/programm.py` (nur STANs eigener Code) und `python bench/stoerung.py` (Störungen aller Art: Kommt jede Nachricht genau einmal an?). Mit `--tree ORDNER` messen sie eine andere Fassung.
 
 ## Skills: eigene Abläufe
 
@@ -533,9 +551,34 @@ und `pc_write` (Dateien anlegen, ändern, Dokumente aus dem Chat in einen Ordner
 - **Nicht möglich** sind Befehle mit `sudo`: Dafür bräuchte er dein Passwort.
 - Lieber gefragt werden: `pc: {ask: true}` in `~/.config/stan/stan.yaml`. Ganz abschalten: `pc: {enabled: false}`.
 
+## Webseiten bedienen (browser)
+
+`web_open` liest eine Seite. Mit `browser` bedient STAN sie: suchen, filtern, Knöpfe drücken, Formulare ausfüllen, Dateien hoch- und herunterladen (`stan/connectors/surf.py`).
+
+- **Beim ersten Mal** richtet er sich das Steuerprogramm (Playwright) und, falls kein Chrome da ist, einen eigenen Browser ein, in `~/.cache/stan/browser`. Dafür braucht es Node 20 oder neuer.
+- **Eigenes, leeres Profil.** Deine Anmeldungen und Lesezeichen sieht er nicht, er ist nirgends angemeldet.
+- **Abschicken nur mit deinem „ja“**, sobald im Formular eine Nachricht, eine Mailadresse, eine Telefonnummer, ein Passwort oder eine Datei steckt. Du siehst vorher, was wohin geht. Suchen und Filter fragen nicht.
+- Meldungsfenster klickt er weg und sagt, was drinstand. Heruntergeladenes landet bei deinen Dokumenten.
+- Anmeldesperren, Captchas und Verbote der Betreiber umgeht er nicht.
+
+## Fremde Dienste anbinden (erweiterung)
+
+Fehlt ein Werkzeug, bindet STAN ein fertiges an, über MCP, den Standard dafür: Notion, Spotify, Home Assistant, Datenbanken und tausende mehr (`stan/connectors/extensions.py`). „Verbinde dich mit Notion“ genügt:
+
+1. Er sucht im offiziellen MCP-Verzeichnis und bei npm, viel Genutztes zuerst.
+2. Er schlägt eins vor. **Fremder Code läuft erst nach deinem „ja“**, danach abgeschottet: Deine Schlüssel, Passwörter und STANs Daten sieht das Programm nicht. Die Fassung bleibt fest, bis du neu verbindest.
+3. Braucht der Dienst einen Zugang, nennt er dir den Namen. Den Schlüssel gibst du am PC ein, nie im Chat:
+
+```bash
+stan erweiterung schluessel NOTION_TOKEN
+```
+
+Nachsehen macht er danach von selbst, vor jeder Änderung bei einem Dienst fragt er. Soll er das nicht mehr, sag es ihm („bei Home Assistant nicht mehr fragen“). Was verbunden ist, zeigt `stan erweiterung`,
+gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie bei anderen Programmen; eigene Einträge von Hand gehen auch. Abschalten: `extensions: {enabled: false}` in `stan.yaml`.
+
 ## Freigaben und Sicherheit
 
-- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere und Mails in den Papierkorb legen. Aus dem Hintergrund verschickt STAN nie etwas von allein.
+- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und Mails in den Papierkorb legen. Aus dem Hintergrund verschickt STAN nie etwas von allein.
 - **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe, Dokumente, Tabellen,
   Projekte, Kontakte, Mails markieren. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich zurücknehmen.
 - **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
@@ -558,6 +601,9 @@ und `pc_write` (Dateien anlegen, ändern, Dokumente aus dem Chat in einen Ordner
 - **Aufträge, Listen, Prüfungen und Abläufe** halten ihren Stand nach jedem Schritt fest und machen nach einem Neustart dort weiter, ohne etwas doppelt anzulegen. Lief gerade
   ein Zugriff auf Gmail oder den Kalender und der Ausgang ist offen, sieht er erst nach. Mehrere wechseln sich ab.
   Dauert ein Auftrag länger, kommt nach 10 Minuten ein Zwischenstand, danach in wachsendem Abstand. `/status` zeigt jederzeit, woran er sitzt und wann zuletzt etwas passiert ist.
+- **Er heilt sich selbst.** Reißt die Verbindung zum Modell ab oder kommt Unsinn zurück, fragt er noch einmal, statt aufzugeben. Antwortet das Modell oder WhatsApp vier Minuten lang nicht, startet er den Dienst neu.
+  Steckt STAN selbst fest, beendet er sich, und systemd startet ihn neu. Deine Nachricht wartet solange, sie wird nie mit einer Fehlermeldung abgetan.
+- **Nichts doppelt.** Ging eine Antwort von Google verloren, sieht er nach, ob der Termin oder der Entwurf schon da ist, bevor er es noch einmal versucht. Eine doppelt zugestellte Nachricht beantwortet er einmal.
 - **Ausfälle meldet er einmal:** Modell oder WhatsApp länger als zehn Minuten weg, Google-Anmeldung abgelaufen, ein Auftrag hängt endgültig, eine Datei im
   Eingangsordner ist nicht lesbar. Volle Platte, knapper Speicher und ein altes Backup stehen im Briefing.
 - Alle Dienste starten nach einem Absturz von selbst neu.
@@ -607,7 +653,8 @@ löscht STAN nie selbst (kein `prune`).
 
 | Symptom | Prüfen |
 |---|---|
-| „Das Sprachmodell ist gerade nicht erreichbar“ | `systemctl --user status stan-llm`, `journalctl --user -u stan-llm` |
+| „Das Sprachmodell antwortet nicht, auch ein Neustart hat nicht geholfen“ | `systemctl --user status stan-llm`, `journalctl --user -u stan-llm -n 30` |
+| Eine Erweiterung startet nicht | `stan erweiterung` zeigt, ob ein Zugang fehlt; den genauen Grund nennt STAN im Chat. Viele brauchen Node 20 oder neuer |
 | Erste Antwort langsam, danach schnell | normal: Der Slot-Cache wird beim ersten Mal gefüllt |
 | Jede Antwort langsam | `stan zeiten` zeigt je Antwort, wofür die Zeit draufging (warten, lesen, schreiben), nur Zahlen, keine Inhalte. `/status` → `cache_n` niedrig? Dann stimmt etwas mit dem Slot nicht, oder der Kontext ist voll. `stan doctor` |
 | Self-Chat reagiert nicht | `stan doctor`; im Sidecar-Log nach „WhatsApp verbunden“ suchen; nur der Chat „Nachricht an dich selbst“ zählt |

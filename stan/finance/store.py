@@ -10,10 +10,9 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
-import threading
 from pathlib import Path
 
+from ..sqlite import Connection
 from ..util import iso
 
 SCHEMA = [
@@ -35,10 +34,8 @@ class FinanceStore:
         except OSError:
             pass
         self.path = path
-        self.lock = threading.RLock()
-        self.conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn = Connection(path)
+        self.lock = self.conn.lock
         for s in SCHEMA:
             self.conn.execute(s)
         try:

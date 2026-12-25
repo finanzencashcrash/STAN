@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..sqlite import Connection
 from ..util import BERLIN, clip, fold, inside_query, iso, new_id, parse_iso, stem, substring_index
 
 SCHEMA = """
@@ -68,18 +68,13 @@ class Conversation:
 
 class SessionStore:
     def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn = Connection(path)
         self.conn.create_function("fold", 1, fold, deterministic=True)
         self.conn.executescript(SCHEMA)
         self.inside = substring_index(self.conn, "messages_tri", "messages", "fold({0}content)")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(conversations)")}
         if "state" not in cols:
             self.conn.execute("ALTER TABLE conversations ADD COLUMN state TEXT NOT NULL DEFAULT '{}'")
-            self.conn.commit()
         self._init_fts()
 
     def _init_fts(self) -> None:
@@ -137,7 +132,7 @@ class SessionStore:
             return self.conn.execute(sel + f"messages m JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
                                      "ORDER BY m.id DESC LIMIT ?", [*parts, *params, limit])
 
-        with self._lock:
+        with self.conn.lock:
             # erst alles zusammen, und nur wenn das nichts findet, einzelne Wörter
             if not (self.fts and take(exact(" AND "))):
                 take(inside(" AND "))
@@ -147,7 +142,7 @@ class SessionStore:
                  "kanal": r["channel"], "text": clip(r["content"], 500)} for r in rows.values()]
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
-        with self._lock, self.conn:
+        with self.conn:
             r = self.conn.execute("SELECT * FROM conversations WHERE channel=? AND peer=?", (channel, peer)).fetchone()
             if not r:
                 cid = new_id("conv")
@@ -174,7 +169,7 @@ class SessionStore:
         return [self._conv(r) for r in self.conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC")]
 
     def add(self, conv_id: str, role: str, content: str, meta: dict | None = None) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("INSERT INTO messages(conv_id, role, content, meta, created_at) VALUES (?,?,?,?,?)",
                               (conv_id, role, content, json.dumps(meta or {}, ensure_ascii=False), iso()))
             self.conn.execute("UPDATE conversations SET updated_at=? WHERE conv_id=?", (iso(), conv_id))
@@ -196,7 +191,7 @@ class SessionStore:
         return json.loads(r["data"]) if r else None
 
     def set_standing(self, conv_id: str, st: dict | None) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             if st is None:
                 self.conn.execute("DELETE FROM standing WHERE conv_id=?", (conv_id,))
             else:
@@ -238,7 +233,7 @@ class SessionStore:
 
     def archive_oldest(self, conv_id: str, keep: int) -> list[dict]:
         """Ältere Turns aus dem aktiven Verlauf nehmen (bleiben gespeichert). Gibt die archivierten zurück."""
-        with self._lock, self.conn:
+        with self.conn:
             rows = self.conn.execute("SELECT id, role, content, meta FROM messages WHERE conv_id=? AND archived=0 ORDER BY id",
                                      (conv_id,)).fetchall()
             drop = rows[:-keep] if keep else rows
@@ -248,20 +243,20 @@ class SessionStore:
         return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in drop]
 
     def set_summary(self, conv_id: str, summary: str) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("UPDATE conversations SET summary=? WHERE conv_id=?", (summary, conv_id))
 
     def set_working_set(self, conv_id: str, ids: list[str]) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("UPDATE conversations SET working_set=? WHERE conv_id=?", (json.dumps(ids[-8:]), conv_id))
 
     def set_state(self, conv_id: str, state: dict) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("UPDATE conversations SET state=? WHERE conv_id=?",
                               (json.dumps(state, ensure_ascii=False), conv_id))
 
     def reset(self, conv_id: str) -> None:
-        with self._lock, self.conn:
+        with self.conn:
             self.conn.execute("UPDATE messages SET archived=1 WHERE conv_id=?", (conv_id,))
             self.conn.execute("UPDATE conversations SET summary='', working_set='[]', state='{}' WHERE conv_id=?",
                               (conv_id,))
