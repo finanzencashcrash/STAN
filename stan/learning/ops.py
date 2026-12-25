@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
+
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import OWN, below
 
@@ -50,13 +52,133 @@ def _remove_describe(app, a, scope):
 def _remove(app, a, scope):
     _remove_describe(app, a, scope)  # nichts da: sagen statt „0 gelöscht“
     with app.db.tx() as c:
-        ids = [r["card_id"] for r in c.execute("SELECT card_id FROM cards WHERE scope=? AND document_id=?", (scope, a["document_id"].upper()))]
+        ids = [r["card_id"] for r in c.execute("SELECT card_id FROM cards WHERE scope=? AND document_id=? AND course_id IS NULL", (scope, a["document_id"].upper()))]
         c.executemany("DELETE FROM card_reviews WHERE card_id=?", [(i,) for i in ids])
         c.executemany("DELETE FROM cards WHERE card_id=?", [(i,) for i in ids])
     return OpResult({"gelöscht": len(ids)}, target_ref=f"cards:{a['document_id']}")
 
 
+# ---------------- Lernkurse ----------------
+def _course(app, a, scope) -> dict:
+    c = app.courses.get(a["kurs"], scope) if a.get("kurs") else None
+    if c or a.get("kurs"):
+        if not c:
+            raise OperationError(f"Kurs {a['kurs']} gibt es nicht. Vorhanden: {', '.join(x['kurs'] + ' ' + x['title'] for x in app.courses.list(scope)) or 'keine'}")
+        return c
+    every = app.courses.list(scope)
+    if len(every) != 1:
+        raise OperationError("Bitte den Kurs nennen (kurs): " + (", ".join(f"{x['kurs']} {x['title']}" for x in every) or "es gibt noch keinen"))
+    return every[0]
+
+
+def _future(day: str | None) -> None:
+    try:
+        if day and date.fromisoformat(day) <= datetime.now().date():
+            raise OperationError(f"Der Prüfungstermin {day} liegt nicht in der Zukunft")
+    except ValueError:
+        raise OperationError(f"Datum {day} gibt es nicht") from None
+
+
+def _minutes(a: dict, r: dict) -> int | None:
+    """„20 Fragen am Tag“ in einen Abstand umrechnen."""
+    if not a.get("fragen_am_tag"):
+        return a.get("alle_minuten")
+    von, bis = (datetime.strptime(a.get(k) or r[k], "%H:%M") for k in ("von", "bis"))
+    return max(5, int((bis - von).total_seconds() // 60 // max(1, a["fragen_am_tag"] / (a.get("fragen") or r["fragen"]) - 1 or 1)))
+
+
+def _course_change(app, a, scope):
+    cs, was = app.courses, a["was"]
+    if was == "anlegen":
+        if not a.get("titel"):
+            raise OperationError("titel fehlt")
+        _future(a.get("pruefung"))
+        doc = (a.get("document_id") or "").upper() or None
+        if doc and not app.documents.manifest(scope, doc):
+            raise OperationError(f"Dokument {doc} gibt es nicht")
+        if same := next((c for c in cs.list(scope) if c["title"].lower() == a["titel"].lower() or doc and c["document_id"] == doc), None):
+            raise OperationError(f"Den Kurs gibt es schon: {same['kurs']} {same['title']}. Mit was=aendern anpassen.")
+        try:
+            c = cs.create(scope, a["titel"], doc, a.get("ziel", ""), a.get("pruefung", ""))
+        except ValueError as exc:
+            raise OperationError(str(exc)) from exc
+        if a.get("gewicht") or a.get("kapitel"):
+            c = cs.change(c, weight=a.get("gewicht"), focus=a.get("kapitel"))
+        if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen")):
+            _set_rhythm(cs, a)
+        return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet, danach kommen die Fragen von selbst. „frag mich ab“ geht jederzeit."}, target_ref=c["kurs"])
+    if was == "aendern":
+        c = _course(app, a, scope)
+        _future(a.get("pruefung"))
+        if a.get("kapitel") and not any(cs.in_focus({**c, "focus": a["kapitel"]}, u) for u in cs.units(c)):
+            raise OperationError(f"Kapitel nicht gefunden. Es gibt: {', '.join(dict.fromkeys(u['chapter'] or u['title'] for u in cs.units(c)))[:1500]}")
+        c = cs.change(c, title=a.get("titel"), goal=a.get("ziel"), exam=a.get("pruefung"), weight=a.get("gewicht"), focus=a.get("kapitel"), status=a.get("status"))
+        cs.prepare_ahead()
+        return OpResult(cs.overview(c), target_ref=c["kurs"])
+    if was in ("nur", "alle"):
+        refs = ["alle"] if was == "alle" else a.get("kurse") or []
+        known = {c["kurs"] for c in cs.list(scope)}
+        if not refs or was == "nur" and not {r.upper() for r in refs} <= known:
+            raise OperationError(f"kurse fehlt oder unbekannt. Vorhanden: {', '.join(sorted(known)) or 'keine'}")
+        cs.only(scope, refs)
+        cs.prepare_ahead()
+        return OpResult({"laufen_abwechselnd": [c["title"] for c in cs.list(scope, "aktiv")], "pausieren": [c["title"] for c in cs.list(scope, "pausiert")]})
+    if was == "takt":
+        return OpResult({"takt": rhythm_text(_set_rhythm(cs, a)), "tempo": {c["title"]: p for c in cs.list(scope, "aktiv") if (p := cs.pace(c))}})
+    if was == "war_richtig":
+        k = app.learning.last_was_right(scope)
+        if not k:
+            raise OperationError("Es gibt keine bewertete Antwort")
+        return OpResult({"korrigiert": app.learning.get(k)["question"]})
+    raise OperationError(f"{was} geht so nicht")
+
+
+def _set_rhythm(cs, a: dict) -> dict:
+    r = cs.rhythm()
+    von, bis = a.get("von") or r["von"], a.get("bis") or r["bis"]
+    if von >= bis:
+        raise OperationError(f"Das Zeitfenster {von} bis {bis} ist leer (über Mitternacht geht nicht)")
+    return cs.set_rhythm(an=a.get("an", True), minuten=_minutes(a, r), von=a.get("von"), bis=a.get("bis"), fragen=a.get("fragen"),
+                         tage=sorted(DAYS.index(t) for t in a["tage"]) if a.get("tage") else None, pause_bis=a.get("pause_bis", "" if a.get("an") else None))
+
+
+def rhythm_text(r: dict) -> str:
+    if not r["an"]:
+        return "aus, es kommen keine Fragen von selbst"
+    days = "täglich" if len(r["tage"]) == 7 else ", ".join(DAYS[i] for i in r["tage"])
+    return f"alle {r['minuten']} Minuten {r['fragen']} Frage{'n' if r['fragen'] > 1 else ''}, {days} von {r['von']} bis {r['bis']}" + (f", Pause bis {r['pause_bis']}" if r["pause_bis"] else "")
+
+
+DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+KU = {"type": "string", "pattern": r"^[Kk][Uu]\d{1,5}$"}
+_DAY = {"type": "string", "pattern": r"^(|\d{4}-\d{2}-\d{2})$"}
+_TIME = {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"}
+COURSE_ARGS = {
+    "titel": {"type": "string", "minLength": 2, "maxLength": 80}, "document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}, "ziel": {"type": "string", "maxLength": 400},
+    "pruefung": _DAY, "gewicht": {"type": "integer", "minimum": 1, "maximum": 5}, "kapitel": {"type": "array", "maxItems": 12, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+    "status": {"enum": ["aktiv", "pausiert"]}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": KU}, "an": {"type": "boolean"},
+    "alle_minuten": {"type": "integer", "minimum": 5, "maximum": 1440}, "fragen_am_tag": {"type": "integer", "minimum": 1, "maximum": 150}, "fragen": {"type": "integer", "minimum": 1, "maximum": 10},
+    "von": _TIME, "bis": _TIME, "tage": {"type": "array", "minItems": 1, "maxItems": 7, "uniqueItems": True, "items": {"enum": DAYS}}, "pause_bis": _DAY}
+
+
+def _course_gone(app, a, scope):
+    c = _course(app, a, scope)
+    return f"Lernkurs {c['title']} löschen", "Mitsamt Karten und Lernstand. Das Buch bleibt."
+
+
+def _course_remove(app, a, scope):
+    c = _course(app, a, scope)
+    return OpResult({"gelöscht": c["title"], "karten": app.courses.delete(c)}, target_ref=c["kurs"])
+
+
 def register(ex) -> None:
+    ex.register(Operation("learning.course", {
+        "type": "object", "additionalProperties": False, "required": ["was"],
+        "properties": {"was": {"enum": ["anlegen", "aendern", "nur", "alle", "takt", "war_richtig"]}, "kurs": KU, **COURSE_ARGS}},
+        _course_change, roles={"owner", "runtime"}, side_effects=["Lernkurs"]))
+    ex.register(Operation("learning.course_remove", {
+        "type": "object", "additionalProperties": False, "required": ["kurs"], "properties": {"kurs": KU}},
+        _course_remove, roles={"owner", "runtime"}, approval=below(OWN), describe=_course_gone, side_effects=["Lernkurs löschen"]))
     allr = {"owner", "runtime", "shared", "system"}
     ex.register(Operation("learning.make_cards", {
         "type": "object", "additionalProperties": False, "required": ["document_id"],

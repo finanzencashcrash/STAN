@@ -1393,6 +1393,36 @@ def t_quiz_start(ctx, a):
     return _fmt({"status": "erledigt"})
 
 
+def t_lernkurs(ctx, a):
+    app, was = ctx.app, a.pop("was")
+    if was == "zeigen":
+        from ..learning.ops import rhythm_text
+        every = [app.courses.overview(c) for c in app.courses.list(ctx.scope) if a.get("kurs") in (None, c["kurs"])]
+        return _fmt({"kurse": every, "takt": rhythm_text(app.courses.rhythm())} if every else {"kurse": [], "hinweis": "Noch kein Kurs"})
+    if was == "loeschen":
+        return _exec(ctx, "learning.course_remove", {"kurs": a.get("kurs", "")})
+    if was in ("abfragen", "probeklausur"):
+        c = app.courses.get(a["kurs"], ctx.scope) if a.get("kurs") else None
+        if was == "probeklausur":
+            c = c or next(iter(app.courses.list(ctx.scope, "aktiv")), None)
+            if not c:
+                return _fmt({"fehler": "Noch kein Kurs"})
+            text = app.courses.exam(ctx.conv, c, a.get("fragen_am_tag") or 15)
+        else:
+            text = app.learning.start(ctx.conv, None, course=c["id"] if c else None)
+        ctx.final = (text, [])
+        return _fmt({"status": "erledigt"})
+    return _exec(ctx, "learning.course", {"was": was, **a})
+
+
+def _lernkurs_schema(c) -> dict:
+    from ..learning.ops import COURSE_ARGS
+    kus = [x["kurs"] for x in c.app.courses.list(c.scope)] or ["KU0"]
+    return {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
+        "was": {"enum": ["anlegen", "zeigen", "aendern", "nur", "alle", "takt", "abfragen", "probeklausur", "war_richtig", "loeschen"]}, "kurs": {"enum": kus},
+        **COURSE_ARGS, "document_id": {"enum": _doc_ids(c)}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"enum": kus}}}}
+
+
 def t_research(ctx, a):
     if terms := _not_his_words(ctx, a["thema"]):
         return _fmt({"fehler": f"Die Recherche geht an Suchmaschinen, der Owner hat das hier nicht genannt: {', '.join(terms)}. Ohne diese Wörter formulieren oder ihn fragen."})
@@ -1410,9 +1440,14 @@ TOOLS.update({t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
              "was": {"enum": ["starten", "weiter", "zeigen", "frage", "pdf", "grafik", "genauer", "neu", "varianten", "loeschen"]},
              "frage": {"type": "string", "maxLength": 300}}}, t_lebensplan),
-    Tool("quiz_start", "Lernabfrage mit Karteikarten starten.",
+    Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
+    Tool("lernkurs", "Lernkurse: STAN bringt dem Owner ein Buch oder ein Thema bei (Lehrbuch D…, oder ohne Buch z. B. Spanisch), stellt von selbst regelmäßig Fragen, erklärt, wiederholt Schwaches und plant bis zur Prüfung. "
+         "was=anlegen (titel, document_id wenn es ein Buch gibt, ziel = Vorwissen und Ziel, pruefung = Datum), zeigen (Stand, Schwächen, Kapitel), aendern (kurs + was neu ist; kapitel = nur diese Kapitel, [] = wieder alle; "
+         "gewicht = kommt öfter dran; status), nur (kurse = laufen ab jetzt abwechselnd, alle anderen pausieren), alle (wieder alles abwechselnd), takt (für alle Kurse zusammen: alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
+         "von, bis, tage, an, pause_bis; 10 Minuten Lernen sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (letzte Bewertung war zu streng), loeschen.",
+         _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
     Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["thema"], "properties": {
              "thema": {"type": "string", "minLength": 3, "maxLength": 300}}}, t_research, owner_only=True),
@@ -1429,7 +1464,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "web_search", "web_open", "job_search", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
@@ -1456,7 +1491,7 @@ def tools_for(app, role: str) -> list[Tool]:
     if not app.cfg.skills.enabled:
         off |= {n for n in ALL_TOOLS if n.startswith("skill_")}
     if not app.cfg.learning.enabled:
-        off |= {"make_cards", "cards_delete", "quiz_start", "learning_stats"}
+        off |= {"make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs"}
     out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS]
     return [t for t in out if not t.owner_only] if role == "shared" else out
 

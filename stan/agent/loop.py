@@ -185,13 +185,13 @@ class Agent:
             return Reply("Leere Nachricht.")
 
         suffix = ""
-        if (conv.state or {}).get("quiz") and not attachments and not text.startswith(("/", "!")) and not OK_CODE.match(text):
+        if (quiz := app.learning.waiting(conv)) and not attachments and not text.startswith(("/", "!")) and not OK_CODE.match(text):
             out = app.learning.answer(conv, text)
             if out is not None:
                 app.sessions.add(conv.conv_id, "user", text)
                 app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
                 return Reply(out)
-            suffix = "\n\n(Die Abfrage wartet: Antworte auf die letzte Karte oder schreib „fertig“.)"
+            suffix = "" if quiz.get("takt") else "\n\n(Die Abfrage wartet: Antworte auf die letzte Karte oder schreib „fertig“.)"
 
         r = route(text)
         if r.command in ("ok", "nein") and not attachments and conv.role == "owner":
@@ -417,8 +417,10 @@ class Agent:
             return app.learning.start(conv, self._quiz_docs(conv, arg) if arg else None)
         if c == "karten":
             st = app.learning.stats(conv.scope)
-            if not st["stapel"]:
+            if not st["stapel"] and not app.courses.list(conv.scope):
                 return "Noch keine Lernkarten. „Erstelle Lernkarten aus D3“."
+            if app.courses.list(conv.scope):
+                return "Lernkurse:\n" + app.courses.text(conv.scope)
             lines = [f"• {s['deck']} ({s['document_id']}): {s['n']} Karten, {s['faellig'] or 0} fällig, {s['sitzt'] or 0} sitzen"
                      for s in st["stapel"]]
             return "Lernstand:\n" + "\n".join(lines) + \

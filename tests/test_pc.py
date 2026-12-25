@@ -176,6 +176,7 @@ CAN = {
     "Hintergrundauftrag": ("keep_working", "background_tasks", "keep_working", "background_tasks"),
     "Projekt": ("project_write", "memory", "project_write", "project_write"),
     "Kontakt": ("save_contact", "memory", "save_contact", "- veraltete Angaben überschreiben"),
+    "Lernkurs": ("lernkurs", "lernkurs", "lernkurs", "lernkurs"),
     "Lernkarten": ("make_cards", "learning_stats", "quiz_start", "cards_delete"),
 }
 # Operationen, die bewusst kein Werkzeug des Modells sind

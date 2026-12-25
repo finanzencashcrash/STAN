@@ -79,6 +79,11 @@ class Worker:
             app.reminders.deliver()
         except Exception as exc:
             log.warning("Erinnerungen: %s", exc)
+        if app.cfg.learning.enabled:
+            try:
+                app.courses.tick()
+            except Exception as exc:
+                log.warning("Lernfrage: %s", exc)
         self.scan_inbox()
         self.connectors()
 
@@ -157,6 +162,10 @@ class Worker:
                     app.channels.notify_owner(
                         f"{len(ids)} Lernkarten aus „{name}“ erstellt, verteilt über das ganze Dokument. „lernen {did}“ startet die Abfrage." if ids
                         else f"Aus „{name}“ ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
+            elif task.kind == "course":
+                res = app.courses.work(task.payload, task.attempts)
+                app.ledger.check_fence(lease)
+                app.ledger.finish(lease, "done", result=res)
             elif task.kind == "research":
                 from .research import ResearchError, run_research, summary_line
                 try:
@@ -240,6 +249,8 @@ class Worker:
         app = self.app
         final = task.attempts >= task.max_attempts
         app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
+        if final and task.kind == "course":
+            app.courses.gave_up(task.payload)
         names = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten"}
         if final and task.kind in names and task.scope == "owner":
             p = task.payload

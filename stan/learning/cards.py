@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import date, timedelta
 
 from .. import PIPELINE_VERSION
 from ..util import BERLIN, iso, utcnow
+from .course import SCHEMA as COURSES
 
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS cards (
@@ -59,6 +61,7 @@ NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
 MEANINGS = {"weiss_nicht": "weiß die Antwort nicht oder will die Karte überspringen", "beenden": "will die Abfrage beenden",
             "doch_richtig": "widerspricht der letzten Bewertung: war doch richtig bzw. gewusst",
             "karte_falsch": "sagt, dass die letzte Karte selbst fehlerhaft ist",
+            "erklaeren": "versteht die Frage oder das Thema nicht, will einen Tipp oder etwas dazu erklärt haben",
             "anderes": "will gerade etwas anderes von STAN, was mit der Karte nichts zu tun hat"}
 GRADES = {1: "nicht gewusst", 2: "schwer", 3: "gut", 4: "leicht"}
 
@@ -89,6 +92,12 @@ class Learning:
         with app.db.tx() as c:
             for stmt in SCHEMA:
                 c.execute(stmt)
+            for stmt in COURSES:
+                c.execute(stmt)
+            have = {r["name"] for r in c.execute("PRAGMA table_info(cards)")}
+            for name, kind in (("course_id", "INTEGER"), ("unit_id", "INTEGER"), ("art", "TEXT NOT NULL DEFAULT 'wissen'")):  # Lernkurse (course.py)
+                if name not in have:
+                    c.execute(f"ALTER TABLE cards ADD COLUMN {name} {kind}")
 
     # ---------------- Karten ----------------
     def _next_id(self, c) -> str:
@@ -97,7 +106,8 @@ class Learning:
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ref_counter:card', ?)", (str(n),))
         return f"C{n}"
 
-    def add_cards(self, scope: str, document_id: str, deck: str, cards: list[dict], generator: str) -> list[str]:
+    def add_cards(self, scope: str, document_id: str, deck: str, cards: list[dict], generator: str, *, course_id: int | None = None,
+                  unit_id: int | None = None, due: str | None = None) -> list[str]:
         ids = []
         with self.app.db.tx() as c:
             for k in cards:
@@ -106,16 +116,16 @@ class Learning:
                     continue
                 cid = self._next_id(c)
                 c.execute("INSERT INTO cards(card_id, scope, document_id, deck, question, answer, locator, generator, "
-                          "created_at, due) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          "created_at, due, course_id, unit_id, art) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (cid, scope, document_id, deck, k["frage"].strip(), k["antwort"].strip(), k["fundstelle"],
-                           generator, iso(), _today().isoformat()))
+                           generator, iso(), due or _today().isoformat(), course_id, unit_id, k.get("art") or "wissen"))
                 ids.append(cid)
         return ids
 
     def documents(self, scope: str, active: bool = True) -> dict[str, int]:
         """Dokumente mit Karten und wie viele."""
         return {r["document_id"]: r["n"] for r in self.app.db.query(
-            "SELECT document_id, COUNT(*) n FROM cards WHERE scope=?" + (" AND status='active'" if active else "") + " GROUP BY document_id", (scope,))}
+            "SELECT document_id, COUNT(*) n FROM cards WHERE scope=? AND course_id IS NULL" + (" AND status='active'" if active else "") + " GROUP BY document_id", (scope,))}
 
     def generate(self, scope: str, document_id: str, max_cards: int | None = None) -> list[str]:
         """Karten aus einem Dokument erzeugen (LLM, sequenziell, belegt)."""
@@ -162,7 +172,7 @@ class Learning:
     def mark_stale(self, scope: str, old_doc: str, new_doc: str) -> int:
         with self.app.db.tx() as c:
             cur = c.execute("UPDATE cards SET status='stale', review_status='veraltet' WHERE scope=? AND document_id=? "
-                            "AND status='active'", (scope, old_doc))
+                            "AND status='active' AND course_id IS NULL", (scope, old_doc))
             n = cur.rowcount
         if n:
             from ..services.radar import add_review
@@ -176,7 +186,7 @@ class Learning:
         return dict(r) if r else None
 
     def due_cards(self, scope: str, document_ids: list[str] | None = None, limit: int = 10) -> list[dict]:
-        sql = "SELECT * FROM cards WHERE scope=? AND status='active' AND due<=?"
+        sql = "SELECT * FROM cards WHERE scope=? AND status='active' AND due<=? AND (course_id IS NULL OR course_id IN (SELECT id FROM courses WHERE status='aktiv'))"
         params: list = [scope, _today().isoformat()]
         if document_ids:
             sql += f" AND document_id IN ({','.join('?' * len(document_ids))})"
@@ -191,12 +201,31 @@ class Learning:
             raise ValueError(f"Karte {card_id} unbekannt")
         interval, ease, reps, lapses = schedule(k["interval_days"], k["ease"], k["reps"], k["lapses"], grade)
         due = (_today() + timedelta(days=round(interval))).isoformat()
+        exam = self.app.db.one("SELECT exam FROM courses WHERE id=?", (k["course_id"],)) if k["course_id"] else None
+        if exam and exam["exam"] and _today() + timedelta(days=1) < date.fromisoformat(exam["exam"]) <= date.fromisoformat(due):
+            due = (date.fromisoformat(exam["exam"]) - timedelta(days=1)).isoformat()  # vor der Prüfung noch einmal
         with self.app.db.tx() as c:
             c.execute("UPDATE cards SET interval_days=?, ease=?, reps=?, lapses=?, last_grade=?, due=? WHERE card_id=?",
                       (interval, ease, reps, lapses, grade, due, card_id))
             c.execute("INSERT INTO card_reviews(card_id, ts, grade, answer, verdict) VALUES (?,?,?,?,?)",
                       (card_id, iso(), grade, (answer or "")[:1000], verdict))
         return {"card_id": card_id, "due": due, "interval_days": interval}
+
+    def last_was_right(self, scope: str) -> str | None:
+        """Der Owner widerspricht der letzten Bewertung, nachdem die Abfrage schon zu ist."""
+        r = self.app.db.one("SELECT r.card_id FROM card_reviews r JOIN cards c ON c.card_id=r.card_id WHERE c.scope=? ORDER BY r.id DESC LIMIT 1", (scope,))
+        if r:
+            self.apply_grade(r["card_id"], 3, verdict="korrigiert")
+        return r["card_id"] if r else None
+
+    def waiting(self, conv) -> dict | None:
+        """Offene Abfrage. Eine Frage aus dem Takt verfällt nach ein paar Stunden, sonst hinge sie an jedem späteren Satz."""
+        q = (conv.state or {}).get("quiz")
+        if q and q.get("takt") and time.time() > q["bis"]:
+            self.app.sessions.set_state(conv.conv_id, {})
+            conv.state = {}
+            return None
+        return q
 
     def flag(self, card_id: str, reason: str = "") -> None:
         with self.app.db.tx() as c:
@@ -207,7 +236,8 @@ class Learning:
         db = self.app.db
         today = _today().isoformat()
         rows = db.query("SELECT deck, document_id, COUNT(*) n, SUM(CASE WHEN due<=? THEN 1 ELSE 0 END) faellig, "
-                        "SUM(CASE WHEN reps>=2 THEN 1 ELSE 0 END) sitzt FROM cards WHERE scope=? AND status='active' "
+                        "SUM(CASE WHEN reps>=2 THEN 1 ELSE 0 END) sitzt FROM cards WHERE scope=? AND status='active' AND due<'9999' "
+                        "AND (course_id IS NULL OR course_id IN (SELECT id FROM courses WHERE status='aktiv')) "
                         "GROUP BY document_id ORDER BY deck", (today, scope))
         week = iso(utcnow() - timedelta(days=7))
         rev = db.one("SELECT COUNT(*) n, SUM(CASE WHEN r.grade>=3 THEN 1 ELSE 0 END) ok FROM card_reviews r JOIN cards c "
@@ -230,33 +260,69 @@ class Learning:
 
     # ---------------- Geführte Abfrage ----------------
     def _ask(self, card: dict, i: int, n: int) -> str:
-        return f"Frage {i}/{n} ({card['deck']}):\n{card['question']}"
+        return (f"Frage {i}/{n} ({card['deck']}):" if n > 1 else f"{card['deck']}:") + f"\n{card['question']}"
 
-    def start(self, conv, document_ids: list[str] | None = None) -> str:
-        app = self.app
-        cards = self.due_cards(conv.scope, document_ids, self.cfg.session_cards)
+    def begin(self, conv, ids: list[str], **more) -> str:
+        """Eine Abfrage über diese Karten beginnen. more: takt (kam von selbst, bis = gilt bis), exam (Probeklausur eines Kurses)."""
+        state = {"quiz": {"cards": ids, "i": 0, "richtig": 0, "teilweise": 0, "falsch": 0, "await_grade": False, "last": None, **more}}
+        self.app.sessions.set_state(conv.conv_id, state)
+        conv.state = state
+        return self._ask(self.get(ids[0]), 1, len(ids))
+
+    @staticmethod
+    def _source(card: dict) -> str:
+        from .course import page
+        if card["course_id"]:
+            return f" ({page(card['locator'])})" if card["locator"] else ""
+        return f" [{card['document_id']}@{card['locator']}]"
+
+    def _from_courses(self, conv, course: int | None = None) -> tuple[str, list[dict]]:
+        """Karten aller aktiven Kurse abwechselnd, dazwischen einzelne Stapel ohne Kurs."""
+        intros, cards, skip, opened = [], [], set(), set()
+        loose = [k for k in self.due_cards(conv.scope, None, 200) if not k["course_id"]] if not course else []
+        while len(cards) < self.cfg.session_cards:
+            got = self.app.courses.pick(conv.scope, skip, [course] if course else None, opened)
+            if got:
+                intros += [got[0]] if got[0] else []
+                cards.append(got[1])
+                skip.add(got[1]["card_id"])
+            if loose:
+                cards.append(loose.pop(0))
+            elif not got:
+                break
+        return "\n\n".join(intros), cards[:self.cfg.session_cards]
+
+    def start(self, conv, document_ids: list[str] | None = None, course: int | None = None) -> str:
+        app, lesson = self.app, ""
+        if course or document_ids is None and app.courses.list(conv.scope, "aktiv"):
+            lesson, cards = self._from_courses(conv, course)
+        else:
+            cards = self.due_cards(conv.scope, document_ids, self.cfg.session_cards)
         if not cards and document_ids:
             # nichts fällig -> zum Üben die am längsten nicht gesehenen Karten
-            q = (f"SELECT * FROM cards WHERE scope=? AND status='active' AND document_id IN "
+            q = (f"SELECT * FROM cards WHERE scope=? AND status='active' AND due<'9999' AND document_id IN "
                  f"({','.join('?' * len(document_ids))}) ORDER BY due LIMIT ?")
             cards = [dict(r) for r in app.db.query(q, (conv.scope, *document_ids, self.cfg.session_cards))]
         if not cards:
             total = app.db.one("SELECT COUNT(*) n FROM cards WHERE scope=? AND status='active'", (conv.scope,))["n"]
+            if app.courses.list(conv.scope) and not document_ids:
+                return "Gerade ist nichts offen. Die nächste Einheit wird im Hintergrund vorbereitet und kommt dann von selbst.\n" + app.courses.text(conv.scope)
             if not total:
                 return ("Es gibt noch keine Lernkarten. Schick mir ein Skript oder schreib z. B. "
                         "„Erstelle Lernkarten aus D3“.")
             return "Heute ist nichts fällig. Wer trotzdem üben will: „lernen D3“."
-        state = {"quiz": {"cards": [c["card_id"] for c in cards], "i": 0, "richtig": 0, "teilweise": 0, "falsch": 0,
-                          "await_grade": False, "last": None}}
-        app.sessions.set_state(conv.conv_id, state)
-        conv.state = state
+        first = self.begin(conv, [c["card_id"] for c in cards])
         intro = (f"Abfrage: {len(cards)} Karten. Antworte frei – „weiß nicht“ zeigt die Lösung, "
                  "„fertig“ beendet, „Karte falsch“ meldet eine fehlerhafte Karte.\n\n")
-        return intro + self._ask(cards[0], 1, len(cards))
+        return (lesson + "\n\n" if lesson else "") + intro + first
 
     def _finish(self, conv, q: dict, prefix: str = "") -> str:
         self.app.sessions.set_state(conv.conv_id, {})
         conv.state = {}
+        if q.get("takt"):  # kam von selbst: keine Rundenbilanz für eine einzelne Frage
+            return prefix.strip() or "Gut, dann später weiter."
+        if q.get("exam"):
+            return self._result(q)
         done = q["richtig"] + q["teilweise"] + q["falsch"]
         nxt = self.app.db.one("SELECT MIN(due) d FROM cards WHERE scope=? AND status='active' AND due>?",
                               (conv.scope, _today().isoformat()))["d"]
@@ -264,10 +330,23 @@ class Learning:
         return (prefix + f"Runde beendet: {done} Karten – {q['richtig']} richtig, {q['teilweise']} teilweise, {q['falsch']} falsch."
                 + tail)
 
+    def _result(self, q: dict) -> str:
+        """Auswertung der Probeklausur."""
+        done = q["richtig"] + q["teilweise"] + q["falsch"]
+        if not done:
+            return "Probeklausur abgebrochen, noch keine Antwort gewertet."
+        score = round(100 * (q["richtig"] + q["teilweise"] / 2) / done)
+        out = f"Probeklausur: {score} % ({q['richtig']} richtig, {q['teilweise']} teilweise, {q['falsch']} falsch" + (f", {len(q['cards']) - done} offen" if done < len(q["cards"]) else "") + ")"
+        wrong = [self.get(i) for i in q.get("wrong", [])]
+        if wrong:
+            out += "\n\nDas saß noch nicht:" + "".join(f"\n• {k['question']}\n  → {k['answer']}{self._source(k)}" for k in wrong[:10] if k)
+            out += "\n\nDiese Karten kommen jetzt wieder öfter dran."
+        return out
+
     def _grade_llm(self, card: dict, answer: str) -> tuple[str, str]:
         out = self.app.llm.json([{"role": "system", "content": GRADE_SYSTEM},
                                  {"role": "user", "content": f"Frage: {card['question']}\nMusterlösung: {card['answer']}\n"
-                                                             f"Antwort: {answer}"}], GRADE_SCHEMA, max_tokens=160)
+                                                             f"Antwort: {answer}"}], GRADE_SCHEMA, max_tokens=300)
         return out["bewertung"], out.get("feedback", "")
 
     def answer(self, conv, text: str) -> str | None:
@@ -281,6 +360,11 @@ class Learning:
                          text, MEANINGS, {"fertig": "beenden", "weiß nicht": "weiss_nicht", "doch richtig": "doch_richtig"})
         if art == "anderes":
             return None
+        if art == "erklaeren" and now and not q.get("exam"):
+            try:
+                return self.app.courses.explain(now, text) + f"\n\nZurück zur Frage:\n{now['question']}"
+            except Exception:  # Modell weg: dann wenigstens die Lösung
+                return f"Ich kann gerade nicht erklären. Musterlösung: {now['answer']}"
         if art == "beenden":
             return self._finish(conv, q)
         if art == "karte_falsch" and q.get("last"):
@@ -325,14 +409,14 @@ class Learning:
                     q["pending_answer"] = text
                     self.app.sessions.set_state(conv.conv_id, state)
                     conv.state = state
-                    return (f"Musterlösung: {card['answer']} [{card['document_id']}@{card['locator']}]\n\n"
+                    return (f"Musterlösung: {card['answer']}{self._source(card)}\n\n"
                             "Wie gut wusstest du es? 1 nicht · 2 schwer · 3 gut · 4 leicht")
             else:
                 q["await_grade"] = True
                 q["pending_answer"] = text
                 self.app.sessions.set_state(conv.conv_id, state)
                 conv.state = state
-                return (f"Musterlösung: {card['answer']} [{card['document_id']}@{card['locator']}]\n\n"
+                return (f"Musterlösung: {card['answer']}{self._source(card)}\n\n"
                         "Wie gut wusstest du es? 1 nicht · 2 schwer · 3 gut · 4 leicht")
 
         self.app.executor.run("learning.review", {"card_id": card["card_id"], "grade": grade, "verdict": verdict,
@@ -340,12 +424,18 @@ class Learning:
         q[verdict] += 1
         q["last"], q["last_verdict"] = card["card_id"], verdict
         q["i"] += 1
+        if q.get("exam"):
+            if verdict != "richtig":
+                q.setdefault("wrong", []).append(card["card_id"])
+            self.app.sessions.set_state(conv.conv_id, state)
+            conv.state = state
+            return self._finish(conv, q) if q["i"] >= len(cards) else "Notiert.\n\n" + self._ask(self.get(cards[q["i"]]), q["i"] + 1, len(cards))
         icon = {"richtig": "Richtig.", "teilweise": "Teilweise.", "falsch": "Nicht ganz."}[verdict]
         if art == "weiss_nicht" and verdict == "falsch":
             icon = "Dann zur Auflösung."
         fb = f" {feedback}" if feedback else ""
-        msg = f"{icon}{fb}\nMusterlösung: {card['answer']} [{card['document_id']}@{card['locator']}]"
-        if verdict == "falsch" and cards.count(card["card_id"]) < 2:
+        msg = f"{icon}{fb}\nMusterlösung: {card['answer']}{self._source(card)}"
+        if verdict == "falsch" and not q.get("takt") and cards.count(card["card_id"]) < 2:
             cards.append(card["card_id"])  # am Ende der Runde noch einmal
         if verdict != "richtig" and self.cfg.llm_grading and art != "weiss_nicht":
             msg += "\n(Falsch bewertet? „doch richtig“)"
