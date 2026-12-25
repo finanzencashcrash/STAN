@@ -205,6 +205,7 @@ class VisionConfig:
     base_url: str = "http://127.0.0.1:8082"
     max_tokens: int = 500
     timeout_s: int = 300
+    sort: bool = True                 # Bilder ohne Text in Bilder/ oder Dokumente/ einsortieren (nur Owner, braucht pc.enabled)
     save_description: bool = True     # Beschreibung als durchsuchbares Dokument ablegen
 
 

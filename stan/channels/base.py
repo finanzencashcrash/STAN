@@ -51,6 +51,20 @@ def mergeable(msg: Inbound) -> bool:
     return bool(msg.text.strip()) and not msg.attachments and not msg.voice and not NO_MERGE.match(msg.text)
 
 
+MAX_PICTURES = 30
+
+
+def pictures(msg: Inbound) -> bool:
+    """Nur Bilder, höchstens mit Bildunterschrift: Ein Album kommt als viele einzelne Nachrichten an."""
+    from ..connectors.vision import image_mime
+    return bool(msg.attachments) and not msg.voice and not msg.problem and not NO_MERGE.match(msg.text) and all(image_mime(name) for name, _ in msg.attachments)
+
+
+def belongs(a: Inbound, b: Inbound) -> bool:
+    """Gehört b noch zur selben Nachricht wie a?"""
+    return (mergeable(a) or pictures(a)) and (mergeable(b) or pictures(b)) and len(a.attachments) + len(b.attachments) <= MAX_PICTURES
+
+
 # Reine Auskünfte und Schalter: brauchen weder Modell noch Gespräch und warten deshalb auf nichts
 AT_ONCE = re.compile(r"^\s*[/!](stop|weiter|status|hilfe|help|freigaben|erinnerungen|aufgaben|docs|dokumente)\b", re.I)
 # gilt einer Freigabefrage, nicht der laufenden Arbeit
@@ -226,18 +240,18 @@ class ChannelHub:
         while True:
             item = q.get()
             wait = self.app.cfg.whatsapp.debounce_s if item.msg.channel == "whatsapp" else 0
-            if wait > 0 and mergeable(item.msg):
+            if wait > 0 and (mergeable(item.msg) or pictures(item.msg)):
                 # Kurz warten: „Hey“ + „kannst du…“ + „und morgen?“ werden ein Turn statt drei
                 while True:
                     try:
-                        nxt = q.get(timeout=wait)
+                        nxt = q.get(timeout=wait * 2 if item.msg.attachments else wait)  # Bilder müssen erst geladen werden
                     except queue.Empty:
                         break
-                    if not mergeable(nxt.msg) or nxt.ident != item.ident:
+                    if not belongs(item.msg, nxt.msg) or nxt.ident != item.ident:
                         _put_back(q, nxt)
                         break
                     m, n = item.msg, nxt.msg
-                    item = Item(replace(m, text=f"{m.text}\n{n.text}", message_id=n.message_id, quoted=m.quoted or n.quoted), item.ident, nxt.reply,
+                    item = Item(replace(m, text=f"{m.text}\n{n.text}".strip(), attachments=[*m.attachments, *n.attachments], message_id=n.message_id, quoted=m.quoted or n.quoted), item.ident, nxt.reply,
                                 item.ids + nxt.ids, item.note or nxt.note)
             self._busy.add(key)
             try:

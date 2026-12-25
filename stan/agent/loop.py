@@ -139,6 +139,7 @@ class Agent:
         new_docs: list[str] = []
         ingest_notes: list[str] = []
         seen_images: list[str] = []
+        sorted_images: list[dict] = []
         for filename, data in attachments or []:
             note, doc_id = self._ingest(conv, filename, data)
             ingest_notes.append(note)
@@ -147,12 +148,18 @@ class Agent:
             else:  # das Modell muss davon wissen, sonst antwortet es, als wäre nichts gekommen
                 live = live or Live()
                 live.note = f"{live.note}\nDatei aus dieser Nachricht: {note}".strip()
+            if not text:
+                if pic := self._sort_picture(conv, filename, data, doc_id):
+                    sorted_images.append(pic)
+                continue
             desc = self._look(conv, filename, data, text, doc_id)
             if desc:
                 seen_images.append(desc)
-        if seen_images and not text:
-            reply = "\n\n".join(seen_images)
-            app.sessions.add(conv.conv_id, "user", f"[Bild gesendet: {', '.join(new_docs) or 'ohne Ablage'}]")
+        if sorted_images:
+            from ..services import pictures
+            reply = pictures.summary(sorted_images)
+            where = ", ".join(f"{s['doc'] or 'ohne Ablage'}" + (f" liegt in {s['pfad']}" if s.get("pfad") else "") for s in sorted_images)
+            app.sessions.add(conv.conv_id, "user", f"[Bild gesendet: {where}]")
             app.sessions.add(conv.conv_id, "assistant", reply)
             ws = broker.resolve_working_set(app, conv, "", new_docs)
             app.sessions.set_working_set(conv.conv_id, ws)
@@ -241,6 +248,45 @@ class Agent:
             desc = app.vision.describe(data, mime, question)
         except Exception as exc:
             return f"Bild nicht auswertbar: {exc}"
+        self._keep_description(conv, filename, doc_id, desc)
+        hint = ""
+        if doc_id and self._files_pictures(conv):
+            from ..services import pictures
+            hint = f"\n(Liegt noch in keinem Ordner auf dem PC. Einsortieren: pc_write mit aus={doc_id}. Vorhandene Ordner: {', '.join(pictures.known(app.pc.home)[:20]) or 'keine'})"
+        return f"Bild {doc_id or filename}:\n{desc}{hint}"
+
+    def _files_pictures(self, conv) -> bool:
+        return conv.role == "owner" and self.app.cfg.pc.enabled and self.app.cfg.vision.sort
+
+    def _sort_picture(self, conv, filename: str, data: bytes, doc_id: str | None) -> dict | None:
+        """Bild ohne Auftrag: kurz ansehen und in den passenden Ordner legen."""
+        from ..connectors.vision import image_mime
+        from ..services import pictures
+        app = self.app
+        mime = image_mime(filename)
+        if not mime or not app.vision.enabled:
+            return None
+        out = {"doc": doc_id, "kurz": "", "ordner": None, "pfad": None}
+        files = bool(doc_id) and self._files_pictures(conv)
+        day, exact = pictures.when(data)
+        try:
+            got = app.vision.sort(data, mime, f"{'Taken' if exact else 'Sent (date taken unknown)'}: {day:%d.%m.%Y %H:%M}", pictures.known(app.pc.home) if files else [])
+        except Exception as exc:
+            return out | {"kurz": f"Bild {doc_id or filename} nicht auswertbar: {exc}"}
+        out["kurz"] = got["kurz"] or "Bild ohne erkennbaren Inhalt"
+        self._keep_description(conv, filename, doc_id, f"{got['titel']}\n{got['beschreibung']}".strip())
+        if files and got["ordner"]:
+            try:
+                if done := pictures.file(app, conv.scope, doc_id, filename, data, got["ordner"], got["titel"]):
+                    out["pfad"], out["ordner"] = str(done[0]), done[1]
+            except Exception as exc:
+                log.warning("Bild nicht einsortiert: %s", exc)
+            if not out["pfad"]:
+                out["kurz"] += " (Einsortieren hat nicht geklappt, das Bild ist aber in STAN gespeichert.)"
+        return out
+
+    def _keep_description(self, conv, filename: str, doc_id: str | None, desc: str) -> None:
+        app = self.app
         if app.cfg.vision.save_description and doc_id:
             try:
                 md = f"# Bildbeschreibung zu {doc_id} ({filename})\n\n{desc}\n"
@@ -250,7 +296,6 @@ class Agent:
                                  role="shared" if conv.role == "shared" else "runtime")
             except Exception as exc:
                 log.info("Bildbeschreibung nicht abgelegt: %s", exc)
-        return f"Bild {doc_id or filename}:\n{desc}"
 
     def _research(self, conv, text: str) -> str:
         app = self.app

@@ -362,7 +362,11 @@ Ein zweiter llama-server mit Vision-Modell (z. B. Qwen2.5-VL-7B Q4 + mmproj, ca.
 2. `systemctl --user enable --now stan-vision`
 3. `stan.yaml`: `vision: {enabled: true}`
 
-Schickst du ein Foto ohne Text, beschreibt STAN es, inklusive lesbarer Texte und Zahlen. Mit Frage
+Schickst du Bilder ohne Text, sortiert STAN sie auf dem PC ein und sagt in einem Satz, was drauf ist und wo es liegt. Mehrere
+Bilder hintereinander beantwortet er zusammen. Den Ordner wählt das Vision-Modell nach Inhalt, Datum und den Ordnern, die es in
+`Bilder` und `Dokumente` schon gibt. Der Dateiname beginnt mit dem Datum: Aufnahmedatum aus der Datei, sonst der Tag, an dem du es
+schickst (WhatsApp entfernt das Aufnahmedatum, außer du schickst das Bild als Dokument). Überschrieben wird nichts. Falsch
+einsortiert: „leg das nach …“. Abschalten: `vision: {sort: false}`. Mit Text dabei macht STAN, was du schreibst. Mit Frage
 („wann ist die Deadline?“) fließt die Beschreibung in die Antwort ein. Die Beschreibung wird als
 durchsuchbares Dokument abgelegt. Auf CPU dauert ein Bild je nach Modell 20–90 Sekunden.
 
