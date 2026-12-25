@@ -107,6 +107,10 @@ CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein ger
 class LLMBadOutput(LLMError):
     """Das Modell hat geantwortet, aber unbrauchbar (abgeschnitten, kein JSON): Ein zweiter, kürzerer Versuch lohnt sich."""
 
+    def __init__(self, message: str, partial: str = ""):
+        super().__init__(message)
+        self.partial = partial  # was bis dahin geschrieben war
+
 
 class LLMUnavailable(LLMError):
     pass
@@ -371,7 +375,7 @@ class LLMClient:
         if not text:
             raise LLMBadOutput("leere strukturierte Ausgabe")
         if comp.finish_reason == "length":
-            raise LLMBadOutput("strukturierte Ausgabe abgeschnitten")
+            raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", text)
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:

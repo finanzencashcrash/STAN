@@ -317,6 +317,47 @@ def test_one_cut_off_step_does_not_cost_the_whole_round(e):
     assert any("kam nicht an" in x for x in last) and any(x.startswith("Ergebnis von calc") for x in last)  # weiß noch, was davor war
 
 
+def test_steps_that_are_too_long_never_block_an_order(e):
+    """Der Auftrag hing nach 201 Schritten, weil derselbe zu lange Schritt immer wieder an derselben Stelle abriss."""
+    from stan.llm.client import LLMBadOutput
+
+    def cut(messages):
+        raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", '{"action": "create_file", "args": {"content": "Liste ' + "x" * 900 + " ENDE")
+    tid = _job(e)
+    w = Worker(e.app)
+    e.app.llm.steps = [cut, cut, cut]
+    w.jobs()
+    assert e.app.ledger.get(tid).status == "ready" and e.app.ledger.get(tid).attempts == 0  # nächste Runde statt Fehlversuch
+    a, b, c = e.app.llm.json_max_tokens[-3:]
+    assert b > a == c
+    seen = e.app.llm.calls[-1][1][-1]["content"]
+    assert "create_file" in seen and "ENDE" in seen and "Nichts davon wurde ausgeführt" in seen
+    e.app.llm.steps = [cut, dict(DONE)]
+    w.jobs()
+    assert "in kleinen Teilen" in e.app.llm.calls[-1][1][1]["content"]
+    assert e.app.ledger.get(tid).status == "done" and "Alles erledigt" in e.wa.texts[-1]
+
+
+def test_model_that_only_produces_too_long_steps_still_reports(e):
+    from stan.llm.client import LLMBadOutput
+
+    def cut(messages):
+        raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", "x" * 500)
+    tid = _job(e)
+    e.app.llm.steps = [cut] * 40
+    for _ in range(6):
+        Worker(e.app).jobs()
+    assert e.app.ledger.get(tid).status == "done" and "nicht fertig geworden" in e.wa.texts[-1]
+
+
+def test_order_stuck_on_a_too_long_step_goes_on_after_a_restart(e):
+    tid = _job(e)
+    with e.app.db.tx() as c:
+        c.execute("UPDATE tasks SET status='blocked', attempts=3, last_error='strukturierte Ausgabe abgeschnitten'")
+    e.app.ledger.revive_busy()
+    assert e.app.ledger.get(tid).status == "ready" and e.app.ledger.get(tid).attempts == 0
+
+
 def test_errors_spread_over_a_long_job_do_not_add_up(e):
     from stan.llm.client import LLMError
 

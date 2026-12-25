@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import jsonschema
 
-from ..llm.client import LLMBusy, LLMError, LLMUnavailable
+from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, addresses, canonical_json, clip, new_id, sha256_bytes
 
@@ -34,7 +34,7 @@ log = logging.getLogger("stan.job")
 
 MAX_ROUNDS, MAX_HOURS, ROUND_STEPS, IDLE_ROUNDS = 40, 5, 16, 2
 # Zusammen höchstens die Hälfte des Arbeitsspeichers (16k), damit je Runde mehrere Ergebnisse Platz haben
-NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS = 7000, 3000, 2400, 2000, 1700, 4200
+NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS, LONG_STEP_TOKENS = 7000, 3000, 2400, 2000, 1700, 4200, 7000
 LIMITS = {"mail_draft": 80, "set_reminder": 50, "kairos_capture": 50}
 # Alles, was STAN kann, geht auch hier. Ausgenommen ist nur, was selbst einen Lauf oder ein Gespräch startet – mit Grund, ein Test prüft das
 NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "work_list": "die Einträge arbeitet dieser Lauf selbst ab", "check_run": "der Lauf erledigt das Nachsehen selbst",
@@ -359,7 +359,7 @@ def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str],
 def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: Kind, news=None) -> dict | None:
     """Bis zum Ende dieser Runde arbeiten. Ergebnis = fertiger Bericht, None = es geht weiter."""
     from ..agent.broker import date_help, documents_line, facts_block, open_items_block, profile_block, signature, skills_line, strip_log, tools_block
-    from ..agent.loop import CHARS_PER_TOKEN, NUMBERS_HINT, READS, RESULT_PREFIX, as_call, explain_invalid, fit_messages, proves
+    from ..agent.loop import CHARS_PER_TOKEN, NUMBERS_HINT, READS, RESULT_PREFIX, as_call, explain_invalid, fit_messages, proves, too_long
     from ..agent.numbers import FORMAL_HINT, TOKEN, formal, unsupported
     from ..agent.tools import TOOLS, TurnContext, invented, run_tool, tools_for, trusted
     from ..ops.trust import ORDERED
@@ -407,7 +407,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
     used: dict[str, int] = {}
     for x in p["log"]:
         used[x["n"]] = used.get(x["n"], 0) + 1
-    fresh = invalid = 0
+    fresh = invalid = cuts = 0
     asked_formal, acted, counted = False, None, False
     visible: set[str] = set()  # Aufrufe, deren Ergebnis in dieser Runde noch dasteht
 
@@ -487,9 +487,17 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
         schema = {"oneOf": variants}
         room = int(n_ctx - 100 - size())
         try:
-            d = app.llm.json(messages, schema, slot=slot, max_tokens=max(700, min(STEP_TOKENS, room)), priority="background", wait_s=900)
+            d = app.llm.json(messages, schema, slot=slot, max_tokens=max(700, min(LONG_STEP_TOKENS if cuts == 1 else STEP_TOKENS, room)), priority="background", wait_s=900)
         except (LLMUnavailable, LLMBusy):
             raise
+        except LLMBadOutput as exc:  # zu lang: einmal mit mehr Platz, dann in Teilen. Daran bleibt kein Auftrag hängen, die nächste Runde fängt frisch an
+            cuts += 1
+            log.info("Schritt abgerissen: %s", exc)
+            if cuts > 2:
+                p["notes"].append(f"[Runde {p['round']}] Ein Schritt war dreimal zu lang und wurde nicht ausgeführt, er begann mit: {clip(exc.partial, 200)} Beim nächsten Mal in kleinen Teilen.")
+                break
+            messages.append({"role": "user", "content": too_long(exc)})
+            continue
         except LLMError as exc:  # ein misslungener Schritt kostet nicht die ganze Runde
             invalid += 1
             log.info("Schritt misslungen: %s", exc)

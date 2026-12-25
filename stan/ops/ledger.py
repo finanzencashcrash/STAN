@@ -200,7 +200,8 @@ class Ledger:
     def revive_busy(self) -> int:
         with self.db.tx() as c:
             return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? "
-                             "WHERE status='blocked' AND last_error LIKE '%belegt%'", (iso(),)).rowcount
+                             "WHERE status='blocked' AND last_error LIKE '%belegt%' "
+                             "OR status='blocked' AND max_attempts>1 AND last_error LIKE '%strukturierte Ausgabe%'", (iso(),)).rowcount
 
     HEAL_AFTER_H, HEAL_DAYS, DROP_DAYS = 6, 4, 14
 

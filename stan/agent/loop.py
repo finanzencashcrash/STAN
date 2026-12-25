@@ -725,7 +725,7 @@ class Agent:
                         steps.append({"error": str(exc)})
                         invalid += 1
                         if isinstance(exc, LLMBadOutput) and invalid <= 2:
-                            messages.append({"role": "user", "content": TOO_LONG})
+                            messages.append({"role": "user", "content": too_long(exc)})
                             continue
                         forced_reason = "Schrittentscheidung ungültig"
                         break
@@ -978,6 +978,17 @@ NO_ANSWER = "Ich habe mich dabei verheddert und keine Antwort zustande gebracht.
 PLACEHOLDERS = ("keiner", "-", "D0", "M0", "ENT0", "K0", "T0", "N0", "L0", "A0", "R0", 0)  # stehen nur da, wenn es nichts gibt
 TOO_LONG = ("Dieser Schritt kam nicht an, er war zu lang. Noch einmal, kürzer. Lange Texte in Teilen schreiben: erst create_file mit dem Anfang, "
             "dann edit_document mit anhaengen.")
+
+
+def too_long(exc: Exception) -> str:
+    """Dem Modell zeigen, was es schreiben wollte und wo es abriss. Ohne das schreibt es denselben zu langen Schritt noch einmal."""
+    text = getattr(exc, "partial", "")
+    if not text:
+        return TOO_LONG
+    return (f"{TOO_LONG}\nNichts davon wurde ausgeführt. Dein Versuch ({len(text)} Zeichen, dann war Schluss) begann mit:\n{text[:300]}\n… und riss ab bei:\n…{text[-200:]}\n"
+            "Wiederholt sich darin etwas, hör vorher auf. Sonst nimm diesmal höchstens die Hälfte davon.")
+
+
 TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
 HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dann aber mit leerem Arbeitsspeicher. Schreib dir auf: "
              "auftrag = was der Owner insgesamt will, mit allen Kriterien und Grenzen und dem, was am Ende vorliegen soll (Kennungen D… nennen). "
