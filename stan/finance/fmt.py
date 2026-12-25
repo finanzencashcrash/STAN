@@ -16,7 +16,7 @@ def eur(x: float | None, exact: bool = False) -> str:
         return f"{_de(round(x / 10) * 10 if not exact and a >= 100 else x)} €"
     if a >= 1e6:
         return f"{_de(x / 1e6, 1 if a < 1e7 else 0)} Mio. €"
-    step = 100 if a < 10000 else 1000
+    step = 10 if a < 10000 else 1000  # 1.250 € bleiben 1.250 €, sonst stünde bei Monatsbeträgen etwas anderes da als gerechnet wird
     return f"{_de(round(x / step) * step)} €"
 
 

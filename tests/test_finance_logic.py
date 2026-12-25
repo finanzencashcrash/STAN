@@ -61,6 +61,11 @@ def test_numbers_in_everyday_text():
     assert ask("o_nutzung", "ich will da wohnen").value == "Selbstnutzung" and ask("rentenalter", "40").value == 40
 
 
+def test_amounts_are_shown_as_they_are_used():
+    from stan.finance.fmt import eur
+    assert [eur(x) for x in (950, 1250, 2834, 12345, 1.25e6)] == ["950 €", "1.250 €", "2.830 €", "12.000 €", "1,2 Mio. €"]
+
+
 def test_gross_salary_is_not_taken_as_net(app):
     c = conv(app)
     r = say(app, c, "/plan", "29", "1", "3500 brutto")
