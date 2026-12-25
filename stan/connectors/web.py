@@ -133,7 +133,8 @@ class Web:
                 if part.lower() not in ("owner",) and re.search(rf"\b{re.escape(part.lower())}\b", q):
                     terms.add(part)
         terms.update(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", query))
-        terms.update(re.findall(r"\+?\d[\d /-]{6,}\d", query))
+        nr = re.sub(r"\b(19|20)\d\d\b(-\d\d-\d\d)?", " x ", query)  # Jahre und Daten sind keine Telefonnummern („Zinsen 2025 2026“)
+        terms.update(re.findall(r"\+?\d[\d /-]{6,}\d", nr))
         for num in app.cfg.whatsapp.owner_numbers:
             if num[-6:] in re.sub(r"\D", "", query):
                 terms.add("eigene Telefonnummer")
@@ -432,7 +433,7 @@ class Web:
         lat, lon, name = co
         with self.app.http(timeout=15) as h:
             r = h.get("https://api.open-meteo.com/v1/forecast", params={
-                "latitude": lat, "longitude": lon, "timezone": "Europe/Berlin", "forecast_days": max(1, min(days, 7)),
+                "latitude": lat, "longitude": lon, "timezone": "Europe/Berlin", "forecast_days": max(1, min(days, 16)),
                 "current": "temperature_2m,weather_code,wind_speed_10m",
                 "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum"})
         _ok(r, "Wetterdienst")

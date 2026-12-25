@@ -179,7 +179,7 @@ class Google:
             raise GoogleError(f"Unbekannte Kennung {handle}")
         return r["ext_id"], json.loads(r["data"])
 
-    def recent_handles(self, kind: str, limit: int = 80) -> list[str]:
+    def recent_handles(self, kind: str, limit: int = 5000) -> list[str]:
         rows = self.app.db.query("SELECT handle FROM ext_refs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                                  (kind, limit))
         return [r["handle"] for r in rows]
@@ -363,6 +363,12 @@ class Google:
     def mail_mark(self, handles: list[str], add: list[str], remove: list[str]) -> int:
         """Gelesen, archiviert, markiert, einsortiert: alles nur Label, jederzeit umkehrbar."""
         ids = [self.resolve(h, "mail")[0] for h in handles]
+        if "INBOX" in add:  # zurück in den Posteingang heißt auch: raus aus dem Papierkorb
+            def back(i):
+                if "TRASH" in self._req("GET", f"{GMAIL}/messages/{i}", params={"format": "minimal"}).get("labelIds", []):
+                    self._req("POST", f"{GMAIL}/messages/{i}/untrash")
+            self._each(back, ids)
+            remove = [*remove, "SPAM"]
         self._req("POST", f"{GMAIL}/messages/batchModify", json={"ids": ids, "addLabelIds": add, "removeLabelIds": remove})
         return len(ids)
 
@@ -396,7 +402,7 @@ class Google:
     def _ids(self, query: str, limit: int) -> list[str]:
         ids, token = [], None
         while len(ids) < limit:
-            params = {"q": query, "maxResults": min(100, limit - len(ids))}
+            params = {"q": query, "maxResults": min(100, limit - len(ids)), **({"includeSpamTrash": "true"} if re.search(r"\bin:(trash|spam|anywhere)\b", query) else {})}
             if token:
                 params["pageToken"] = token
             data = self._req("GET", f"{GMAIL}/messages", params=params)

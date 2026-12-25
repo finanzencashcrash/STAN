@@ -9,7 +9,10 @@ import re
 import zipfile
 
 FORMATS = ["pdf", "docx", "xlsx", "csv", "md", "txt"]
-MIME = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+_VIA = "Als {0} anlegen, mit pc_write aus=D… auf den PC legen und dort mit pc_shell umwandeln (soffice --headless --convert-to {1})"
+OTHER = {**{f: _VIA.format("docx", f) for f in ("doc", "odt", "rtf", "epub")}, **{f: _VIA.format("xlsx", f) for f in ("xls", "ods")},
+         **dict.fromkeys(("pptx", "ppt", "odp", "zip", "png", "jpg", "jpeg", "gif", "webp", "mp3", "mp4", "exe"), "Das geht nur mit einem Programm auf dem PC (pc_shell), oder nimm pdf")}
+MIME = {"html": "text/html", "ics": "text/calendar", "json": "application/json", "pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "csv": "text/csv",
         "md": "text/markdown", "txt": "text/plain", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
 _SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
@@ -278,8 +281,11 @@ def to_csv(text: str) -> bytes:
 
 def make(fmt: str, text: str, css: str = "") -> bytes:
     """css: Aussehen für PDF und Word (look.py)."""
-    if fmt not in FORMATS:
-        raise ValueError(f"Format {fmt} nicht möglich ({', '.join(FORMATS)})")
+    if fmt in OTHER:
+        raise ValueError(f"{fmt} lässt sich nicht direkt schreiben. " + OTHER[fmt])
+    if fmt not in FORMATS:  # html, ics, json, svg, py …: der Inhalt ist die Datei
+        m = re.fullmatch(r"\s*```[\w+-]*\n(.*?)\n?```\s*", text, re.S)
+        return ((m[1] if m else text).strip("\n") + "\n").encode()
     if fmt in ("md", "txt"):
         return ((text if fmt == "md" else _plain(re.sub(r"(?m)^#{1,4}\s+", "", text))).strip() + "\n").encode()
     if fmt in ("pdf", "docx"):

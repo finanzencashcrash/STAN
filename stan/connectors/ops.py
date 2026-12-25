@@ -17,6 +17,7 @@ import httpx
 
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
+from ..services.reminders import RECUR, repeat_de
 from ..util import BERLIN, payload_hash
 from .google import GoogleError, build_times, fmt_when
 from .web import WebError
@@ -231,14 +232,12 @@ def _event_body(a: dict) -> tuple[dict, dict]:
     if a.get("repeat"):
         rule = {"daily": "FREQ=DAILY", "weekdays": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "weekly": "FREQ=WEEKLY",
                 "biweekly": "FREQ=WEEKLY;INTERVAL=2", "monthly": "FREQ=MONTHLY", "yearly": "FREQ=YEARLY"}[a["repeat"]]
+        if (n := a.get("alle") or 1) > 1 and a["repeat"] != "weekdays":
+            rule = rule.replace(";INTERVAL=2", "") + f";INTERVAL={n * (2 if a['repeat'] == 'biweekly' else 1)}"
         if a.get("repeat_until"):
             rule += ";UNTIL=" + a["repeat_until"].replace("-", "") + ("" if t["_all_day"] else "T215959Z")
         body["recurrence"] = [f"RRULE:{rule}"]
     return body, t
-
-
-REPEAT_DE = {"daily": "täglich", "weekdays": "werktags", "weekly": "wöchentlich", "biweekly": "alle 2 Wochen",
-             "monthly": "monatlich", "yearly": "jährlich"}
 
 
 def _when_text(t: dict) -> str:
@@ -258,7 +257,7 @@ def _create_describe(app, a, scope):
         raise OperationError(f"Ungültige Zeitangabe: {exc}") from exc
     extra = "".join(f"\n{k}: {a[f]}" for k, f in (("Ort", "location"), ("Notiz", "description")) if a.get(f))
     if a.get("repeat"):
-        extra += f"\nWiederholung: {REPEAT_DE[a['repeat']]}" + (f" bis {a['repeat_until']}" if a.get("repeat_until") else "")
+        extra += f"\nWiederholung: {repeat_de(a['repeat'], a.get('alle'), a.get('repeat_until'))}"
     return f"Termin eintragen: {a['title']} – {_when_text(t)}", f"Titel: {a['title']}\nWann: {_when_text(t)}{extra}"
 
 
@@ -276,7 +275,7 @@ def _create(app, a, scope):
                             target_ref=f"gcal:{ev['handle']}")
     info = _call(app.google.event_create, body)
     return OpResult({"termin": info["handle"], "wann": info["when"],
-                     "titel": info["title"], **({"wiederholung": REPEAT_DE[a["repeat"]]} if a.get("repeat") else {})},
+                     "titel": info["title"], **({"wiederholung": repeat_de(a["repeat"], a.get("alle"), a.get("repeat_until"))} if a.get("repeat") else {})},
                     target_ref=f"gcal:{info['handle']}")
 
 
@@ -456,7 +455,7 @@ def register(ex) -> None:
         _mark, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, describe=_mark_describe, side_effects=["Labels im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
-        "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
+        "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
         _trash, roles={"owner", "runtime"}, approval="always", external=True, describe=_trash_describe,
         side_effects=["Mails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.trash_senders", {
@@ -473,14 +472,14 @@ def register(ex) -> None:
         "duration_min": {"type": "integer", "minimum": 5, "maximum": 1440},
         "location": {"type": "string", "maxLength": 300}, "description": {"type": "string", "maxLength": 4000},
         "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080},
-        "repeat": {"enum": list(REPEAT_DE)}, "repeat_until": DATE}
+        "repeat": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "repeat_until": DATE}
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
                           _create, roles={"owner", "runtime", "system"}, approval=_event_approval, external=True,
                           describe=_create_describe, side_effects=["Google-Kalender schreiben"]))
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: v for k, v in ev.items()
-                                                                                         if k not in ("repeat", "repeat_until")}, "serie": {"type": "boolean"}}},
+                                                                                         if k not in ("repeat", "alle", "repeat_until")}, "serie": {"type": "boolean"}}},
                           _update, roles={"owner", "runtime"}, approval=_event_approval, external=True,
                           describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
     ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],

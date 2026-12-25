@@ -57,6 +57,8 @@ class PC:
         """Echter Ort (Verknüpfungen aufgelöst). Geschütztes gibt es nicht."""
         p = Path(raw.strip()).expanduser()
         p = (p if p.is_absolute() else self.home / p).resolve()
+        if p == self.app.cfg.config_path.resolve():  # die eigenen Einstellungen darf er lesen und auf Wunsch ändern, Zugangsdaten stehen in secrets.env
+            return p
         if any(p == x or x in p.parents for x in self.private()):
             raise PCError(f"{raw} ist geschützt (Zugangsdaten, Browser-Profil oder STANs eigener Speicher)")
         return p
@@ -81,7 +83,8 @@ class PC:
 
     def work_folders(self) -> list[Path]:
         """Wo im Arbeitsbereich geschrieben werden darf: die sichtbaren Ordner des Owners, nichts, woraus Programme starten."""
-        own, code = self.private(), Path(__file__).resolve().parents[2]
+        from ..services.about import repo
+        own, code = self.private(), repo() or Path(__file__).resolve().parents[2]
         return [x for x in sorted(self.home.resolve().iterdir()) if x.is_dir() and not x.is_symlink() and not x.name.startswith(".") and x.name not in ("bin", "snap", "go")
                 and x != code and x not in code.parents and os.access(x, os.W_OK) and not any(x == p for p in own)]
 
@@ -189,14 +192,25 @@ class PC:
 
     def sensitive(self, p: Path) -> bool:
         """Ein Schreiben hier könnte später Programme starten oder STAN selbst verändern: nur mit „ja“."""
+        from ..services.about import repo
         home = self.home.resolve()
         if home not in p.parents:
             return True
-        code = Path(__file__).resolve().parents[2]
+        code = repo() or Path(__file__).resolve().parents[2]
         return (any(x.startswith(".") for x in p.relative_to(home).parts) or code in p.parents or p.suffix == ".desktop"
                 or p.is_file() and os.access(p, os.X_OK))
 
-    def write(self, p: Path, text: str) -> str | None:
+    def before(self, p: Path) -> bytes | None:
+        """Die zuletzt gesicherte Fassung einer Datei."""
+        for log in sorted((self.app.cfg.root / "pc-sicherung").glob("*/liste.txt"), reverse=True):
+            for line in reversed(log.read_text(encoding="utf-8").splitlines()):
+                stamp, _, rest = line.partition(" ")
+                kept, _, where = rest.partition(" <- ")
+                if where == str(p) and (log.parent / kept).is_file():
+                    return (log.parent / kept).read_bytes()
+        return None
+
+    def write(self, p: Path, text: str | bytes) -> str | None:
         """Schreiben mit Sicherung der alten Fassung. Gibt den Ort der Sicherung zurück."""
         saved = None
         if p.exists():
@@ -209,8 +223,8 @@ class PC:
         p.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".stan-", dir=p.parent)
         tmp = Path(name)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
         if p.exists():
             shutil.copymode(p, tmp)
         else:
@@ -240,9 +254,50 @@ def _shell_describe(app, a, scope):
     return "Befehl auf dem PC ausführen", f"{a['befehl']}\n(in {a.get('ordner') or 'deinem persönlichen Ordner'})"
 
 
-def _new_text(app, a) -> tuple[Path, str]:
-    from ..documents.ops import apply_edits
+def _target(app, a, scope) -> Path:
+    """Wohin geschrieben wird. Ein Dokument in einen Ordner gelegt behält seinen Namen."""
     p = _call(app.pc.path, a["pfad"])
+    if a.get("aus") and (p.is_dir() or a["pfad"].endswith("/")):
+        m = app.documents.manifest(scope, a["aus"]) or {}
+        p = p / (m.get("filename") or a["aus"])
+    return p
+
+
+def _checked(app, p: Path, data: str) -> None:
+    """Einstellungen, mit denen STAN nicht mehr startet, gar nicht erst schreiben."""
+    from ..config import load_config
+    fd, name = tempfile.mkstemp(suffix=".yaml", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        load_config(name)
+    except Exception as exc:
+        raise OperationError(f"So startet STAN nicht mehr, nichts geändert: {str(exc)[:300]}") from exc
+    finally:
+        os.unlink(name)
+
+
+def _new_text(app, a, scope="owner") -> tuple[Path, str | bytes]:
+    """Ziel und neuer Inhalt. Läuft auch vor der Freigabe: Was nicht geht, wird gar nicht erst gefragt."""
+    p, text = _content(app, a, scope)
+    if p == app.cfg.config_path.resolve():
+        _checked(app, p, text if isinstance(text, str) else text.decode("utf-8", "replace"))
+    return p, text
+
+
+def _content(app, a, scope) -> tuple[Path, str | bytes]:
+    from ..documents.ops import apply_edits
+    p = _target(app, a, scope)
+    if a.get("zurueck"):
+        old = app.pc.before(p)
+        if old is None:
+            raise OperationError(f"Von {p} ist keine frühere Fassung gesichert")
+        return p, old
+    if a.get("aus"):
+        m = app.documents.manifest(scope, a["aus"])
+        if not m:
+            raise OperationError(f"Dokument {a['aus']} gibt es nicht")
+        return p, app.documents.original(scope, a["aus"])[1]
     if a.get("inhalt") is None and not p.exists():
         if not a.get("anhaengen"):
             raise OperationError(f"{p} gibt es nicht. Neue Datei: inhalt angeben")
@@ -258,19 +313,22 @@ def _new_text(app, a) -> tuple[Path, str]:
 
 
 def _write(app, a, scope):
-    p, text = _new_text(app, a)
+    p, text = _new_text(app, a, scope)
+    own = p == app.cfg.config_path.resolve()
     saved = _call(app.pc.write, p, text)
-    return OpResult({"pfad": str(p), "zeichen": len(text), **({"alte_fassung": "gesichert"} if saved else {})}, target_ref=f"pc:{p}")
+    return OpResult({"pfad": str(p), "byte" if isinstance(text, bytes) else "zeichen": len(text), **({"alte_fassung": "gesichert, zurückholen mit zurueck=true"} if saved else {}),
+                     **({"hinweis": "Gilt nach dem Neustart: pc_shell „systemd-run --user --on-active=20 systemctl --user restart stan“ (aendern=true), deine Antwort geht vorher raus."} if own else {})},
+                    target_ref=f"pc:{p}")
 
 
 def _write_state(app, a, scope):
-    p = _call(app.pc.path, a["pfad"])
+    p = _target(app, a, scope)
     return f"pc:{p}", sha256_bytes(p.read_bytes()) if p.is_file() else None
 
 
 def _write_describe(app, a, scope):
-    p, text = _new_text(app, a)
-    return f"{p} {'ändern' if p.exists() else 'anlegen'}", text
+    p, text = _new_text(app, a, scope)
+    return f"{p} {'ändern' if p.exists() else 'anlegen'}", text if isinstance(text, str) else "frühere Fassung zurückholen" if a.get("zurueck") else f"Inhalt: {a['aus']}, {len(text)} Byte"
 
 
 def register(ex) -> None:
@@ -283,8 +341,8 @@ def register(ex) -> None:
         describe=_shell_describe, side_effects=["Befehl auf dem PC"]))
     ex.register(Operation("pc.write", {
         "type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {
-            "pfad": {"type": "string", "minLength": 1, "maxLength": 1000}, "inhalt": text, "anhaengen": text,
+            "pfad": {"type": "string", "minLength": 1, "maxLength": 1000}, "inhalt": text, "anhaengen": text, "aus": {"type": "string", "pattern": r"^D\d{1,7}$"}, "zurueck": {"type": "boolean"},
             "ersetzen": {"type": "array", "maxItems": 40, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"],
                                                                     "properties": {"alt": {"type": "string", "minLength": 1}, "neu": {"type": "string"}}}}}},
-        _write, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: app.pc.sensitive(_call(app.pc.path, a["pfad"])) and not _unasked(app),
+        _write, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: app.pc.sensitive(_target(app, a, scope)) and not _unasked(app),
         describe=_write_describe, target_state=_write_state, side_effects=["Datei auf dem PC"]))

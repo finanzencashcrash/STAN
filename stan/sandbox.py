@@ -85,6 +85,10 @@ class FakeGoogle:
                 have = self.messages[i]["labelIds"]
                 self.messages[i]["labelIds"] = [x for x in have if x not in body["removeLabelIds"]] + [x for x in body["addLabelIds"] if x not in have]
             return ok({})
+        if m := re.search(r"/messages/(\w+)/untrash$", path):
+            msg = self.messages[m.group(1)]
+            msg["labelIds"] = [x for x in msg["labelIds"] if x != "TRASH"]
+            return ok(msg)
         if path.endswith("/labels"):
             if req.method == "POST":
                 self.labels.append({"id": f"L{len(self.labels)}", "type": "user", **body})
@@ -236,6 +240,7 @@ class FakeWhatsApp:
     def __init__(self):
         self.texts: list[str] = []
         self.files: list[tuple[str, bytes]] = []
+        self.files_to: list[str] = []
 
     def owner_target(self):
         return "491700000001"
@@ -245,6 +250,7 @@ class FakeWhatsApp:
 
     def send_media(self, to, name, data, mime, caption=""):
         self.files.append((name, data))
+        self.files_to.append(to)
 
     def status(self):
         return "simuliert"

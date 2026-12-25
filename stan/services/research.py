@@ -2,7 +2,7 @@
 
 Ablauf: Suchanfragen erzeugen (Modell) -> SearXNG -> bis zu N Quellen lesen (SSRF-geschützt) ->
 Bericht mit nummerierten Quellen -> als Dokument ablegen (durchsuchbar, zitierbar) -> Owner benachrichtigen.
-Persönliche Begriffe in Suchanfragen: Abbruch mit Hinweis statt stiller Weitergabe an Suchmaschinen.
+Persönliche Begriffe gehen nur an Suchmaschinen, wenn der Owner sie im Auftrag selbst nennt (geprüft in agent/tools.t_research).
 """
 
 from __future__ import annotations
@@ -33,16 +33,14 @@ class ResearchError(RuntimeError):
 
 def run_research(app, scope: str, topic: str) -> dict:
     cfg = app.cfg.research
-    if app.web.personal_terms(topic):
-        raise ResearchError("Thema enthält persönliche Begriffe – Recherche nicht automatisch gestartet. "
-                            "Formuliere es ohne private Details oder nutze die normale Websuche mit Freigabe.")
     try:
         qs = app.llm.json([{"role": "system", "content": QUERY_SYSTEM},
                            {"role": "user", "content": f"Thema: {topic}\nMax {cfg.max_queries} Anfragen."}],
                           QUERY_SCHEMA, max_tokens=200, priority="background", wait_s=900)["queries"][:cfg.max_queries]
     except Exception:
         qs = [topic]
-    qs = [q for q in qs if not app.web.personal_terms(q)] or [topic]
+    named = set(app.web.personal_terms(topic))  # im Auftrag genannt; alles andere Persönliche geht nicht an Suchmaschinen
+    qs = [q for q in qs if set(app.web.personal_terms(q)) <= named] or [topic]
     seen, hits = set(), []
     for q in qs:
         try:

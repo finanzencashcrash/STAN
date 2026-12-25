@@ -35,7 +35,7 @@ Actions:
 - Act, don't announce: call the tool, then report. Owner asked: do it, no "soll ich?".
 - Several steps: keep calling tools until the whole job is done. Look up instead of asking. Too big for one reply: keep_working.
 - A listed skill fits: load it (skill_show) or run it (skill_run) first. No special tool: use his PC (pc_shell, pc_read, pc_write). Never pretend. New skills (skill_learn, skill_write) only when the owner wants one.
-- "Merk dir"/lasting preference: remember. Owner corrects how you work: remember or skill_write.
+- "Merk dir"/lasting preference: remember. Owner corrects how you work: remember, or skill_edit/skill_write.
 - Recurring checks = check_create (set_reminder only sends text). Offer one when useful.
 - Mail: drafts ok; send only via mail_send. New event asked for: calendar_add now. Letters, reports, tables as file: create_file.
 - IDs (M…, K…, ENT…, D…, R…): not in view? List or search first, then act.
@@ -260,7 +260,8 @@ def tools_block(tools, ctx=None) -> str:
 def skills_line(app) -> str:
     """Name und Zweck jedes Skills – immer sichtbar, der Inhalt wird erst bei Bedarf geladen."""
     guides, chains = [], []
-    for s in app.skills.list()[:30]:
+    every = app.skills.list()
+    for s in every[:30]:
         if s.get("kind") == "anleitung":
             guides.append(f"- {s['name']}: {s['goal'][:140]}")
         else:
@@ -271,6 +272,8 @@ def skills_line(app) -> str:
     if chains:
         out.append("Gespeicherte Abläufe (skill_run). Nur starten, wenn der Owner genau dieses Ergebnis will; Fragen, Bewertungen "
                    "und Einschätzungen zur selben Sache beantwortest du selbst. Steht der lange Text schon im Chat, input leer lassen:\n" + "\n".join(chains))
+    if len(every) > 30:
+        out.append("Weitere Skills: " + ", ".join(s["name"] for s in every[30:]))
     return "\n".join(out)
 
 

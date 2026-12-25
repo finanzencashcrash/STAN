@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Callable
 
-from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote
+from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote, open_choice
 from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
 from ..ops.ledger import KINDS
@@ -259,9 +259,6 @@ class Agent:
         topic = text.strip(" :.?")
         if not (app.cfg.online.searxng_url):
             return "Recherche braucht die Websuche (online.searxng_url, siehe deploy/searxng)."
-        if app.web.personal_terms(topic):
-            return "Das Thema enthält persönliche Begriffe. Die schicke ich nicht ungefragt an Suchmaschinen. " \
-                   "Ohne private Details formulieren oder normal suchen (mit Freigabe)."
         from ..util import BERLIN, utcnow
         key = f"research:{conv.scope}:{utcnow().astimezone(BERLIN).date()}:{topic.lower()[:200]}"
         if app.ledger.under_way(key):
@@ -687,6 +684,7 @@ class Agent:
                             continue
                         forced_reason = "Schrittentscheidung ungültig"
                         break
+                    decision = as_call(decision, schema)
                     try:
                         jsonschema.validate(decision, schema)
                     except jsonschema.ValidationError:
@@ -734,7 +732,8 @@ class Agent:
                         if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet
                             text_ = " "
                         open_end = stand == "noch_offen"
-                        inline_text = None if _cut_at_quote(text_) else text_
+                        full = len(decision.get("text") or "") >= max(600, min(6000, answer_tokens * 3))  # an der Obergrenze abgerissen: unten mit mehr Platz ganz schreiben
+                        inline_text = None if full or _cut_at_quote(text_) else text_
                         break
                     look_only = False
                     args = decision.get("args") or {}
@@ -784,8 +783,15 @@ class Agent:
                 fit_messages(final_msgs, n_ctx - answer_tokens - 200)
             else:
                 final_msgs = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + (f"\n\n{hint}" if hint else "")}]
-            comp = app.llm.chat(final_msgs, slot=slot, max_tokens=answer_tokens, on_token=on_token)
-            text = unwrap_answer(comp.text) or "(keine Antwort erzeugt)"
+            room = n_ctx - 200 - int(sum(len(m["content"]) for m in final_msgs) / CHARS_PER_TOKEN)
+            comp = app.llm.chat(final_msgs, slot=slot, max_tokens=max(answer_tokens, min(4 * answer_tokens, room)), on_token=on_token)
+            text = unwrap_answer(comp.text)
+            if tool_call(text):  # hier läuft kein Werkzeug mehr, und so etwas geht nie raus
+                comp = app.llm.chat([*final_msgs, {"role": "assistant", "content": comp.text}, {"role": "user", "content": NO_CALL}], slot=slot, max_tokens=answer_tokens)
+                text = unwrap_answer(comp.text)
+                if tool_call(text):
+                    text = NO_ANSWER
+            text = (text or "(keine Antwort erzeugt)") + (UNFINISHED if comp.finish_reason == "length" else "")
             stats = comp.stats()
         except LLMUnavailable as exc:
             text = f"Das Sprachmodell antwortet nicht ({exc}). Befehle wie /docs, /status und /freigaben gehen weiterhin."
@@ -921,6 +927,10 @@ class Agent:
 
 CARRY_ON = ("[Freigabe erteilt: {}. Das Ergebnis steht direkt darüber.] Mach mit dem Auftrag weiter, zu dem das gehört, bis er ganz erledigt ist. "
             "Ist er damit erledigt, sag nur kurz das Ergebnis.")
+NO_CALL = ("Das war ein Werkzeugaufruf, jetzt läuft keines mehr. Antworte ihm in normalen Worten: was du weißt, was nicht ging und warum.")
+UNFINISHED = " …\n\n(Hier war der Platz für eine Nachricht zu Ende. Sag „weiter“, dann schreibe ich den Rest.)"
+NO_ANSWER = "Ich habe mich dabei verheddert und keine Antwort zustande gebracht. Frag bitte noch einmal, gern etwas genauer."
+PLACEHOLDERS = ("keiner", "-", "D0", "M0", "ENT0", "K0", "T0", "N0", "L0", "A0", "R0", 0)  # stehen nur da, wenn es nichts gibt
 TOO_LONG = ("Dieser Schritt kam nicht an, er war zu lang. Noch einmal, kürzer. Lange Texte in Teilen schreiben: erst create_file mit dem Anfang, "
             "dann edit_document mit anhaengen.")
 TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
@@ -1040,6 +1050,63 @@ def fit_messages(messages: list[dict], budget_tokens: int) -> bool:
     return size() <= budget_tokens
 
 
+def tool_call(text) -> dict | None:
+    """Steht im Antworttext nur ein Werkzeugaufruf ({"action": …, "args": …}), ist der Aufruf gemeint. Verschickt wird so etwas nie."""
+    t = str(text or "").strip().strip("`").removeprefix("json").strip()
+    if not t.startswith("{") or '"action"' not in t[:60]:
+        return None
+    try:
+        obj = json.loads(t)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and obj.get("action") in TOOLS and isinstance(obj.get("args", {}), dict):
+        return {"action": obj["action"], "args": obj.get("args") or {}}
+    return None
+
+
+def as_call(decision, schema: dict | None = None):
+    """Als Schritt behandeln, was das Modell in den Text geschrieben hat: mit derselben Prüfung wie jeder andere Schritt.
+    Zu lange Überschriften und Namen werden am Wortende gekürzt, dafür lohnt keine Rückfrage."""
+    if not isinstance(decision, dict):
+        return decision
+    decision = tool_call(decision.get("text")) or decision
+    props = next((v["properties"].get("args", {}).get("properties", {}) for v in (schema or {}).get("oneOf", []) if v["properties"]["action"].get("const") == decision.get("action")), {})
+    args = decision.get("args")
+    for k, v in args.items() if isinstance(args, dict) else ():
+        limit = props.get(k, {}).get("maxLength")
+        if isinstance(v, str) and limit and limit <= 120 and len(v) > limit and "pattern" not in props[k]:
+            args[k] = v[:limit].rsplit(" ", 1)[0].rstrip(" ,;:–-")
+    return decision
+
+
+def too_much(exc) -> str:
+    """Eine Grenze ist überschritten: sagen, wo sie liegt und wie es trotzdem ganz geht."""
+    where, limit = str(next((x for x in reversed(exc.absolute_path) if isinstance(x, str)), "Angabe")), exc.validator_value
+    if exc.validator == "maxLength":
+        return f"{where} ist zu lang ({len(exc.instance)} Zeichen, höchstens {limit}). Fass es kürzer oder verteil es auf mehrere Aufrufe, nichts weglassen"
+    if exc.validator == "maxItems":
+        return f"{where}: {len(exc.instance)} Einträge, je Aufruf gehen höchstens {limit}. Nimm die ersten {limit}, den Rest gleich danach in weiteren Aufrufen"
+    if exc.validator in ("maximum", "minimum"):
+        return f"{where}={exc.instance} geht nicht, {'höchstens' if exc.validator == 'maximum' else 'mindestens'} {limit}. Reicht das nicht, sag es dem Owner dazu"
+    return ""
+
+
+def not_there(exc) -> str:
+    """Das Modell nennt etwas, das es nicht gibt. Dann soll es das sagen und nicht ersatzweise etwas anderes nehmen."""
+    if exc.validator != "enum" or not open_choice(exc.schema):
+        return ""
+    name = str(exc.instance)
+    if "web_open" in exc.validator_value:  # Auswahl eines Werkzeugs für einen Ablauf
+        from ..services.skills import NOT_A_STEP
+        return (f"{name} geht nicht als Schritt eines Ablaufs ({NOT_A_STEP[name]}). Soll es trotzdem dazugehören, schreib das Vorgehen als Anleitung (skill_write), die arbeitest du dann selbst ab."
+                if name in NOT_A_STEP else f"Ein Werkzeug „{name}“ gibt es nicht. Möglich: {', '.join(x for x in exc.validator_value if x)}")
+    if name in TOOLS:
+        return f"„{name}“ gibt es, es ist aber fest eingebaut und kein gespeicherter Ablauf. Benutzen: {name} direkt aufrufen. Ansehen, prüfen, verbessern: skill_show mit name={name}."
+    have = ", ".join(str(x) for x in first([v for v in exc.validator_value if v not in PLACEHOLDERS], 20))
+    return (f"„{name}“ gibt es nicht. Vorhanden: {have or 'nichts davon'}. Nimm nicht ersatzweise etwas anderes: Hast du dich nur verschrieben, nimm das richtige, "
+            f"sonst sag ihm, dass es „{name}“ nicht gibt.")
+
+
 def explain_invalid(decision, schema: dict) -> str:
     """Verständliche Fehlermeldung statt „is not valid under any of the given schemas“."""
     action = decision.get("action") if isinstance(decision, dict) else None
@@ -1048,7 +1115,9 @@ def explain_invalid(decision, schema: dict) -> str:
             try:
                 jsonschema.validate(decision, v)
             except jsonschema.ValidationError as exc:
+                if why := not_there(exc) or too_much(exc):
+                    return f"{action}: {why}"
                 where = "/".join(str(x) for x in exc.absolute_path)
-                return f"{action}: {exc.message}" + (f" (bei {where})" if where else "")
+                return f"{action}: {exc.message[:400]}" + (f" (bei {where})" if where else "")
             return f"{action}: ungültig"
     return f"unbekannte Aktion {action!r}"

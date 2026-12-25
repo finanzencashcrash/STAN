@@ -100,10 +100,11 @@ def recent_talk(app, limit: int = 30, chars: int = 6000) -> list[tuple[str, str]
 
 def overview(app) -> str:
     """Die Grundlage liegt immer schon auf dem Tisch: Ohne sie rät ein Modell, statt nachzusehen."""
-    from datetime import date, timedelta
+    from datetime import datetime, timedelta
+    from ..util import BERLIN
     from ..agent.tools import TurnContext, run_tool, tools_for
     ctx = TurnContext(app, None, "owner", "runtime", 1800, touched_docs=[], can_continue=False)
-    today = date.today()
+    today = datetime.now(BERLIN).date()
     asks = {"calendar_list": {"from": today.isoformat(), "to": (today + timedelta(days=14)).isoformat()},
             "mail_search": {"query": "in:inbox newer_than:14d", "max": 12}, "list_reminders": {}}
     names = [t.name for t in tools_for(app, "owner") if t.name in asks]

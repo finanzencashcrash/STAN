@@ -47,6 +47,7 @@ PROPS = {
     "weekday": {"enum": WD},
     "tage": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"enum": WD}},
     "day": {"type": "integer", "minimum": 1, "maximum": 31},
+    "alle": {"type": "integer", "minimum": 1, "maximum": 99},
     "every_minutes": {"type": "integer", "minimum": MIN_INTERVAL, "maximum": 1440},
     "notify": {"enum": ["changes", "always"]},
     "skill": {"type": "string", "maxLength": 40},
@@ -59,7 +60,12 @@ class CheckError(ValueError):
 
 def schedule_of(a: dict, base: dict | None = None) -> dict:
     s = dict(base or {})
-    s.update({k: a[k] for k in ("kind", "time", "weekday", "tage", "day", "every_minutes") if a.get(k) not in (None, "", [])})
+    new = {k: a[k] for k in ("kind", "time", "weekday", "tage", "day", "alle", "every_minutes") if a.get(k) not in (None, "", [])}
+    if new.get("kind", s.get("kind")) != s.get("kind"):
+        s.pop("alle", None)  # „jeden Monat“ nach „alle 3 Tage“ heißt nicht alle 3 Monate
+    if any(k in new and new[k] != s.get(k) for k in ("kind", "alle", "day")):
+        s.pop("ab", None)
+    s.update(new)
     if a.get("weekday") and not a.get("tage"):
         s.pop("tage", None)  # ein neuer einzelner Tag löst die alte Auswahl ab
     if s.get("kind") not in KINDS:
@@ -72,12 +78,27 @@ def schedule_of(a: dict, base: dict | None = None) -> dict:
         s.setdefault("time", "09:00")
     if s["kind"] in ("weekly", "biweekly"):
         s["tage"] = sorted(set(s.get("tage") or [s.get("weekday") or "Mo"]), key=WD.index)
-    if s["kind"] == "biweekly" and not s.get("ab"):  # Woche, ab der gezählt wird
-        first = next_run({**s, "kind": "weekly"}, datetime.now(BERLIN))
-        s["ab"] = (first - timedelta(days=first.weekday())).date().isoformat()
     if s["kind"] == "monthly":
         s.setdefault("day", 1)
+    if _step(s) > 1 and not s.get("ab"):  # Tag, Woche oder Monat, ab dem gezählt wird
+        first = next_run({**s, "kind": "weekly" if s["kind"] == "biweekly" else s["kind"], "alle": 1}, datetime.now(BERLIN))
+        s["ab"] = (first - timedelta(days=first.weekday() if s["kind"] in ("weekly", "biweekly") else 0)).date().isoformat()
     return s
+
+
+def _step(s: dict) -> int:
+    """Jedes wievielte Mal: alle 3 Tage, alle 2 Wochen, alle 6 Monate."""
+    return (s.get("alle") or 1) * (2 if s["kind"] == "biweekly" else 1) if s["kind"] in ("daily", "weekly", "biweekly", "monthly") else 1
+
+
+def _skipped(s: dict, d: date) -> bool:
+    n = _step(s)
+    if n < 2:
+        return False
+    ab = date.fromisoformat(s["ab"])
+    if s["kind"] == "monthly":
+        return ((d.year - ab.year) * 12 + d.month - ab.month) % n != 0
+    return ((d - ab).days // (1 if s["kind"] == "daily" else 7)) % n != 0
 
 
 def next_run(s: dict, after: datetime) -> datetime:
@@ -89,7 +110,7 @@ def next_run(s: dict, after: datetime) -> datetime:
             t = (t + timedelta(days=1 if t.hour >= 22 else 0)).replace(hour=7, minute=0)
         return t.replace(second=0, microsecond=0)
     h, m = map(int, s["time"].split(":"))
-    for offset in range(0, 63):
+    for offset in range(0, 63 * _step(s)):
         d = (after + timedelta(days=offset)).replace(hour=h, minute=m, second=0, microsecond=0)
         if d <= after:
             continue
@@ -97,7 +118,7 @@ def next_run(s: dict, after: datetime) -> datetime:
             continue
         if s["kind"] in ("weekly", "biweekly") and WD[d.weekday()] not in (s.get("tage") or [s.get("weekday")]):
             continue
-        if s["kind"] == "biweekly" and (d.date() - date.fromisoformat(s["ab"])).days // 7 % 2:
+        if _skipped(s, d.date()):
             continue
         if s["kind"] == "monthly" and d.day != min(s["day"], calendar.monthrange(d.year, d.month)[1]):
             continue
@@ -111,8 +132,12 @@ def describe(s: dict) -> str:
         m = s["every_minutes"]
         return f"alle {m // 60} h" if m % 60 == 0 else f"alle {m} min"
     days = " und ".join(s.get("tage") or [str(s.get("weekday"))])
-    head = {"daily": "täglich", "weekdays": "werktags", "weekly": f"jeden {days}", "biweekly": f"jeden zweiten {days}",
-            "monthly": f"monatlich am {s.get('day')}."}[k]
+    n = _step(s)
+    if n > 1 and k != "biweekly" or n > 2:
+        head = f"alle {n} Tage" if k == "daily" else f"alle {n} Monate am {s.get('day')}." if k == "monthly" else f"alle {n} Wochen am {days}"
+    else:
+        head = {"daily": "täglich", "weekdays": "werktags", "weekly": f"jeden {days}", "biweekly": f"jeden zweiten {days}",
+                "monthly": f"monatlich am {s.get('day')}."}[k]
     return f"{head} um {s['time']}"
 
 
@@ -271,6 +296,7 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
     """Kurz nachsehen, höchstens max_steps Schritte, nur lesend. Jeder Schluss braucht wörtliche Fundstellen.
     Ergebnis: {relevant, text, quotes, seen, error}. Modellfehler werden durchgereicht."""
     from ..agent.broker import facts_block, open_items_block, tools_block
+    from ..agent.loop import as_call, explain_invalid
     from ..agent.numbers import formal
     from ..agent.tools import TOOLS, TurnContext, run_tool, tools_for
 
@@ -292,10 +318,11 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
         tools_text = tools_block([TOOLS[n] for n in usable], ctx) or "(keine – jetzt berichten)"
         d = app.llm.json(messages + [{"role": "user", "content": f"Werkzeuge:\n{tools_text}\n\nNächster Schritt als JSON."}], schema,
                          slot=max(0, app.cfg.llm.slots - 1), max_tokens=900, priority="background", wait_s=900)
+        d = as_call(d, schema)
         try:
             jsonschema.validate(d, schema)
-        except jsonschema.ValidationError as exc:
-            messages.append({"role": "user", "content": f"Ungültiger Schritt: {exc.message[:200]}"})
+        except jsonschema.ValidationError:
+            messages.append({"role": "user", "content": f"Ungültiger Schritt: {explain_invalid(d, schema)}"})
             continue
         if d["action"] == "report":
             if step < cfg.max_steps and formal(d["text"]) and "sie" not in asked:
@@ -338,9 +365,12 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
 
+FILLERS = set("am um im in an der die das den dem und uhr bis von vom zu zum zur ist es ein eine".split())
+
+
 def literal(quote: str, seen: list[str]) -> bool:
     """Steht das Zitat dort? Füllwörter und Satzzeichen dürfen abweichen, die Bestandteile müssen beieinander stehen."""
-    want = _words(quote)
+    want = [w for w in _words(quote) if w not in FILLERS] or _words(quote)
     size = 2 * len(want) + 8
     return bool(want) and any(sum(w in part for w in want) >= 0.85 * len(want)
                               for i in range(0, max(1, len(seen) - size // 2), 2) for part in [set(seen[i:i + size])])

@@ -30,6 +30,40 @@ class LLMError(Exception):
     pass
 
 
+def open_choice(node: dict) -> dict | None:
+    """„Welches Vorhandene?“ (Kennungen, Namen) darf die Grammatik nicht erzwingen: Gibt es das Gemeinte nicht, müsste das Modell sonst ein anderes hinschreiben
+    (nach „lebensplan“ gefragt, ging nur „bewerbung“). Es schreibt, was es meint, geprüft wird danach gegen die Liste. None = feste Auswahl, bleibt wie sie ist."""
+    values = node.get("enum") if isinstance(node, dict) else None
+    if not values:
+        return None
+    if node.get("vorhanden") and "" in values:  # leer = weglassen
+        return {"type": "string", "maxLength": 80}
+    words = [v for v in values if v == "keine"]  # „keine Anhänge“ steht neben den Kennungen
+    ids = [re.fullmatch(r"([A-Z]{1,3})\d+", str(v)) for v in values if v not in words]
+    if ids and all(ids) and len({m[1] for m in ids}) == 1:
+        number = f"{ids[0][1]}[0-9]{{1,7}}"
+        return {"type": "string", "pattern": f"^({'|'.join([*words, number])})$" if words else f"^{number}$"}
+    if node.get("vorhanden"):
+        return {"type": "integer"} if all(isinstance(v, int) for v in values) else {"type": "string", "minLength": 1, "maxLength": 80}
+    return None
+
+
+def _roomy(node):
+    """Obergrenzen in Werkzeugargumenten etwas weiter fassen, als sie sind. Als harte Grammatik bricht die Grenze mitten im Satz ab oder macht aus 80 Mails 50,
+    und das Modell hält es für erledigt. So schreibt es darüber hinaus, die Prüfung danach merkt es und sagt ihm, wie viel geht (loop.too_much)."""
+    if isinstance(node, list):
+        return [_roomy(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _roomy(v) for k, v in node.items()}
+    for k, least in (("maxLength", 20), ("maxItems", 2)):
+        if isinstance(node.get(k), int):
+            out[k] = node[k] + max(least, node[k] // 5)
+    if isinstance(node.get("maximum"), int):
+        del out["maximum"]
+    return out
+
+
 def grammar_schema(node):
     """Schema so umschreiben, dass llama.cpp daraus eine vollständige Grammatik baut: der Server kennt \\d in Mustern nicht
     und verlangt Anker – sonst lässt er an der Stelle stillschweigend beliebigen Text zu (falsche Datums- und Zeitformate)."""
@@ -37,7 +71,11 @@ def grammar_schema(node):
         return [grammar_schema(x) for x in node]
     if not isinstance(node, dict):
         return node
+    if choice := open_choice(node):
+        node = {**{k: v for k, v in node.items() if k not in ("enum", "vorhanden", "type")}, **choice}
     out = {k: grammar_schema(v) for k, v in node.items()}
+    if "action" in node and isinstance(out.get("args"), dict):
+        out["args"] = _roomy(out["args"])
     pat = node.get("pattern")
     if isinstance(pat, str):
         pat = re.sub(r"\[([^\]]*)\\d([^\]]*)\]", r"[\g<1>0-9\g<2>]", pat).replace(r"\d", "[0-9]")

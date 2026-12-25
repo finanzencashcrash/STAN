@@ -5,7 +5,7 @@ import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -16,6 +16,7 @@ from stan.documents.make import make
 from stan.documents.parsers import parse
 from stan.sandbox import add_document
 from stan.services.worker import Worker
+from stan.util import BERLIN
 
 
 @pytest.fixture
@@ -647,7 +648,8 @@ def test_what_stan_knows_reaches_mails_and_procedures(e):
 HINT = "Am Freitag um 10:00 steht der Zahnarzt im Kalender, du bist aber in Hamburg. Soll ich ihn absagen?"
 
 
-QUOTES = ["Zahnarzt Dr. Meier am Fr 25.12.2026 um 10:00", "Am Freitag bin ich in Hamburg"]
+_FRI = datetime.now(BERLIN) + timedelta(days=(4 - datetime.now(BERLIN).weekday()) % 7 or 7)
+QUOTES = [f"Zahnarzt Dr. Meier am Fr {_FRI:%d.%m.%Y} um 10:00", "Am Freitag bin ich in Hamburg"]
 
 
 def _think(e, text=HINT, relevant=True, judge=None, quotes=QUOTES):
@@ -672,7 +674,7 @@ def test_thinks_ahead_with_the_conversation_and_only_reads(e):
 def test_stays_silent_unless_it_is_worth_it(e):
     _talk(e, "Am Freitag bin ich in Hamburg")
     assert _think(e, relevant=False, text="", quotes=[]) is None
-    assert _think(e, quotes=["Zahnarzt Dr. Meier", "Abgabe bis 25.12."]) is None  # erfundener Beleg, auch nach Rückfrage
+    assert _think(e, quotes=["Zahnarzt Dr. Meier", "Abgabe bis 30.02."]) is None  # erfundener Beleg, auch nach Rückfrage
     assert "stehen so in keiner Quelle" in str(e.app.llm.calls[-1][1])
     assert _think(e, judge={"geklaert_durch": "Den Zahnarzt hab ich schon abgesagt"})  # „geklärt“ ohne Fundstelle zählt nicht
     _talk(e, "Den Zahnarzt hab ich schon abgesagt")
@@ -761,12 +763,14 @@ def test_formal_address_is_put_right_without_touching_letters(e):
 
 
 def test_event_is_found_moved_after_yes_and_really_changed(e):
+    day = f"{e.fri:%Y-%m-%d}"  # heute kann selbst Freitag sein, dann liegt er eine Woche weiter
+
     def move(_):
         assert "K1" in allowed(e.app.llm.calls[-1], "calendar_change", "event")
         return {"action": "calendar_change", "args": {"event": "K1", "start": "15:00"}}
     e.app.cfg.google.confirm_events = True
     before = json.dumps(e.g.events["e1"], default=str)
-    e.app.llm.steps = [{"action": "calendar_list", "args": {}}, move, {"action": "answer", "text": "Zahnarzt auf 15 Uhr.", "stand": "auskunft"}]
+    e.app.llm.steps = [{"action": "calendar_list", "args": {"from": day, "to": day}}, move, {"action": "answer", "text": "Zahnarzt auf 15 Uhr.", "stand": "auskunft"}]
     assert "Noch nicht ausgeführt" in e.say("Verschieb den Zahnarzt auf 15 Uhr") and json.dumps(e.g.events["e1"], default=str) == before
     assert "Erledigt" in e.say("ja") and "T15:00" in e.g.events["e1"]["start"]["dateTime"]
 

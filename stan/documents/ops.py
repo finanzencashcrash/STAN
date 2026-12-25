@@ -53,7 +53,7 @@ def _create(app, args, scope):
     from .pipeline import safe_filename
     fmt = args["format"]
     stem = safe_filename(args["filename"])
-    stem = stem.rsplit(".", 1)[0] if stem.lower().endswith((".pdf", ".docx", ".xlsx", ".csv", ".md", ".txt")) else stem
+    stem = stem.rsplit(".", 1)[0] if stem.lower().endswith((".pdf", ".docx", ".xlsx", ".csv", ".md", ".txt", f".{fmt}")) else stem
     if args.get("aus"):  # vorhandenes Dokument in ein anderes Format bringen, ohne dass das Modell den Text abschreibt
         content = app.documents.source(scope, _current(app, scope, args["aus"])["document_id"])
     else:
@@ -102,7 +102,7 @@ def _edit(app, args, scope):
     if fmt == "docx" and not own and not args.get("neuer_inhalt"):
         return _edit_word(app, args, scope, m)
     data = app.documents.original(scope, m["document_id"])[1]
-    if fmt == "csv" or not own and sniff_kind(data, m["filename"]) in ("text", "html", "csv"):
+    if fmt == "csv" or (not own or fmt not in FORMATS) and sniff_kind(data, m["filename"]) in ("text", "html", "csv"):
         return _edit_raw(app, args, scope, m, data, own)
     if fmt == "xlsx" and own and not app.documents.has_source(scope, m["document_id"]):  # inzwischen mit edit_table geändert: neu bauen würde das verlieren
         raise OperationError("Diese Tabelle ändert edit_table, auch neue Zeilen darunter")
@@ -201,10 +201,9 @@ def _hide(app, args, scope):
 
 
 def register(ex) -> None:
-    from .make import FORMATS
     ex.register(Operation("document.create", {
         "type": "object", "required": ["filename", "format"], "additionalProperties": False,
-        "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"enum": FORMATS},
+        "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
                        "content": {"type": "string", "minLength": 1, "maxLength": 60000}, "aus": {"type": "string", "pattern": r"^D\d+$"},
                        "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
         _create, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))

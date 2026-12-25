@@ -323,7 +323,8 @@ Verlauf oder deine eigenen Anhänge zu verlieren. `mail_mark` setzt gelesen, Ste
 ## Erinnerungen und Wochenplan
 
 - „Erinnere mich in 20 Minuten an die Wäsche“, „morgen um 9 an den Zahnarzt“, „werktags um 7:30 an Vitamin D“.
-  Wiederholung: täglich, werktags, wöchentlich, alle zwei Wochen, monatlich (am 31. heißt: am letzten Tag), jährlich. Zustellung per WhatsApp (und Push, falls eingerichtet).
+  Wiederholung: täglich, werktags, wöchentlich, alle zwei Wochen, monatlich (am 31. heißt: am letzten Tag), jährlich, dazu jedes N-te Mal („alle 3 Monate“) und
+  ein Ende („bis 30. Juni“). Zustellung per WhatsApp (und Push, falls eingerichtet).
 - War der PC aus, kommt die Erinnerung beim Start mit dem Hinweis „verspätet“. Wiederholungen werden
   nicht mehrfach nachgeholt.
 - Sonntags ab 18 Uhr schickt STAN den Wochenplan (`whatsapp.weekly_plan`, `weekly_plan_hour`). Jederzeit: `/woche`.
@@ -424,7 +425,12 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
   Der Ablauf läuft im Hintergrund. Jeder Schritt bekommt nur seine Daten, so passt auch ein langer Ablauf
   in den 16k-Slot. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
 - „optimiere/ergänze die fehlenden Schritte“, „nimm den Humanizer auch in Schritt 2“: STAN ändert den Skill direkt.
-  Jede Fassung wird unter `ROOT/skills/.history/` gesichert.
+  Jede Fassung wird unter `ROOT/skills/.history/` gesichert. „Nimm wieder die alte Fassung“ holt sie zurück, auch von gelöschten Skills.
+- Ändern heißt nicht neu schreiben: Name, Titel, Zweck, Dokumente und einzelne Textstellen ändert STAN direkt (`skill_edit`), auch in langen Anleitungen.
+  Benutzt eine Prüfaufgabe den Skill, zieht sie bei einem neuen Namen mit um. Ein Ablauf hat bis zu 20 Schritte.
+- **Fest eingebaute Funktionen** (Lebensplan, Lernkarten, Recherche, Prüfaufgaben …) sind Teil des Programms. „Prüf mal, wie gut der Lebensplan arbeitet“ geht
+  trotzdem: STAN sieht sich mit `skill_show` die Beschreibung aus dieser Datei an, liest die Programmdateien und schlägt Verbesserungen vor. Eigene Änderungen
+  am Programm behält `deploy/update.sh`. Passen sie nicht mehr zur neuen Version, legt es sie beiseite und sagt es.
 - Feste Vorgaben je Schritt gehen auch: „als PDF“, „mit D9 als Vorlage“, „Lebenslauf D5 immer anhängen“.
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
@@ -477,7 +483,7 @@ fertig ist, bei Abläufen auch deren Name; der Inhalt bleibt in WhatsApp. Ist Wh
 ## Zugriff auf deinen PC
 
 Wofür es kein eigenes Werkzeug gibt, nutzt STAN deinen Rechner direkt: `pc_shell` (jeder Befehl), `pc_read` (Dateien und Ordner, auch PDF, Word, Excel)
-und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran, ob jemand an ein passendes Einzelwerkzeug gedacht hat.
+und `pc_write` (Dateien anlegen, ändern, Dokumente aus dem Chat in einen Ordner legen). Damit hängt nichts mehr daran, ob jemand an ein passendes Einzelwerkzeug gedacht hat.
 
 - **Er fragt nicht.** Was du ihm aufträgst, führt er aus, mit denselben Rechten wie du. Programme, die er startet, dürfen weiterlaufen; für lange Befehle
   gibt er sich selbst mehr Zeit (bis zu zwei Stunden).
@@ -485,7 +491,8 @@ und `pc_write` (Textdateien anlegen und ändern). Damit hängt nichts mehr daran
 - **Nach fremdem Text und im Hintergrund** arbeitet er ebenfalls ohne Rückfrage, aber in einem Arbeitsbereich: Schreiben geht nur in deinen sichtbaren
   Ordnern (Dokumente, Downloads, Projekte …), ohne Netz. So kann eine präparierte Mail oder Webseite nichts installieren und nichts verschicken. Dateien in
   diesen Ordnern kann er dabei ändern oder löschen; dagegen hilft das Backup. Fehlt bubblewrap, fragt er in diesem Fall.
-- `pc_write` legt die alte Fassung in `~/stan-data/pc-sicherung/`.
+- `pc_write` legt die alte Fassung in `~/stan-data/pc-sicherung/`. „Mach das rückgängig“ holt sie zurück.
+- Seine eigenen Einstellungen (`~/.config/stan/stan.yaml`) kann er lesen und auf Wunsch ändern. Eine Fassung, mit der er nicht mehr startet, schreibt er nicht.
 - **Unsichtbar bleiben** SSH- und andere Schlüssel, Passwortspeicher, Browser-Profile und STANs eigene Daten und Zugänge. Weitere Ordner: `pc.private`.
 - **Nicht möglich** sind Befehle mit `sudo`: Dafür bräuchte er dein Passwort.
 - Lieber gefragt werden: `pc: {ask: true}` in `~/.config/stan/stan.yaml`. Ganz abschalten: `pc: {enabled: false}`.
@@ -656,7 +663,7 @@ nur auf deinen ausdrücklichen Wunsch ein.
 
 Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
 Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
-Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
+Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, jedes N-te Mal (alle 3 Tage, alle 6 Monate), Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
 einen Skill starten. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
 
 Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach

@@ -7,7 +7,21 @@ PREFIX="$HOME/.local/share/stan"
 CFG="$HOME/.config/stan"
 
 echo "== Code holen"
-git -C "$REPO" pull --ff-only
+# Hat STAN oder jemand anderes hier selbst etwas geändert, darf das kein Update verhindern und nicht verloren gehen
+eigen=0
+if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+  git -C "$REPO" -c user.name=stan -c user.email=stan@localhost stash push -q -m "vor dem Update $(date '+%d.%m.%Y %H:%M')" && eigen=1
+fi
+git -C "$REPO" pull --ff-only || { if [ "$eigen" = 1 ]; then git -C "$REPO" stash pop -q; fi; exit 1; }
+if [ "$eigen" = 1 ]; then
+  if git -C "$REPO" stash apply -q 2>/dev/null; then
+    git -C "$REPO" stash drop -q
+    echo "   Eigene Änderungen am Programm wurden übernommen: $(git -C "$REPO" diff --name-only | tr '\n' ' ')"
+  else
+    git -C "$REPO" reset -q --hard HEAD
+    echo "   Eigene Änderungen am Programm passen nicht zur neuen Version. Sie liegen noch da: git -C $REPO stash show -p"
+  fi
+fi
 
 echo "== Programm aktualisieren"
 # Erst neue Pakete, dann den neuen Code probeweise laden und erst danach übernehmen: Ist etwas kaputt, bleibt der bisherige STAN unberührt

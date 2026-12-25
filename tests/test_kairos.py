@@ -118,10 +118,11 @@ def test_reminders_once_and_briefing_section(kapp):
 
 
 def test_briefing_shows_todays_plan_not_yesterdays(kapp):
-    from datetime import date, timedelta
+    from datetime import datetime, timedelta
     from stan.kairos.digest import briefing_section
-    from stan.util import utcnow
-    today, before = date.today().isoformat(), (date.today() - timedelta(days=1)).isoformat()
+    from stan.util import BERLIN, utcnow
+    now = datetime.now(BERLIN)
+    today, before = now.date().isoformat(), (now - timedelta(days=1)).date().isoformat()
 
     def plan(day, title):
         return {"date": day, "workStart": "08:00", "workEnd": "17:00", "events": [{"from": "09:00", "to": "10:00", "title": title}]}

@@ -220,7 +220,7 @@ class ResearchConfig:
 class SkillsConfig:
     """Selbst gebaute Abläufe (Skills): mehrstufig, im Hintergrund, jeder Schritt mit eigenem, kleinem Kontext."""
     enabled: bool = True
-    max_steps: int = 8                # Schritte pro Skill
+    max_steps: int = 20               # Schritte pro Skill (mindestens 20)
     doc_chars: int = 24000            # je Dokument (Lebenslauf, Vorlagen) im Schritt-Kontext
     step_tokens: int = 1400           # Antwortlänge je Textschritt
 
@@ -461,7 +461,7 @@ checks:
 
 skills:
   enabled: true
-  max_steps: 8
+  max_steps: 20
   doc_chars: 24000         # je Dokument im Schritt (Lebenslauf, Vorlagen)
 
 # GitHub lesen (Vorbilder für Skills). Optional STAN_GITHUB_TOKEN in secrets.env

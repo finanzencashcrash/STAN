@@ -18,6 +18,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from pathlib import Path
 
 import jsonschema
 
@@ -34,19 +35,19 @@ SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search
                "mail_send", "calendar_list", "calendar_add", "add_task", "set_reminder", "calc", "github_search",
                "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
                "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
-               "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news"]
+               "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news",
+               "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
 NOT_A_STEP = {
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
                     "Löschen gehört nicht in eine feste Kette"),
-    **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
-                     "keep_working", "work_list", "background_tasks", "research", "make_cards", "quiz_start", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
-    **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter"),
-    **dict.fromkeys(["task_done", "mail_mark", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats"],
-                    "ändert oder zeigt einen bestimmten Eintrag, den eine feste Kette nicht kennt")}
-REF_RE = r"^(eingabe|schritt[1-9]|D\d{1,6})$"
+    **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
+                     "keep_working", "work_list", "background_tasks", "research", "quiz_start", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
+    **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter")}
+REF_RE = r"^(eingabe|schritt[1-9]\d?|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“
-BIND_RE = r"^((eingabe|schritt[1-9]|D\d{1,6})(,(schritt[1-9]|D\d{1,6})){0,5}|=.{1,80})$"
+BIND_RE = r"^((eingabe|schritt[1-9]\d?|D\d{1,6})(,(schritt[1-9]\d?|D\d{1,6})){0,5}|=.{1,80})$"
+MAX_STEPS = 20
 WAIT_S = 900  # ein Schritt wartet so lange auf das Modell, wenn der Owner gerade chattet, statt abzubrechen
 
 SKILL_SYSTEM = """You are STAN, executing one step of a stored workflow for {owner}. German output, Du-form, no emojis.
@@ -67,14 +68,14 @@ def step_schema(doc_ids: list[str] | None = None) -> dict:
     return {"type": "object", "additionalProperties": False, "required": ["title", "instruction"], "properties": {
         "title": {"type": "string", "minLength": 2, "maxLength": 80},
         "instruction": {"type": "string", "minLength": 5, "maxLength": 2500},
-        "tool": {"enum": SKILL_TOOLS},
+        "tool": {"enum": SKILL_TOOLS, "vorhanden": True},
         "uses": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": REF_RE}},
         # Ergebnis dieses Schritts gehört in die Meldung an den Owner (sonst der letzte Textschritt)
         "show": {"type": "boolean"},
         "bind": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "pattern": BIND_RE}}}}
 
 
-def skill_schema(max_steps: int = 8) -> dict:
+def skill_schema(max_steps: int = MAX_STEPS) -> dict:
     return {"type": "object", "additionalProperties": False,
             "required": ["name", "title", "goal", "input", "steps"], "properties": {
                 "name": {"type": "string", "pattern": NAME_RE},
@@ -86,7 +87,7 @@ def skill_schema(max_steps: int = 8) -> dict:
                 "steps": {"type": "array", "minItems": 1, "maxItems": max_steps, "items": step_schema()}}}
 
 
-def check(skill: dict, app=None, max_steps: int = 8) -> dict:
+def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
     """Schema plus Logik: Bezüge nur auf frühere Schritte und vorhandene Dokumente, bind nur bei Werkzeugschritten."""
     try:
         jsonschema.validate(skill, skill_schema(max_steps))
@@ -103,7 +104,7 @@ def check(skill: dict, app=None, max_steps: int = 8) -> dict:
     for i, st in enumerate(skill["steps"], 1):
         bound = [x for v in (st.get("bind") or {}).values() if not v.startswith("=") for x in v.split(",")]
         for ref in (st.get("uses") or []) + bound:
-            m = re.match(r"schritt(\d)", ref)
+            m = re.match(r"schritt(\d+)", ref)
             if m and int(m.group(1)) >= i:
                 raise SkillError(f"Schritt {i} nutzt {ref} – nur frühere Schritte möglich")
         if st.get("bind") and not st.get("tool"):
@@ -189,14 +190,15 @@ class SkillStore:
             raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
         old = self.get(guide["name"])
         if old and old.get("kind") != "anleitung":
-            raise SkillError(f"{guide['name']} ist schon ein fester Ablauf – anderen Namen wählen")
+            raise SkillError(f"{guide['name']} ist ein Ablauf mit Schritten. Ändern: skill_edit (Name, Ziel, Texte) oder skill_edit_step (einzelne Schritte). "
+                             "Soll wirklich eine Anleitung daraus werden: erst skill_delete (eine Kopie bleibt), dann skill_write")
         return self._store({**guide, "kind": "anleitung", "input": "Auftrag", "steps": [], "trigger": [], "documents": []})
 
     def save(self, skill: dict) -> dict:
         skill = {k: v for k, v in skill.items() if k not in ("version", "updated_at", "created_at")}
-        skill = check(skill, self.app, self.app.cfg.skills.max_steps)
+        skill = check(skill, self.app, max(MAX_STEPS, self.app.cfg.skills.max_steps))
         if (self.get(skill["name"]) or {}).get("kind") == "anleitung":
-            raise SkillError(f"{skill['name']} ist schon eine Anleitung – anderen Namen wählen oder skill_write nutzen")
+            raise SkillError(f"{skill['name']} ist eine Anleitung. Ändern: skill_edit. Soll wirklich ein Ablauf daraus werden: erst skill_delete (eine Kopie bleibt), dann skill_save")
         return self._store(skill)
 
     def _store(self, skill: dict) -> dict:
@@ -212,12 +214,70 @@ class SkillStore:
         atomic_write_text(self._path(skill["name"]), json.dumps(skill, ensure_ascii=False, indent=2))
         return skill
 
+    def versions(self, name: str) -> dict[int, Path]:
+        """Frühere Fassungen, auch von gelöschten Skills."""
+        out = {}
+        for p in sorted(self.hist.glob(f"{name}-v*.json")) if self.hist.exists() else ():
+            if m := re.fullmatch(rf"{re.escape(name)}-v(\d+)(-gelöscht)?\.json", p.name):
+                out[int(m[1])] = p
+        return out
+
+    def edit(self, name: str, a: dict) -> dict:
+        """Einen Skill beider Arten ändern, ohne ihn neu zu schreiben: umbenennen, Texte, Eckdaten, frühere Fassung zurückholen."""
+        from ..documents.ops import apply_edits
+        old, was = self.get(name), self.versions(name)
+        if n := a.get("version"):
+            if n not in was:
+                raise SkillError(f"Fassung {n} von {name} gibt es nicht. Vorhanden: {', '.join(map(str, was)) or 'keine frühere'}")
+            sk = json.loads(was[n].read_text(encoding="utf-8"))
+        elif old:
+            sk = dict(old)
+        else:
+            raise SkillError(f"Skill {name} gibt es nicht" + (f". Gelöscht, frühere Fassungen: {', '.join(map(str, was))} (zurückholen mit version)" if was else ""))
+        guide = sk.get("kind") == "anleitung"
+        for k in ("title", "goal", "input", "trigger", "documents"):
+            if a.get(k) not in (None, "") and not (guide and k in ("input", "trigger", "documents")):
+                sk[k] = a[k]
+        if a.get("ersetzen") or a.get("anhaengen"):
+            if guide:
+                sk["text"] = apply_edits(sk["text"], a)
+            elif a.get("anhaengen"):
+                raise SkillError("Ein Ablauf besteht aus Schritten: neuen Schritt mit skill_edit_step action=insert einfügen")
+            else:
+                sk["steps"] = [dict(st) for st in sk["steps"]]
+                for e in a["ersetzen"]:
+                    spots = [(d, k) for d, keys in ((sk, ("title", "goal", "input")), *((st, ("title", "instruction")) for st in sk["steps"])) for k in keys if e["alt"] in d.get(k, "")]
+                    if not spots:
+                        raise SkillError(f"Nichts geändert. Diese Stelle steht so nicht in {name}: {e['alt'][:120]}. Erst skill_show, dann wörtlich abschreiben")
+                    for d, k in spots:
+                        d[k] = d[k].replace(e["alt"], e["neu"])
+        new_name = a.get("neuer_name") or name
+        if new_name != name and self.get(new_name):
+            raise SkillError(f"{new_name} gibt es schon")
+        sk["name"] = new_name
+        if old and new_name == name and all(sk.get(k) == old.get(k) for k in ("title", "goal", "input", "trigger", "documents", "text", "steps", "kind")):
+            raise SkillError("Keine Änderung angegeben")
+        if guide:
+            from .learn import GUIDE_SCHEMA
+            try:
+                jsonschema.validate({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
+            except jsonschema.ValidationError as exc:
+                raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
+            out = self._store(sk)
+        else:
+            out = self.save(sk)
+        if new_name != name and old:
+            self.delete(name)
+            with self.app.db.tx() as c:  # Prüfaufgaben, die ihn benutzen, ziehen mit um
+                c.execute("UPDATE checks SET skill=? WHERE skill=?", (new_name, name))
+        return out
+
     def edit_step(self, name: str, step: int, action: str, fields: dict) -> dict:
         sk = self.get(name)
         if not sk:
             raise SkillError(f"Skill {name} gibt es nicht")
         if sk.get("kind") == "anleitung":
-            raise SkillError(f"{name} ist eine Anleitung ohne Schritte – mit skill_write neu schreiben")
+            raise SkillError(f"{name} ist eine Anleitung ohne Schritte, ihren Text ändert skill_edit")
         steps = list(sk["steps"])
         if not 1 <= step <= len(steps) + (1 if action == "insert" else 0):
             raise SkillError(f"Schritt {step} gibt es nicht (1–{len(steps)})")
@@ -308,7 +368,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
               conv=None, heartbeat=None, state: dict | None = None, save=None) -> dict:
     """Skill Schritt für Schritt ausführen. Liefert Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern.
     state + save: Stand nach jedem Schritt festhalten. Mit demselben state geht es nach einem Neustart oder belegtem Modell dort weiter."""
-    from ..agent.loop import proves
+    from ..agent.loop import not_there, proves
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.skills
@@ -386,12 +446,15 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                     messages.append({"role": "user", "content": TOOL_STEP.format(tool=st["tool"])})
                     args = app.llm.json(messages, schema, max_tokens=max(700, cfg.step_tokens // 2),
                                         priority="background", wait_s=WAIT_S)
+                for exc in jsonschema.Draft202012Validator(schema).iter_errors(args) if not again else ():
+                    if why := not_there(exc):  # nichts anlegen oder ändern, das es so nicht gibt
+                        raise SkillError(f"{st['tool']}: {why}")
                 for k, ref in ({} if again else bind).items():
                     if ref.startswith("="):
                         args[k] = ref[1:]
                     elif k in ("attachments", "documents"):
                         args[k] = _doc_ids(app, scope, ref, values)
-                    elif k in ("vorlage", "aus", "document_id") and re.fullmatch(r"(schritt[1-9]|D\d+)", ref):
+                    elif k in ("vorlage", "aus", "document_id") and re.fullmatch(r"(schritt[1-9]\d?|D\d+)", ref):
                         args[k] = _doc_ids(app, scope, ref, values)[0]
                     else:
                         args[k] = values.get(ref, "")
@@ -411,15 +474,18 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                 if (isinstance(parsed, dict) and parsed.get("fehler")) or status not in (None, "erledigt", "freigabe_nötig"):
                     raise SkillError(f"{st['tool']}: {parsed.get('fehler') or status}")
             else:
-                comp = app.llm.chat(messages, max_tokens=cfg.step_tokens, priority="background", wait_s=WAIT_S)
+                room = max(cfg.step_tokens, min(2 * cfg.step_tokens, n_ctx - 200 - sum(len(m["content"]) for m in messages) // 3))
+                comp = app.llm.chat(messages, max_tokens=room, priority="background", wait_s=WAIT_S)
                 out = (comp.text or "").strip()
+                if comp.finish_reason == "length":  # lieber anhalten als ein halbes Anschreiben weiterreichen
+                    raise SkillError(f"der Text wurde nach {len(out)} Zeichen nicht fertig. Den Schritt in zwei teilen oder kürzer verlangen")
                 seen = "\n".join(m["content"] for m in messages)
                 odd = unsupported(out, seen, long_ints=True)
                 if odd:  # erfundene Referenznummern, geschätzte Werte: einmal neu, was dann noch bleibt, wird gemeldet
                     redo = messages + [{"role": "assistant", "content": out}, {"role": "user", "content":
                                        f"Diese Zahlen stehen in keinen Daten: {', '.join(odd[:8])}. Gib das Ergebnis noch einmal "
                                        "vollständig aus, ohne sie."}]
-                    comp = app.llm.chat(redo, max_tokens=cfg.step_tokens, priority="background", wait_s=WAIT_S)
+                    comp = app.llm.chat(redo, max_tokens=room, priority="background", wait_s=WAIT_S)
                     out = (comp.text or "").strip() or out
                     doubt += [x for x in unsupported(out, seen, long_ints=True) if x not in doubt]
                 if not out:
@@ -546,6 +612,13 @@ def register(ex) -> None:
         return OpResult({"skill": sk["name"], "version": sk["version"], "schritte": len(sk["steps"])},
                         target_ref=f"skills/{sk['name']}.json")
 
+    def _change(app, a, scope):
+        try:
+            sk = app.skills.edit(a["name"], a)
+        except SkillError as exc:
+            raise OperationError(str(exc)) from exc
+        return OpResult({"skill": sk["name"], "version": sk["version"]}, target_ref=f"skills/{sk['name']}.json")
+
     def _save_guide(app, a, scope):
         try:
             sk = app.skills.save_guide(a["guide"])
@@ -589,9 +662,18 @@ def register(ex) -> None:
                                          "properties": {"skill": {"type": "object"}}},
                           _save, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))
     ss = step_schema()["properties"]
+    part = {"type": "string", "maxLength": 20000}
+    ex.register(Operation("skill.edit", {
+        "type": "object", "additionalProperties": False, "required": ["name"], "minProperties": 2,
+        "properties": {"name": {"type": "string", "pattern": NAME_RE}, "neuer_name": {"type": "string", "pattern": NAME_RE}, "title": {"type": "string", "minLength": 3, "maxLength": 120},
+                       "goal": {"type": "string", "minLength": 5, "maxLength": 1200}, "input": {"type": "string", "minLength": 3, "maxLength": 300},
+                       "documents": skill_schema()["properties"]["documents"], "trigger": skill_schema()["properties"]["trigger"], "anhaengen": part, "version": {"type": "integer", "minimum": 1},
+                       "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
+                           "alt": {**part, "minLength": 2}, "neu": part}}}}},
+        _change, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["Skill-Datei (versioniert)"]))
     ex.register(Operation("skill.edit_step", {
         "type": "object", "additionalProperties": False, "required": ["name", "step"],
-        "properties": {"name": {"type": "string", "pattern": NAME_RE}, "step": {"type": "integer", "minimum": 1, "maximum": 9},
+        "properties": {"name": {"type": "string", "pattern": NAME_RE}, "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS},
                        "action": {"enum": ["replace", "insert", "delete"]},
                        "title": {"type": "string", "maxLength": 80}, "instruction": {"type": "string", "maxLength": 2500},
                        "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"]}},

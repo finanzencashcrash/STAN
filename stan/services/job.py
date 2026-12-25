@@ -359,7 +359,7 @@ def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str],
 def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: Kind, news=None) -> dict | None:
     """Bis zum Ende dieser Runde arbeiten. Ergebnis = fertiger Bericht, None = es geht weiter."""
     from ..agent.broker import date_help, documents_line, facts_block, open_items_block, profile_block, signature, skills_line, strip_log, tools_block
-    from ..agent.loop import CHARS_PER_TOKEN, NUMBERS_HINT, READS, RESULT_PREFIX, fit_messages, proves
+    from ..agent.loop import CHARS_PER_TOKEN, NUMBERS_HINT, READS, RESULT_PREFIX, as_call, explain_invalid, fit_messages, proves
     from ..agent.numbers import FORMAL_HINT, TOKEN, formal, unsupported
     from ..agent.tools import TOOLS, TurnContext, invented, run_tool, tools_for, trusted
     from ..ops.trust import ORDERED
@@ -497,13 +497,14 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
                 raise
             messages.append({"role": "user", "content": f"Dieser Schritt kam nicht an ({clip(str(exc), 120)}). Noch einmal, kürzer. Lange Texte in Teilen: erst create_file mit dem Anfang, dann edit_document mit anhaengen."})
             continue
+        d = as_call(d, schema)
         try:
             jsonschema.validate(d, schema)
-        except jsonschema.ValidationError as exc:
+        except jsonschema.ValidationError:
             invalid += 1
             if invalid > 3:
                 break
-            messages.append({"role": "user", "content": f"Ungültiger Schritt: {exc.message[:200]}"})
+            messages.append({"role": "user", "content": f"Ungültiger Schritt: {explain_invalid(d, schema)}"})
             continue
         messages.append({"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
         if d["action"] == "weiter":

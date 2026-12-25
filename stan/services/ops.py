@@ -65,7 +65,11 @@ def _reminder_create(app, a, scope):
         raise OperationError(str(exc)) from exc
     if when < utcnow() - timedelta(minutes=1) and not a.get("recur"):
         raise OperationError("Zeitpunkt liegt in der Vergangenheit")
-    r = app.reminders.create(scope, a["text"], when, a.get("recur"))
+    if (a.get("alle") or a.get("bis")) and not a.get("recur"):
+        raise OperationError("alle und bis brauchen dazu recur (daily, weekly, monthly, yearly)")
+    if a.get("bis") and a["bis"] < f"{when:%Y-%m-%d}":
+        raise OperationError("bis liegt vor dem ersten Termin")
+    r = app.reminders.create(scope, a["text"], when, a.get("recur"), a.get("alle") or 1, a.get("bis"))
     return OpResult(r, target_ref=f"reminder:{r['id']}")
 
 
@@ -82,7 +86,7 @@ def _reminder_change(app, args, scope):
         when = parse_when({"in_minutes": args.get("in_minutes"), "date": args.get("date") or f"{old:%Y-%m-%d}", "time": args.get("time") or f"{old:%H:%M}"})
         if when <= utcnow():
             raise OperationError("Der Zeitpunkt liegt in der Vergangenheit")
-    return OpResult(app.reminders.change(scope, args["id"], text=args.get("text"), when=when, recur=args.get("recur")), target_ref=f"reminder:{args['id']}")
+    return OpResult(app.reminders.change(scope, args["id"], text=args.get("text"), when=when, recur=args.get("recur"), every=args.get("alle"), until=args.get("bis")), target_ref=f"reminder:{args['id']}")
 
 
 def _reminder_cancel(app, a, scope):
@@ -99,13 +103,13 @@ def register_reminders(ex) -> None:
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
                        "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
-                       "recur": {"enum": RECUR}}},
+                       "recur": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
         _reminder_create, roles={"owner", "runtime"}, side_effects=["Erinnerung planen"]))
     ex.register(Operation("reminder.change", {
         "type": "object", "additionalProperties": False, "required": ["id"], "minProperties": 2,
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
-                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", *RECUR]}}},
+                       "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", *RECUR]}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
         _reminder_change, roles={"owner", "runtime"}, side_effects=["Erinnerung ändern"]))
     ex.register(Operation("reminder.cancel", {
         "type": "object", "additionalProperties": False, "required": ["id"],

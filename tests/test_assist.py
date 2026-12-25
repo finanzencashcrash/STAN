@@ -313,11 +313,18 @@ def test_research_background_task_creates_document(app):
     assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='research'")["n"] == 2
 
 
-def test_research_refuses_personal_terms(app):
+def test_research_uses_personal_words_only_when_the_owner_says_them(app):
+    from stan.agent.tools import TurnContext, run_tool
     app.cfg.online.searxng_url = "http://127.0.0.1:8888"
-    out = app.agent.handle(owner_conv(app), "/recherche Anna Krankheit").text
-    assert "persönliche Begriffe" in out
+    # STAN kommt selbst darauf, nachdem er Fremdes gelesen hat: nein
+    c = TurnContext(app, owner_conv(app), "owner", "runtime", 3000, touched_docs=[], message="Recherchier das aus der Mail", foreign=True)
+    assert "nicht genannt: anna" in run_tool(c, "research", {"thema": "Anna Krankheit"})
     assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='research'")["n"] == 0
+    # der Owner nennt es selbst: ja
+    c.message = "Recherchier mal Geschenke für Anna"
+    assert "gestartet" in run_tool(c, "research", {"thema": "Geschenke für Anna"})
+    assert "läuft im Hintergrund" in app.agent.handle(owner_conv(app), "/recherche Anna Krankheit").text
+    assert app.web.personal_terms("Zinsen 2025 2026, Stand 2026-12-25") == [] and app.web.personal_terms("0157 1234567")
 
 
 # ---------------- Bilder ----------------

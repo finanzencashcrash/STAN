@@ -12,7 +12,7 @@ from openpyxl.styles import Font
 
 from conftest import FakeLLM
 from stan import evaluate
-from stan.agent.tools import TurnContext, run_tool
+from stan.agent.tools import TOOLS, TurnContext, run_tool
 from stan.documents import office, ooxml
 from stan.documents.make import make
 from stan.sandbox import add_document, b64
@@ -690,3 +690,232 @@ def test_text_cut_off_at_a_straight_quote_is_written_again(monkeypatch):
     assert c.json([{"role": "user", "content": "x"}], {})["text"] == "Er sagte „so" and len(seen) == 2  # zweimal gleich: so gemeint
     seen.clear(); outs[:] = ['{"text": "Er sagte „so“ und „so\\" fertig"}']
     assert c.json([{"role": "user", "content": "x"}], {}) and len(seen) == 1
+
+
+# ---------------- Gemeintes statt Erzwungenes, und nie Innereien als Antwort ----------------
+def test_the_grammar_never_forces_an_existing_thing(e):
+    from stan.agent.tools import TOOLS
+    from stan.llm.client import grammar_schema
+    e.app.skills.save({"name": "bewerbung", "title": "Bewerbung", "goal": "Anschreiben", "input": "Anzeige", "steps": [{"title": "Entwurf", "instruction": "Schreib."}]})
+    c = ctx(e)
+    props = lambda name: grammar_schema(TOOLS[name].schema(c))["properties"]  # noqa: E731
+    assert props("skill_show")["name"]["type"] == "string"
+    for tool in ("skill_run", "skill_delete", "skill_edit_step"):
+        assert "enum" not in props(tool)["name"], tool
+    assert props("send_file")["document_id"] == {"type": "string", "pattern": "^D[0-9]{1,7}$"}
+    assert props("mail_draft")["attachments"]["items"]["pattern"] == "^(keine|D[0-9]{1,7})$"
+    assert props("background_tasks")["was"]["enum"] == ["zeigen", "nachholen", "verwerfen"]  # feste Auswahl bleibt
+    left = []
+    def walk(n, where):
+        if isinstance(n, dict):
+            ids = [v for v in n.get("enum", []) if isinstance(v, str) and v[:1].isupper() and v[-1:].isdigit()]
+            left.extend([where] if ids else [])
+            for v in n.values():
+                walk(v, where)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v, where)
+    for t in TOOLS.values():
+        walk(grammar_schema(t.schema(c)), t.name)
+    assert not left, left
+
+
+def test_asking_for_something_that_does_not_exist_gets_that_answer(e):
+    e.app.skills.save({"name": "bewerbung", "title": "Bewerbung", "goal": "Anschreiben", "input": "Anzeige", "steps": [{"title": "Entwurf", "instruction": "Schreib."}]})
+    seen = []
+    e.app.llm.steps = [{"action": "skill_show", "args": {"name": "lebensplan"}},
+                       lambda m: seen.append(m[-1]["content"]) or {"action": "answer", "text": "Der Lebensplan ist eingebaut.", "stand": "auskunft"}]
+    assert e.say("Wie gut funktioniert der Skill lebensplan?") == "Der Lebensplan ist eingebaut."
+    assert "fest eingebaute Funktion" in seen[0] and "Rentenniveau" in seen[0] and "finance/engine.py" in seen[0] and "bewerbung" not in seen[0]
+    assert "kein gespeicherter Ablauf" in in_job(e, "Starte lebensplan", {"action": "skill_run", "args": {"name": "lebensplan"}})
+    show = lambda n: run_tool(ctx(e), "skill_show", {"name": n})  # noqa: E731
+    assert "Karten" in show("Lernkarten") and "Listen abarbeiten" in show("work_list") and "Schreib." in show("Bewerbung")
+    assert "weder" in show("urlaub") and "Gespeichert: bewerbung" in show("urlaub")
+    in_job(e, "Lösch den Ablauf urlaub", {"action": "skill_delete", "args": {"name": "urlaub"}})
+    assert e.app.skills.get("bewerbung") and "gibt es nicht" in str(e.app.llm.calls[-1][1])
+
+
+def test_a_tool_call_written_as_text_is_run_not_sent(e):
+    call_text = '{"action": "skill_list", "args": {}}'
+    e.app.llm.steps = [{"action": "answer", "text": call_text, "stand": "auskunft"}, {"action": "answer", "text": "Du hast keine Abläufe.", "stand": "auskunft"}]
+    assert e.say("Welche Abläufe gibt es?") == "Du hast keine Abläufe." and "Ergebnis von skill_list" in str(e.app.llm.calls[-1][1])
+    # auch wenn zum Schluss nur noch Text geschrieben wird
+    e.app.llm.steps, e.app.llm.answers = [{"action": "answer"}], [call_text, call_text]
+    said = e.say("Und jetzt?")
+    assert "{" not in said and "verheddert" in said
+    # und im Bericht eines Auftrags
+    e.app.llm.steps = [{"action": "fertig", "text": call_text, "offen": []}, {"action": "fertig", "text": "Keine Abläufe da.", "offen": []}]
+    job.start(e.app, "Zeig mir die Abläufe", None)
+    for _ in range(3):
+        if got := e.app.ledger.acquire("t", kinds=["job"], lease_s=600):
+            Worker(e.app).run_task(*got)
+    assert "Keine Abläufe da." in e.wa.texts[-1] and not any('"action"' in t for t in e.wa.texts)
+
+
+def test_cancelling_everything_stops_running_and_waiting_jobs(e):
+    one, two = job.start(e.app, "Erster Auftrag", None), job.start(e.app, "Zweiter Auftrag", None)
+    task, _lease = e.app.ledger.acquire("t", kinds=["job"], lease_s=600)
+    handles = [h for h, t in e.app.ledger.unfinished().items() if t.kind == "job"]
+    assert len(handles) == 2
+    r = call(ctx(e), "background_tasks", was="verwerfen", aufgaben=handles)
+    assert r["status"] == "erledigt" and r["anzahl"] == 2
+    other = two if task.task_id == one else one
+    assert e.app.ledger.stop_wanted(task.task_id) and e.app.ledger.get(other).status == "cancelled"
+
+
+# ---------------- Grenzen: nichts wird still gekürzt, nichts endet in einer Sackgasse ----------------
+def test_limits_are_told_not_silently_applied(e):
+    from stan.agent.loop import as_call, explain_invalid
+    from stan.llm.client import grammar_schema
+    c = ctx(e)
+    e.app.google.recent_handles = lambda kind, limit=0: [f"M{i}" for i in range(1, 300)]
+    sch = {"oneOf": [e.app.agent._step_schema(c, [TOOLS[n]], False)["oneOf"][-1] for n in ("mail_trash", "remember", "weather", "work_list")]}
+    g = [v["properties"]["args"]["properties"] for v in grammar_schema(sch)["oneOf"]]
+    assert g[0]["mails"]["maxItems"] > 100 and g[1]["text"]["maxLength"] > 400 and "maximum" not in g[2]["days"] and g[2]["days"]["minimum"] == 1  # über die Grenze hinaus schreibbar …
+    say = lambda a, **k: explain_invalid({"action": a, "args": k}, sch)  # noqa: E731
+    assert "120 Einträge, je Aufruf gehen höchstens 100" in say("mail_trash", mails=[f"M{i}" for i in range(1, 121)])  # … und dann gesagt, wie viel geht
+    assert "höchstens 400" in say("remember", text="Wort " * 90) and len(say("remember", text="Wort " * 90)) < 300
+    assert "höchstens 16" in say("weather", days=30)
+    long_title = "Alle Anschreiben für die Stellen aus der Liste von gestern Abend in Kiel und Umgebung bis Ende Januar"
+    d = as_call({"action": "work_list", "args": {"titel": long_title, "eintraege": ["a"]}}, sch)
+    assert len(d["args"]["titel"]) <= 80 and long_title.startswith(d["args"]["titel"] + " ")  # Überschriften nur sauber gekürzt
+
+
+def test_old_handles_are_still_known(e):
+    e.app.google.mail_list()
+    with e.app.db.tx() as c:
+        for i in range(300):
+            c.execute("INSERT INTO ext_refs(handle, kind, ext_id, data, created_at) VALUES (?,?,?,?,?)", (f"M{1000 + i}", "mail", f"x{i}", "{}", f"2026-01-01T00:00:{i:03d}"))
+    assert "M1000" in TOOLS["mail_mark"].schema(ctx(e))["properties"]["mails"]["items"]["enum"]
+
+
+def test_every_third_month_and_until_a_day(e):
+    from datetime import datetime
+    from stan.connectors.ops import _event_body
+    from stan.services.checks import describe, next_run, schedule_of
+    from stan.services.reminders import next_due
+    from stan.util import BERLIN
+    at = lambda s: datetime.fromisoformat(s).replace(tzinfo=BERLIN)  # noqa: E731
+    r = call(ctx(e), "set_reminder", text="Filter wechseln", date="2030-11-30", time="09:00", recur="monthly", alle=3, bis="2031-06-30")["ergebnis"]
+    assert r["wiederholung"] == "alle 3 Monate bis 30.06.2031"
+    seen = []
+    for day in ("2030-12-01", "2031-03-01", "2031-06-01", "2031-12-01"):
+        seen += [x["text"] for x in e.app.reminders.due(at(day))]
+    assert len(seen) == 3 and not e.app.reminders.list("owner")  # Nov., Feb., Mai, danach Schluss
+    assert next_due(at("2030-11-30"), "monthly", 30, 3) == at("2031-02-28") and next_due(at("2031-02-28"), "monthly", 30, 3) == at("2031-05-30")
+    r = call(ctx(e), "set_reminder", text="Müll", date="2030-01-05", recur="weekly", alle=2)["ergebnis"]
+    assert call(ctx(e), "change_reminder", id=r["id"], recur="monthly")["ergebnis"]["wiederholung"] == "monatlich"
+    assert "brauchen dazu recur" in str(call(ctx(e), "set_reminder", text="x", date="2030-01-05", alle=3))
+    # Kalender
+    assert _event_body({"title": "x", "date": "2030-01-05", "repeat": "weekly", "alle": 3})[0]["recurrence"] == ["RRULE:FREQ=WEEKLY;INTERVAL=3"]
+    assert _event_body({"title": "x", "date": "2030-01-05", "repeat": "biweekly"})[0]["recurrence"] == ["RRULE:FREQ=WEEKLY;INTERVAL=2"]
+    # Prüfaufgaben
+    for a, gap, words in (({"kind": "daily", "alle": 3}, 3, "alle 3 Tage um"), ({"kind": "weekly", "weekday": "Mo", "alle": 3}, 21, "alle 3 Wochen am Mo"), ({"kind": "biweekly", "weekday": "Mo"}, 14, "jeden zweiten Mo")):
+        s = schedule_of(a)
+        one = next_run(s, datetime.now(BERLIN))
+        two = next_run(s, one)
+        assert (two.date() - one.date()).days == gap and words in describe(s)
+    s = schedule_of({"kind": "monthly", "day": 31, "alle": 6})
+    one = next_run(s, datetime.now(BERLIN))
+    two = next_run(s, one)
+    assert (two.year - one.year) * 12 + two.month - one.month == 6 and "alle 6 Monate" in describe(s)
+    assert "alle" not in schedule_of({"kind": "weekly"}, s) and describe(schedule_of({"kind": "daily"}, s)).startswith("täglich")
+
+
+def test_skills_can_be_changed_without_rewriting_them(e):
+    c, sk = ctx(e), e.app.skills
+    call(c, "skill_write", name="post", title="Post", purpose="Briefe sortieren", text="Erst öffnen, dann lesen. " * 800 + "Am Ende abheften.")  # länger, als er in einem Zug schreiben könnte
+    assert call(c, "skill_edit", name="post", ersetzen=[{"alt": "Am Ende abheften.", "neu": "Am Ende scannen."}], anhaengen="Danach melden.")["status"] == "erledigt"
+    text = sk.get("post")["text"]
+    assert text.count("Erst öffnen") == 800 and "scannen" in text and text.rstrip().endswith("Danach melden.")
+    assert "gibt es nicht" in str(call(c, "skill_edit", name="post", version=9)) and call(c, "skill_edit", name="post", version=1)["status"] == "erledigt"
+    assert "abheften" in sk.get("post")["text"] and sk.get("post")["version"] == 3
+    # Ablauf: Texte und Name, die Prüfaufgabe zieht mit um
+    steps = [{"title": f"Schritt {i}", "instruction": "Schreib an Firma A."} for i in range(1, 13)]
+    steps[11]["uses"] = ["schritt10", "schritt11"]
+    assert call(c, "skill_save", name="bewerbung", title="Bewerbung", goal="Anschreiben für Firma A", input="Anzeige", steps=steps)["status"] == "erledigt"
+    call(c, "check_create", title="Neue Stellen", instruction="Bewerbungen vorbereiten", kind="daily", skill="bewerbung")
+    assert call(c, "skill_edit", name="bewerbung", neuer_name="anschreiben", ersetzen=[{"alt": "Firma A", "neu": "Firma B"}])["status"] == "erledigt"
+    new = sk.get("anschreiben")
+    assert not sk.get("bewerbung") and new["goal"].endswith("Firma B") and len(new["steps"]) == 12 and all("Firma B" in s["instruction"] for s in new["steps"])
+    assert e.app.checks.list()[0]["skill"] == "anschreiben"
+    assert "skill_edit" in str(call(c, "skill_write", name="anschreiben", title="Neu", purpose="Etwas anderes", text="Ein ganz anderer Text dazu."))
+    # gelöscht ist nicht weg
+    call(c, "skill_delete", name="anschreiben")
+    assert "zurückholen mit version" in str(call(c, "skill_edit", name="anschreiben", title="Hallo"))
+    assert call(c, "skill_edit", name="anschreiben", version=1)["status"] == "erledigt" and sk.get("anschreiben")
+
+
+def test_a_tool_that_is_no_step_gets_its_reason(e):
+    e.app.skills.save({"name": "post", "title": "Post", "goal": "Sortieren", "input": "Mail", "steps": [{"title": "Los", "instruction": "Schreib."}]})
+    in_job(e, "Bau das um", {"action": "skill_edit_step", "args": {"name": "post", "step": 1, "tool": "lebensplan"}})
+    assert "geht nicht als Schritt eines Ablaufs" in str(e.app.llm.calls[-1][1]) and "skill_write" in str(e.app.llm.calls[-1][1])
+
+
+def test_documents_reach_the_pc_and_other_people(e, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    e.app.cfg.pc.enabled = True
+    c, d = ctx(e), add_document(e.app, "Lebenslauf.pdf", make("pdf", "# Lebenslauf"))
+    data = e.app.documents.original("owner", d)[1]
+    home = e.app.pc.home / "Dokumente"
+    home.mkdir(parents=True, exist_ok=True)
+    assert call(c, "pc_write", pfad=str(home), aus=d)["status"] == "erledigt" and (home / "Lebenslauf.pdf").read_bytes() == data
+    # die gesicherte Fassung lässt sich zurückholen
+    note = home / "notiz.txt"
+    note.write_text("alt")
+    call(c, "pc_write", pfad=str(note), inhalt="neu")
+    assert note.read_text() == "neu" and call(c, "pc_write", pfad=str(note), zurueck=True)["status"] == "erledigt" and note.read_text() == "alt"
+    # an Dritte: erst fragen, mit Dateiname, dann Text und Datei
+    call(c, "save_contact", name="Mama", telefon="0157 11122233")
+    c.message = "Schick Mama den Lebenslauf"
+    r = call(c, "send_message", to="4915711122233", text="Hier ist er.", dateien=[d])
+    assert r["status"] == "freigabe_nötig" and "Lebenslauf.pdf" in e.app.approvals.pending()[0].preview and not e.wa.files
+    said = e.say("ok " + r["code"])
+    assert "Erledigt" in said, said
+    assert [f[0] for f in e.wa.files] == ["Lebenslauf.pdf"] and e.wa.files_to == ["4915711122233"]
+
+
+def test_any_text_file_and_his_own_settings(e, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    e.app.cfg.pc.enabled = True
+    c = ctx(e)
+    page = "<!doctype html>\n<p>Hallo</p>"
+    r = call(c, "create_file", filename="seite.html", format="html", content=f"```html\n{page}\n```")["ergebnis"]
+    assert r["datei"] == "seite.html" and e.app.documents.original("owner", r["document_id"])[1].decode() == page + "\n"
+    assert call(c, "edit_document", document_id=r["document_id"], ersetzen=[{"alt": "Hallo", "neu": "Moin"}])["status"] == "erledigt"
+    assert "soffice" in str(call(c, "create_file", filename="brief", format="odt", content="x"))
+    cfg = e.app.cfg.config_path
+    old = cfg.read_text() if cfg.exists() else ""
+    cfg.write_text(old + "\n# Ende\n")
+    assert "# Ende" in run_tool(c, "pc_read", {"pfad": str(cfg)})
+    r = call(c, "pc_write", pfad=str(cfg), anhaengen="owner_name: [kaputt")
+    assert "startet STAN nicht mehr" in str(r) and "kaputt" not in cfg.read_text()
+    assert "geschützt" in run_tool(c, "pc_read", {"pfad": str(cfg.parent / "secrets.env")})
+
+
+def test_trash_can_be_undone(e):
+    c = ctx(e)
+    m = e.app.google.mail_list()[0]["handle"]
+    mid = e.app.google.resolve(m, "mail")[0]
+    e.g.messages[mid]["labelIds"] = ["TRASH"]
+    assert call(c, "mail_mark", mails=[m], posteingang=True)["status"] == "erledigt"
+    assert "TRASH" not in e.g.messages[mid]["labelIds"] and "INBOX" in e.g.messages[mid]["labelIds"]
+
+
+def test_long_answers_are_finished_or_say_so(e):
+    from stan.agent.loop import UNFINISHED
+    limit = e.app.cfg.llm.max_answer_tokens * 3
+    cut = ("Satz für Satz " * 400)[:limit]
+    e.app.llm.steps, e.app.llm.answers = [{"action": "answer", "text": cut, "stand": "auskunft"}], ["Die ganze Antwort."]
+    assert e.say("Erklär mir das ausführlich") == "Die ganze Antwort."
+    chat = e.app.llm.chat
+
+    def full(*a, **kw):
+        out = chat(*a, **kw)
+        out.finish_reason = "length"
+        return out
+    e.app.llm.chat = full
+    e.app.llm.steps, e.app.llm.answers = [{"action": "answer"}], ["Halbe Antw"]
+    assert e.say("Und noch länger?").endswith(UNFINISHED.strip())
+    e.app.skills.save({"name": "brief", "title": "Brief", "goal": "Brief schreiben", "input": "Text", "steps": [{"title": "Los", "instruction": "Schreib."}]})
+    assert "nicht fertig" in str(run_skill(e.app, "owner", "brief", "Hallo")["error"])
