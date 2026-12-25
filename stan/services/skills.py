@@ -22,6 +22,7 @@ from pathlib import Path
 
 import jsonschema
 
+from ..schemas import fits
 from ..agent.numbers import unsupported
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.trust import OWN, below
@@ -90,7 +91,7 @@ def skill_schema(max_steps: int = MAX_STEPS) -> dict:
 def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
     """Schema plus Logik: Bezüge nur auf frühere Schritte und vorhandene Dokumente, bind nur bei Werkzeugschritten."""
     try:
-        jsonschema.validate(skill, skill_schema(max_steps))
+        fits(skill, skill_schema(max_steps))
     except jsonschema.ValidationError as exc:
         where = "/".join(str(x) for x in exc.absolute_path)
         raise SkillError(f"Skill ungültig: {exc.message}" + (f" (bei {where})" if where else "")) from exc
@@ -185,7 +186,7 @@ class SkillStore:
         """Anleitungs-Skill (Text statt Schrittkette)."""
         from .learn import GUIDE_SCHEMA
         try:
-            jsonschema.validate(guide, GUIDE_SCHEMA)
+            fits(guide, GUIDE_SCHEMA)
         except jsonschema.ValidationError as exc:
             raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
         old = self.get(guide["name"])
@@ -260,7 +261,7 @@ class SkillStore:
         if guide:
             from .learn import GUIDE_SCHEMA
             try:
-                jsonschema.validate({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
+                fits({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
             except jsonschema.ValidationError as exc:
                 raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
             out = self._store(sk)

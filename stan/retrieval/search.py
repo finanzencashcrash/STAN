@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..util import fold, iso, split_frontmatter, stem
+from ..util import fold, inside_query, iso, split_frontmatter, stem, substring_index
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunks (
@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS chunks (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_ref ON chunks(ref_id);
+CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(document_id);
+CREATE INDEX IF NOT EXISTS chunks_status ON chunks(status);
+CREATE INDEX IF NOT EXISTS chunks_type ON chunks(source_type);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   title, text, content='chunks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
@@ -103,8 +106,11 @@ class SearchService:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")  # der Index lässt sich jederzeit neu aufbauen
         self.conn.create_function("fold", 1, fold, deterministic=True)
+        self.conn.executescript(SCHEMA)
+        self._inside = substring_index(self.conn, "chunks_tri", "chunks", "fold({0}title || ' ' || {0}text)")
 
     # ---------- Indexierung ----------
     def _replace(self, ref_id: str, rows: list[tuple]) -> None:
@@ -190,17 +196,24 @@ class SearchService:
         return {"chunks": r["n"], "embedded": r["e"] or 0}
 
     # ---------- Suche ----------
+    def _rows(self, numbers: list[int]) -> list[sqlite3.Row]:
+        """Die Textstellen zu diesen Nummern, in derselben Reihenfolge."""
+        got = {r["nr"]: r for r in self.conn.execute(f"SELECT rowid AS nr, * FROM chunks WHERE rowid IN ({','.join('?' * len(numbers))})", numbers)} if numbers else {}
+        return [got[n] for n in numbers if n in got]
+
     def search(self, query: str, *, k: int = 8, document_ids: list[str] | None = None,
                source_types: list[str] | None = None, include_superseded: bool = False) -> list[Hit]:
+        # gefiltert wird über die Nummern: Den Text selbst liest die Datenbank erst für das, was am Ende übrig bleibt
         filt, params = ["1=1"], []
         if not include_superseded:
-            filt.append("c.status != 'superseded'")
+            filt.append("c.rowid NOT IN (SELECT rowid FROM chunks WHERE status='superseded')")
         if document_ids:
             ids = [d.upper() for d in document_ids]
-            filt.append(f"(c.document_id IN ({','.join('?' * len(ids))}) OR c.ref_id IN ({','.join('?' * len(ids))}))")
+            marks = ",".join("?" * len(ids))
+            filt.append(f"c.rowid IN (SELECT rowid FROM chunks WHERE document_id IN ({marks}) UNION SELECT rowid FROM chunks WHERE ref_id IN ({marks}))")
             params += ids + ids
         if source_types:
-            filt.append(f"c.source_type IN ({','.join('?' * len(source_types))})")
+            filt.append(f"c.rowid IN (SELECT rowid FROM chunks WHERE source_type IN ({','.join('?' * len(source_types))}))")
             params += source_types
         where = " AND ".join(filt)
         ranked: dict[str, float] = {}
@@ -209,9 +222,8 @@ class SearchService:
         fq = fts_query(query)
         if fq:
             with self._lock:
-                rows = self.conn.execute(
-                    f"SELECT c.*, bm25(chunks_fts, 2.0, 1.0) AS r FROM chunks_fts JOIN chunks c ON c.rowid=chunks_fts.rowid "
-                    f"WHERE chunks_fts MATCH ? AND {where} ORDER BY r LIMIT 40", [fq] + params).fetchall()
+                rows = self._rows([r[0] for r in self.conn.execute(
+                    f"SELECT c.rowid FROM chunks_fts c WHERE chunks_fts MATCH ? AND {where} ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT 40", [fq] + params)])
             for rank, r in enumerate(rows):
                 ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 1.0 / (60 + rank)
                 rows_by_id[r["chunk_id"]] = r
@@ -219,17 +231,20 @@ class SearchService:
         parts = [fold(stem(t)) for t in words(query) if len(t) >= 5 and not t.isdigit()][:6]
         if parts:
             score = " + ".join(["(instr(t, ?) > 0)"] * len(parts))
+            hits = " UNION ALL ".join(["SELECT rowid AS i FROM chunks_tri WHERE chunks_tri MATCH ?"] * len(parts))
             with self._lock:
-                rows = self.conn.execute(f"SELECT *, {score} AS r FROM (SELECT c.*, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where}) "
-                                         "WHERE r > 0 ORDER BY r DESC LIMIT 40", parts + params).fetchall()
+                rows = self._rows([r[0] for r in self.conn.execute(f"SELECT c.i FROM (SELECT i, i AS rowid, COUNT(*) AS n FROM ({hits}) GROUP BY i) c WHERE {where} ORDER BY c.n DESC, c.i LIMIT 40",
+                                                                   [inside_query(p) for p in parts] + params)]) if self._inside else \
+                    self.conn.execute(f"SELECT *, {score} AS r FROM (SELECT c.*, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where}) "
+                                      "WHERE r > 0 ORDER BY r DESC LIMIT 40", parts + params).fetchall()
             for rank, r in enumerate(rows):
                 ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 0.5 / (60 + rank)
                 rows_by_id.setdefault(r["chunk_id"], r)
         # exakte Zahlen/Codes zusätzlich wörtlich suchen (z. B. „1,7“, „BWL-201“)
         for lit in re.findall(r"\b[\w-]*\d[\w.,/-]*\b", query)[:3]:
             with self._lock:
-                rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE instr(c.text, ?) > 0 AND {where} LIMIT 20",
-                                         [lit] + params).fetchall()
+                near, first = ("c.rowid IN (SELECT rowid FROM chunks_tri WHERE chunks_tri MATCH ?) AND ", [inside_query(fold(lit))]) if self._inside and len(fold(lit)) >= 3 else ("", [])
+                rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE {near}instr(c.text, ?) > 0 AND {where} LIMIT 20", first + [lit] + params).fetchall()
             for rank, r in enumerate(rows):
                 ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 1.0 / (60 + rank)
                 rows_by_id[r["chunk_id"]] = r

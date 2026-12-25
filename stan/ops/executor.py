@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import jsonschema
 
+from ..schemas import fits
 from ..util import iso, new_id, payload_hash
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
@@ -104,7 +105,7 @@ class Executor:
         if app.stop.active() and not op.allowed_during_stop:
             return ExecResult("blocked", message="STOP aktiv – keine neuen Mutationen")
         try:
-            jsonschema.validate(args, op.args_schema)
+            fits(args, op.args_schema)
         except jsonschema.ValidationError as exc:
             missing = [k for k in exc.validator_value if k not in exc.instance] if exc.validator == "required" else []
             where = ".".join(map(str, exc.absolute_path))

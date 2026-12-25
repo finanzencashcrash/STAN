@@ -16,7 +16,7 @@ def status(app) -> dict:
         "outbox_pending": app.outbox.pending_count(),
         "outbox_failed": len(app.outbox.failed()),
         "approvals_pending": len(app.approvals.pending()),
-        "documents": len(app.documents.list("owner")),
+        "documents": len(app.documents.look("owner").ids),
         "knowledge": len(app.memory.knowledge_list("owner")),
         "events": len(app.memory.events("owner")),
         "stale_knowledge": len(stale_knowledge(app)),

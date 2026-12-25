@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 import jsonschema
 
+from ..schemas import fits
 from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, addresses, canonical_json, clip, new_id, sha256_bytes
@@ -529,7 +530,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
             continue
         d = as_call(d, schema)
         try:
-            jsonschema.validate(d, schema)
+            fits(d, schema)
         except jsonschema.ValidationError:
             invalid += 1
             if invalid > 3:

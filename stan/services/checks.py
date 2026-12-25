@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 
 import jsonschema
 
+from ..schemas import fits
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, clip, iso, sha256_bytes
@@ -320,7 +321,7 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
                          slot=max(0, app.cfg.llm.slots - 1), max_tokens=900, priority="background", wait_s=900)
         d = as_call(d, schema)
         try:
-            jsonschema.validate(d, schema)
+            fits(d, schema)
         except jsonschema.ValidationError:
             messages.append({"role": "user", "content": f"Ungültiger Schritt: {explain_invalid(d, schema)}"})
             continue

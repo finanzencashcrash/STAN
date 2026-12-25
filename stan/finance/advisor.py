@@ -14,6 +14,7 @@ import logging
 import jsonschema
 
 from . import engine as E
+from ..schemas import fits
 from ..llm.client import LLMError
 from . import intake as I
 from .fmt import eur, eur_m, pct
@@ -522,7 +523,7 @@ class Advisor:
         for _ in range(ROUNDS):
             d = as_call(app.llm.json(msgs, schema, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=900), schema)
             try:
-                jsonschema.validate(d, schema)
+                fits(d, schema)
             except jsonschema.ValidationError:
                 last = explain_invalid(d, schema)
                 msgs += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": f"Ungültig: {last}"}]

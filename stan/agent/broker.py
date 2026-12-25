@@ -11,6 +11,7 @@ Präfix zwischen Turns identisch und muss nicht neu verarbeitet werden.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from ..util import approx_tokens, berlin, compact_ids
 
@@ -94,9 +95,10 @@ def system_prompt(app, conv) -> str:
     return SYSTEM_OWNER.format(owner=app.cfg.owner_name, profile=profile_block(app.memory.identity())).strip()
 
 
-def _words(s: str) -> set[str]:
+@lru_cache(maxsize=20_000)
+def _words(s: str) -> frozenset[str]:
     s = s.lower().replace("ae", "ä").replace("oe", "ö").replace("ue", "ü")
-    return {w for w in re.findall(r"[a-zäöüß]{4,}", s)} - {"meine", "meiner", "meinen", "diese", "dieser", "welche",
+    return frozenset(re.findall(r"[a-zäöüß]{4,}", s)) - {"meine", "meiner", "meinen", "diese", "dieser", "welche",
                                                            "datei", "dokument", "tabelle", "excel", "liste", "bitte"}
 
 
@@ -123,7 +125,7 @@ def doc_score(text: str, m: dict) -> int:
 
 def resolve_working_set(app, conv, text: str, new_docs: list[str]) -> list[str]:
     """Arbeitsset: neue Uploads > explizite IDs > Namens-/Aliastreffer > bisheriges Arbeitsset."""
-    docs = app.documents.list(conv.scope)
+    docs = app.documents.look(conv.scope).active
     by_id = {m["document_id"]: m for m in docs}
     ws: list[str] = list(new_docs)
     for did in re.findall(r"\b[Dd](\d{1,6})\b", text):
@@ -200,7 +202,7 @@ def context_block(app, conv, text: str, working_set: list[str], budget_tokens: i
         block = "\n".join(lines)
         parts.append(block)
         used += approx_tokens(block)
-    others = [m for m in app.documents.list(conv.scope) if m["document_id"] not in working_set
+    others = [m for m in app.documents.look(conv.scope).active if m["document_id"] not in working_set
               and not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
     if others:
         block = "Weitere Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in others[-15:]) \
@@ -279,7 +281,7 @@ def skills_line(app) -> str:
 
 def documents_line(app, text: str = "", limit: int = 15) -> str:
     """Welche Dokumente es gibt, mit Titel: die im Text genannten zuerst, dann die neuesten."""
-    docs = [m for m in app.documents.list("owner") if not app.documents.is_log(m)]
+    docs = [m for m in app.documents.look("owner").active if not app.documents.is_log(m)]
     named = set(re.findall(r"\bD\d{1,6}\b", text))
     docs = [m for m in docs if m["document_id"] in named] + [m for m in docs if m["document_id"] not in named][-limit:]
     return "Dokumente: " + "; ".join(f"[{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in docs) if docs else ""

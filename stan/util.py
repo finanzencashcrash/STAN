@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
+import sqlite3
 import re
 import secrets
 import tempfile
@@ -82,11 +84,36 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o640) -> None:
     atomic_write_bytes(path, text.encode("utf-8"), mode)
 
 
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)  # dieselben Regeln, in C statt Python: rund zehnmal schneller
+_yaml_seen: dict[str, tuple[tuple, bytes]] = {}
+
+
+def load_yaml(text: Any) -> Any:
+    return yaml.load(text, Loader=_LOADER)  # noqa: S506 – beides sind Safe-Loader
+
+
+def file_mark(st: os.stat_result) -> tuple:
+    """Hat sich eine Datei geändert? STAN ersetzt Dateien immer ganz (neue Nummer), Editoren ändern mindestens die Zeit."""
+    return st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
 def read_yaml(path: Path, default: Any = None) -> Any:
-    if not path.exists():
+    """Gelesen und zerlegt wird nur, was sich geändert hat. Jeder Aufrufer bekommt eine eigene Kopie."""
+    key = str(path)
+    try:
+        mark = file_mark(os.stat(key))
+    except FileNotFoundError:
+        _yaml_seen.pop(key, None)
         return default
-    with open(path, encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+    hit = _yaml_seen.get(key)
+    if not hit or hit[0] != mark:
+        with open(key, encoding="utf-8") as fh:
+            mark, data = file_mark(os.fstat(fh.fileno())), load_yaml(fh)
+        hit = (mark, pickle.dumps(data, pickle.HIGHEST_PROTOCOL))
+        if len(_yaml_seen) > 20_000:
+            _yaml_seen.clear()
+        _yaml_seen[key] = hit
+    data = pickle.loads(hit[1])  # noqa: S301 – selbst erzeugt, nur im Speicher
     return default if data is None else data
 
 
@@ -102,7 +129,7 @@ def split_frontmatter(text: str) -> tuple[dict, str]:
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
-            meta = yaml.safe_load(text[4:end]) or {}
+            meta = load_yaml(text[4:end]) or {}
             return meta, text[end + 5 :]
     return {}, text
 
@@ -178,6 +205,27 @@ def compact_ids(ids: list[str], keep: int = 4) -> str:
 def fold(s: str | None) -> str:
     """Kleinschreibung ohne Akzente und Umlautpunkte, zum Vergleichen."""
     return "".join(c for c in unicodedata.normalize("NFD", (s or "").lower().replace("ß", "ss")) if not unicodedata.combining(c))
+
+
+def substring_index(conn, name: str, table: str, expr: str) -> bool:
+    """Verzeichnis aller Dreiergruppen von Buchstaben: findet „vertrag“ mitten in „Mietvertrag“, ohne jeden Text durchzugehen.
+    Es hält sich selbst aktuell. False, wenn die SQLite-Version das nicht kann (dann wird wie früher alles durchgegangen)."""
+    try:
+        with conn:
+            new = not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone()
+            conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING fts5(t, tokenize='trigram')")
+            put = f"INSERT INTO {name}(rowid, t) VALUES (new.rowid, {expr.format('new.')});"
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name}_ai AFTER INSERT ON {table} BEGIN {put} END")
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name}_ad AFTER DELETE ON {table} BEGIN DELETE FROM {name} WHERE rowid=old.rowid; END")
+            if new:
+                conn.execute(f"INSERT INTO {name}(rowid, t) SELECT rowid, {expr.format('')} FROM {table}")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def inside_query(part: str) -> str:
+    return '"' + part.replace('"', '""') + '"'
 
 
 def stem(word: str) -> str:

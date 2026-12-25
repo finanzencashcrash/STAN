@@ -29,6 +29,7 @@ from pathlib import Path
 
 import jsonschema
 
+from ..schemas import fits
 from ..llm.client import LLMError
 from ..util import BERLIN, clip, iso, parse_iso, utcnow
 
@@ -137,7 +138,7 @@ class SelfCheck:
         try:
             d = self.app.llm.json([{"role": "system", "content": system}, {"role": "user", "content": user}], schema, slot=max(0, self.app.cfg.llm.slots - 1),
                                      max_tokens=max_tokens, priority="background", wait_s=300)
-            jsonschema.validate(d, schema)
+            fits(d, schema)
             return d
         except (LLMError, jsonschema.ValidationError) as exc:
             log.info("Selbstkontrolle ausgelassen: %s", exc)

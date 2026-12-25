@@ -9,6 +9,7 @@ Jedes Dokument bekommt eine kurze, stabile ID je Scope (D1, D2, …), einen Tite
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import unicodedata
@@ -19,6 +20,7 @@ from .. import PIPELINE_VERSION, schemas
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
 from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
 from . import parsers
+from .catalog import Catalog
 from .parsers import ParseError, parse, sniff_kind
 
 MAX_BYTES = 200 * 1024 * 1024
@@ -97,6 +99,7 @@ class DocumentService:
     def __init__(self, app):
         self.app = app
         self.L = app.layout
+        self._catalogs: dict[str, Catalog] = {}
         parsers.WHISPER_MODEL = app.cfg.voice.whisper_model
 
     # ---------- Empfang ----------
@@ -129,15 +132,16 @@ class DocumentService:
         return read_yaml(self.manifest_path(scope, document_id.upper()))
 
     def list(self, scope: str = "owner", include_superseded: bool = False) -> list[dict]:
-        d = self.L.manifests_dir(scope)
-        out = []
-        if d.exists():
-            for p in d.glob("D*.yaml"):
-                m = read_yaml(p, {})
-                if m and (include_superseded or not (m.get("superseded_by") or m.get("hidden"))):
-                    out.append(m)
-        out.sort(key=lambda m: int(m["document_id"][1:]))
-        return out
+        return self._catalog(scope).copies(include_superseded)
+
+    def _catalog(self, scope: str) -> Catalog:
+        if scope not in self._catalogs:
+            self._catalogs[scope] = Catalog(self.L.manifests_dir(scope))
+        return self._catalogs[scope]
+
+    def look(self, scope: str) -> Catalog:
+        """Nur zum Nachsehen, ohne Kopien: Einträge hieraus nie verändern."""
+        return self._catalog(scope).fresh()
 
     def find(self, scope: str, reference: str) -> list[dict]:
         """Löst eine Nutzerreferenz (ID, Alias, Titel, Dateiname, Dokumenttyp) auf."""
@@ -173,16 +177,15 @@ class DocumentService:
         return f"D{n}"
 
     def _find_by_hash(self, scope: str, sha: str) -> dict | None:
-        for m in self.list(scope, include_superseded=True):
-            if m.get("original_sha256") == sha:
-                return m
-        return None
+        hit = self.look(scope).by_hash.get(sha)
+        return copy.deepcopy(hit) if hit else None
 
     def _write_manifest(self, scope: str, m: dict) -> None:
         core = {k: m[k] for k in schemas.bundle()["$defs"]["manifest"]["properties"] if k in m}
         schemas.validate("manifest", core)
         p = self.manifest_path(scope, m["document_id"])
         safe_write_bytes(self.L.root, p.relative_to(self.L.root), dump_yaml(m).encode())
+        self._catalog(scope).changed()
 
     # ---------- Verarbeitung (wird von der Operation document.ingest aufgerufen) ----------
     def process(self, scope: str, qref: str, *, title: str | None = None, aliases: list[str] | None = None, replaces: str | None = None) -> IngestResult:

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Callable
 
+from ..schemas import fits
 from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote, open_choice
 from ..llm.warm import warm_mark
 from ..ops.approvals import ApprovalError
@@ -740,7 +741,7 @@ class Agent:
                         break
                     decision = as_call(decision, schema)
                     try:
-                        jsonschema.validate(decision, schema)
+                        fits(decision, schema)
                     except jsonschema.ValidationError:
                         invalid += 1
                         why = explain_invalid(decision, schema)
@@ -914,7 +915,7 @@ class Agent:
         fit_messages(ask, self.app.cfg.llm.context_tokens - 1500)
         try:
             d = self.app.llm.json(ask, HAND_OVER_SCHEMA, slot=slot, max_tokens=1200)
-            jsonschema.validate(d, HAND_OVER_SCHEMA)
+            fits(d, HAND_OVER_SCHEMA)
             goal, notes = d["auftrag"], f"{d['ergebnisse']}\nNoch offen: {d['offen']}"
         except LLMUnavailable:
             raise
@@ -1180,7 +1181,7 @@ def explain_invalid(decision, schema: dict) -> str:
     for v in schema.get("oneOf", []):
         if v["properties"]["action"].get("const") == action:
             try:
-                jsonschema.validate(decision, v)
+                fits(decision, v)
             except jsonschema.ValidationError as exc:
                 if why := not_there(exc) or too_much(exc):
                     return f"{action}: {why}"

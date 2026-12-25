@@ -28,6 +28,17 @@ def validator(def_name: str) -> jsonschema.Draft202012Validator:
                                            format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER)
 
 
+def fits(instance, schema: dict) -> None:
+    """Wie jsonschema.validate, ohne jedes Mal auch das Schema selbst zu prüfen (das dauerte beim Schritt-Schema länger als alles andere zusammen;
+    die eigenen Schemas prüft tests/test_schemas.py). Steht in oneOf je Werkzeug eine Fassung, zählt nur die des genannten Werkzeugs."""
+    if isinstance(instance, dict) and isinstance(instance.get("action"), str):
+        mine = [v for v in schema.get("oneOf") or () if ((v.get("properties") or {}).get("action") or {}).get("const") == instance["action"]]
+        if mine:
+            schema = {"oneOf": mine}
+    if error := jsonschema.exceptions.best_match(jsonschema.Draft202012Validator(schema).iter_errors(instance)):
+        raise error
+
+
 def validate(def_name: str, obj) -> None:
     validator(def_name).validate(obj)
 

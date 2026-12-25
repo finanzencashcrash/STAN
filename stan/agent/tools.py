@@ -101,7 +101,7 @@ def _have(values: list) -> dict:
 
 
 def _doc_ids(ctx) -> list[str]:
-    return [m["document_id"] for m in ctx.app.documents.list(ctx.scope)] or ["D0"]
+    return list(ctx.app.documents.look(ctx.scope).ids) or ["D0"]
 
 
 def _ds_ids(ctx) -> list[str]:
