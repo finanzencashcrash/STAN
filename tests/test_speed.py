@@ -34,7 +34,7 @@ def test_detail_mode_and_empty_text_fall_back_to_answer_call(app):
     app.llm.answers = ["Ausführlich."]
     r = app.agent.handle(owner_conv(app), "detail: Berechne 2*21")
     assert r.text == "Ausführlich."
-    assert "stand" not in json.dumps(app.llm.calls[0][2])
+    assert "noch_offen" not in json.dumps(app.llm.calls[0][2])
     app.llm.calls.clear()
     app.llm.steps = [{"action": "answer", "text": "  "}]
     app.llm.answers = ["Normal."]
@@ -43,7 +43,7 @@ def test_detail_mode_and_empty_text_fall_back_to_answer_call(app):
     app.cfg.agent.inline_answer = False
     app.llm.calls.clear()
     app.agent.handle(owner_conv(app), "Berechne 4*4")
-    assert "stand" not in json.dumps(app.llm.calls[0][2])
+    assert "noch_offen" not in json.dumps(app.llm.calls[0][2])
 
 
 def test_slot_api_calls(tmp_path):

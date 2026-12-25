@@ -164,6 +164,10 @@ def test_standstill_restarts_once_and_then_reports(e, monkeypatch):
     with e.app.db.tx() as c:
         c.execute("UPDATE tasks SET updated_at=? WHERE task_id=?", (old, tid))
         c.execute("UPDATE leases SET heartbeat_at=?", (old,))
+    e.app.llm.answered_at = time.time()  # ein ganzes Buch aufzubereiten dauert Stunden: Das Modell antwortet noch, also steht nichts
+    tick(e)
+    assert not e.app.selfcheck._get(f"neustart:steht:{tid}") and not e.wa.texts
+    e.app.llm.answered_at = 0
     killed = []
     monkeypatch.setenv("INVOCATION_ID", "x")
     monkeypatch.setattr("stan.services.selfcheck.threading.Timer", lambda s, fn, a: type("T", (), {"start": lambda self: killed.append(a)})())

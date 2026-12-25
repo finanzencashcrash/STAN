@@ -36,7 +36,7 @@ SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search
                "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
                "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
                "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news",
-               "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards"]
+               "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards", "bewerbungen", "vertraege"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
 NOT_A_STEP = {
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],

@@ -67,8 +67,8 @@ def open_loops(app, horizon_days: int = 14) -> dict:
 
 
 # Eigene Hauswirtschaft kommt beim nächsten Mal von selbst wieder; Bestelltes soll der Owner gleich erfahren
-OWN_UPKEEP = ("briefing", "weekly_plan", "ahead", "learn", "reflection", "course", "lessons")
-ORDERED = ("research", "make_cards", "skill_run", "check_run", "work_list", "job")
+OWN_UPKEEP = ("briefing", "weekly_plan", "ahead", "learn", "reflection", "course", "lessons", "application_mail")
+ORDERED = ("research", "make_cards", "skill_run", "check_run", "work_list", "job", "statement")
 
 
 def task_title(app, t) -> str:
@@ -79,7 +79,7 @@ def task_title(app, t) -> str:
     if t.kind == "check_run":
         name = (app.checks.get(p.get("check_id")) or {}).get("title")
     label = {"compile_document": "Dokument aufbereiten", "make_cards": "Lernkarten erstellen", "course": "Lernkurs vorbereiten", "mail_triage": "Mail einordnen",
-             "research": "Recherche", "check_run": "Prüfung", "skill_run": "Ablauf", "learn": "Aus Gesprächen lernen", "lessons": "Aus einem Auftrag lernen", "ahead": "Mitdenken",
+             "research": "Recherche", "check_run": "Prüfung", "skill_run": "Ablauf", "learn": "Aus Gesprächen lernen", "lessons": "Aus einem Auftrag lernen", "application_mail": "Bewerbungsstand", "statement": "Kontoauszug auswerten", "ahead": "Mitdenken",
              "backup": "Backup", "briefing": "Briefing", "weekly_plan": "Wochenplan", "reflection": "Monatsrückblick", "work_list": "Liste", "job": "Auftrag"}.get(t.kind, "Aufgabe")
     if t.kind == "job":
         from .job import title

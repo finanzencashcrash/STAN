@@ -250,3 +250,11 @@ def test_tick_survives_missing_model(e):
     e.app.llm.json = boom
     assert "Frage 0" in ask(e)  # fragen geht ohne Modell
     e.app.courses.work({"kurs": 99, "einheit": 1})
+
+
+def test_a_paused_questionnaire_does_not_block_questions(e):
+    pm(e)
+    e.app.finance.store.set_flow("owner", "intake", {})
+    assert not e.app.courses.tick(NOON)
+    e.app.finance.store.set_flow("owner", "paused", {})
+    assert e.app.courses.tick(NOON)

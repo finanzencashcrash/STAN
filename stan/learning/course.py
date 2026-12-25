@@ -342,8 +342,8 @@ class Courses:
         if last and now.timestamp() - float(last["value"]) < r["minuten"] * 60 - 5:
             return False
         conv = app.channels._owner_conv()
-        if not conv or app.finance.store.flow(conv.scope):
-            return False
+        if not conv or (app.finance.store.flow(conv.scope) or {"mode": "paused"})["mode"] != "paused":
+            return False  # mitten im Fragebogen des Lebensplans stört eine zweite Frage
         turn = app.channels.turn(f"{conv.channel}:{conv.peer}")
         if not turn.acquire(blocking=False):
             return False  # gerade wird geantwortet: gleich noch einmal versuchen

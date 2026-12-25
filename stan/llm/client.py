@@ -158,6 +158,7 @@ class LLMClient:
         self._bg_stream = None
         self._last_chat = float("-inf")
         self.last: Completion | None = None
+        self.answered_at = time.time()  # Lebenszeichen für die Selbstkontrolle
         self.history: list[dict] = []  # letzte Messwerte fürs Cockpit
 
     def health(self) -> dict:
@@ -204,7 +205,7 @@ class LLMClient:
         else:
             comp = self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt)
         comp.text = THINK_RE.sub("", comp.text).strip()
-        self.last = comp
+        self.last, self.answered_at = comp, time.time()
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
                                          "gen": comp.completion_tokens, "ms": comp.total_ms, "chat": priority == "interactive", "start": start,
                                          "wait_ms": max(0.0, (time.monotonic() - start) * 1000 - comp.total_ms),

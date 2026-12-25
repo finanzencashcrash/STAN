@@ -27,6 +27,8 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 
+import jsonschema
+
 from ..llm.client import LLMError
 from ..util import BERLIN, clip, iso, parse_iso, utcnow
 
@@ -133,9 +135,11 @@ class SelfCheck:
     def _ask(self, system: str, user: str, schema: dict, max_tokens: int = 500) -> dict | None:
         """Ein kurzer Blick des Modells. Geht das gerade nicht, läuft die Arbeit ohne ihn weiter."""
         try:
-            return self.app.llm.json([{"role": "system", "content": system}, {"role": "user", "content": user}], schema, slot=max(0, self.app.cfg.llm.slots - 1),
+            d = self.app.llm.json([{"role": "system", "content": system}, {"role": "user", "content": user}], schema, slot=max(0, self.app.cfg.llm.slots - 1),
                                      max_tokens=max_tokens, priority="background", wait_s=300)
-        except LLMError as exc:
+            jsonschema.validate(d, schema)
+            return d
+        except (LLMError, jsonschema.ValidationError) as exc:
             log.info("Selbstkontrolle ausgelassen: %s", exc)
             return None
 
@@ -249,16 +253,18 @@ class SelfCheck:
     def problems(self) -> list[tuple[str, str]]:
         """(Kennung, Satz für den Owner) für alles, was STAN allein nicht löst."""
         app, out, now = self.app, [], utcnow()
-        for t in app.ledger.list("running", 5):
+        # Ein ganzes Buch aufzubereiten dauert Stunden, ohne dass sich an der Aufgabe etwas ändert: Solange das Modell antwortet, steht nichts
+        answered = time.time() - getattr(app.llm, "answered_at", 0) < 45 * 60
+        for t in app.ledger.list("running", 5) if not answered else []:
             r = app.db.one("SELECT t.updated_at u, l.heartbeat_at h FROM tasks t LEFT JOIN leases l ON l.task_id=t.task_id WHERE t.task_id=?", (t.task_id,))
             still = (now - max(parse_iso(x) for x in (r["u"], r["h"]) if x)).total_seconds() / 60
             if still > (STILL_PC_MIN if (t.payload.get("mitten") or {}).get("name") == "pc_shell" else STILL_MIN):
                 from .briefing import task_title
                 out.append((f"steht:{t.task_id}", f"{task_title(app, t)} kommt seit {int(still // 60)} Stunden keinen Schritt weiter, auch nach einem Neustart nicht."))
-        names = {"mail_poll": "Der Mailabruf", "cal_reminder": "Der Kalenderabruf", "news_poll": "Der Nachrichtenabruf"}
+        names = {"mail_poll": "Der Mailabruf", "sent_poll": "Der Abruf gesendeter Mails", "cal_reminder": "Der Kalenderabruf", "news_poll": "Der Nachrichtenabruf"}
         for r in app.db.query("SELECT key, value FROM meta WHERE key LIKE 'aufsicht:abruf:%'"):
             d, name = json.loads(r["value"]), r["key"].split(":", 2)[2]
-            if d["n"] >= 5 and time.time() - d["seit"] > FAILING_H * 3600 and not (name in ("mail_poll", "cal_reminder") and getattr(app.google, "expired", False)):
+            if d["n"] >= 5 and time.time() - d["seit"] > FAILING_H * 3600 and not (name in ("mail_poll", "sent_poll", "cal_reminder") and getattr(app.google, "expired", False)):
                 out.append((f"abruf:{name}", f"{names.get(name, name)} klappt seit {int((time.time() - d['seit']) // 3600)} Stunden nicht ({d['fehler']})."))
         if self.watching:
             count: dict[str, int] = {}

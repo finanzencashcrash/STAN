@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from datetime import date
+
 from ..ops.executor import Operation, OperationError, OpResult
-from ..ops.trust import DIRECT, below
+from ..ops.trust import DIRECT, ORDERED, below
+from .applications import STATES
+from .contracts import CATEGORIES
 
 
 def _stop_set(app, args, scope):
@@ -54,7 +59,71 @@ def _forget_lesson(app, a, scope):
     return OpResult({"gelöscht": a["nr"]})
 
 
+# ---------------- Bewerbungen und Verträge ----------------
+def _application(app, a, scope):
+    ap, was = app.applications, a["was"]
+    if was == "eintragen":
+        if not a.get("firma"):
+            raise OperationError("firma fehlt")
+        x, new = ap.add(a["firma"], a.get("stelle", ""), a.get("stand", "gefunden"), link=a.get("link"), notiz=a.get("notiz"), seit=a.get("datum"))
+        return OpResult({"id": x["nr"], "titel": ap.name(x), "stand": x["stand"], "neu": new}, target_ref=x["nr"])
+    x = ap.get(a["nr"]) if a.get("nr") else None
+    if not x:
+        raise OperationError(f"Bewerbung {a.get('nr', '')} gibt es nicht. was=zeigen nennt die Nummern")
+    if was == "loeschen":
+        ap.remove(x)
+        return OpResult({"gelöscht": ap.name(x)}, target_ref=x["nr"])
+    x = ap.change(x, force=True, **{k: a.get(k) for k in ("firma", "stelle", "link", "stand", "notiz")}, seit=a.get("datum"))
+    return OpResult({"id": x["nr"], "titel": ap.name(x), "stand": x["stand"]}, target_ref=x["nr"])
+
+
+def _contract(app, a, scope):
+    ct, was = app.contracts, a["was"]
+    if was == "auswerten":
+        did = (a.get("document_id") or "").upper()
+        if not did or not app.documents.manifest("owner", did):
+            raise OperationError("document_id fehlt oder gibt es nicht")
+        if app.ledger.under_way(f"auszug:{did}"):
+            return OpResult({"hinweis": "Läuft schon"})
+        app.ledger.add("statement", {"document_id": did}, priority=5, dedupe_key=f"auszug:{did}")
+        return OpResult({"hinweis": "Läuft im Hintergrund, je Seite etwa ein bis zwei Minuten; das Ergebnis kommt von selbst."}, target_ref=did)
+    for k in ("kuendigen_bis", "laeuft_bis"):
+        if a.get(k):
+            try:
+                date.fromisoformat(a[k])
+            except ValueError:
+                raise OperationError(f"Datum {a[k]} gibt es nicht") from None
+    vals = {k: a.get(k) for k in ("name", "kategorie", "kuendigen_bis", "laeuft_bis", "frist_tage", "verlaengert_monate", "status", "notiz")} | {
+        "cent": round(a["betrag"] * 100) if a.get("betrag") is not None else None, "monate": a.get("alle_monate")}
+    if was == "eintragen":
+        if not a.get("name"):
+            raise OperationError("name fehlt")
+        x = ct.add(**vals)
+    else:
+        x = ct.get(a["nr"]) if a.get("nr") else None
+        if not x:
+            raise OperationError(f"Vertrag {a.get('nr', '')} gibt es nicht. was=zeigen nennt die Nummern")
+        if was == "loeschen":
+            ct.remove(x)
+            return OpResult({"gelöscht": x["name"]}, target_ref=x["nr"])
+        x = ct.change(x, **vals, erinnert="")
+    d = ct.deadline(x)
+    return OpResult({"id": x["nr"], "titel": x["name"], "kosten": ct.price(x), "status": x["status"], "kündigen_bis": d.isoformat() if d else "unbekannt",
+                     **({"hinweis": "STAN erinnert drei Wochen und drei Tage vorher"} if d else {})}, target_ref=x["nr"])
+
+
+DAY = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+APPLICATION = {"nr": {"type": "string", "pattern": r"^[Bb]\d{1,6}$"}, "firma": {"type": "string", "minLength": 1, "maxLength": 100}, "stelle": {"type": "string", "maxLength": 140}, "link": {"type": "string", "maxLength": 500},
+               "stand": {"enum": STATES}, "datum": DAY, "notiz": {"type": "string", "maxLength": 400}}
+CONTRACT = {"nr": {"type": "string", "pattern": r"^[Vv]\d{1,6}$"}, "document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}, "name": {"type": "string", "minLength": 1, "maxLength": 80}, "kategorie": {"enum": CATEGORIES},
+            "betrag": {"type": "number", "minimum": 0, "maximum": 100000}, "alle_monate": {"type": "integer", "minimum": 1, "maximum": 60}, "kuendigen_bis": DAY, "laeuft_bis": DAY,
+            "frist_tage": {"type": "integer", "minimum": 0, "maximum": 400}, "verlaengert_monate": {"type": "integer", "minimum": 0, "maximum": 60}, "status": {"enum": ["aktiv", "gekündigt"]}, "notiz": {"type": "string", "maxLength": 400}}
+
+
 def register(ex) -> None:
+    for name, fn, args, extra in (("application.write", _application, APPLICATION, []), ("contract.write", _contract, CONTRACT, ["auswerten"])):
+        ex.register(Operation(name, {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {"was": {"enum": [*extra, "eintragen", "aendern", "loeschen"]}, **args}},
+                              fn, roles={"owner", "runtime"}, approval=below(ORDERED), describe=lambda app, a, scope, what=name: (f"{what}: {a['was']}", json.dumps(a, ensure_ascii=False)), side_effects=[name]))
     ex.register(Operation("self.update", {"type": "object", "additionalProperties": False, "properties": {}}, _update, roles={"owner", "runtime"}, approval=below(DIRECT),
                           describe=lambda app, a, scope: ("STAN aktualisieren und neu starten", "Holt die neue Fassung vom eigenen Repository."), side_effects=["Neustart"]))
     ex.register(Operation("self.forget_lesson", {"type": "object", "additionalProperties": False, "required": ["nr"], "properties": {"nr": {"type": "integer", "minimum": 1}}},

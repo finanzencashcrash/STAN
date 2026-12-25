@@ -17,6 +17,7 @@ from typing import Any, Callable
 from ..calc import finance
 from ..ops import trust
 from ..services.learn import SOURCES as SKILL_SOURCES
+from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, MAX_STEPS, REF_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
@@ -1464,7 +1465,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "web_search", "web_open", "job_search", "weather", "news",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
-              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "selbstkontrolle", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
+              "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "selbstkontrolle", "bewerbungen", "vertraege", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
 
@@ -1533,6 +1534,34 @@ def t_self(ctx, a):
         return _exec(ctx, "self.forget_lesson", {"nr": a.get("nr") or 0})
     return _exec(ctx, "self.update", {})
 
+
+def t_applications(ctx, a):
+    if a["was"] == "zeigen":
+        return _fmt(ctx.app.applications.view(*([a["stand"]] if a.get("stand") else [])))
+    return _exec(ctx, "application.write", a)
+
+
+def t_contracts(ctx, a):
+    if a["was"] == "zeigen":
+        return _fmt(ctx.app.contracts.view())
+    if a["was"] == "ausgaben":
+        return _fmt(ctx.app.contracts.spending())
+    return _exec(ctx, "contract.write", a)
+
+
+def _with_was(options: list[str], props: dict) -> dict:
+    return {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {"was": {"enum": options}, **props}}
+
+
+TOOLS["bewerbungen"] = Tool(
+    "bewerbungen", "Liste der Bewerbungen mit Stand (gefunden, beworben, antwort, gespräch, zusage, absage): zeigen, eintragen (firma, stelle, link, stand, datum), aendern (nr), loeschen (nr). "
+    "Gesendete und eingehende Mails ändern den Stand von selbst. Passende Stellen, die du für den Owner findest, als „gefunden“ eintragen, vorher hier nachsehen, worauf er sich schon beworben hat.",
+    lambda c: _with_was(["zeigen", "eintragen", "aendern", "loeschen"], APPLICATION), t_applications, owner_only=True)
+
+TOOLS["vertraege"] = Tool(
+    "vertraege", "Verträge, Abos und echte Ausgaben: auswerten (document_id = Kontoauszug als PDF, CSV oder Excel; findet Abos und feste Kosten), zeigen (alle mit Kosten und Kündigungsfrist), "
+    "ausgaben (Schnitt je Monat und Kategorie), eintragen, aendern (nr), loeschen (nr). Frist: kuendigen_bis, oder laeuft_bis mit frist_tage und verlaengert_monate; erinnert wird von selbst.",
+    lambda c: _with_was(["zeigen", "ausgaben", "auswerten", "eintragen", "aendern", "loeschen"], CONTRACT), t_contracts, owner_only=True)
 
 TOOLS["selbstkontrolle"] = Tool(
     "selbstkontrolle", "Dich selbst betreffend: was=zeigen (was an dir klemmt, wo du umgesteuert hast, was du aus Aufträgen gelernt hast), bericht (Fehlerbericht ohne private Inhalte als Datei, "

@@ -64,6 +64,8 @@ class FakeGoogle:
         return (h + " " + m["snippet"]).lower()
 
     def _match(self, m, q: str) -> bool:
+        if "in:sent" in q and "SENT" not in m["labelIds"]:
+            return False
         words = [re.sub(r"^(from|subject|to):", "", w).strip('"()') for w in q.lower().split()
                  if not re.match(r"^-?(in|is|has|newer_than|older_than|after|before|category|label):", w) and w not in ("or", "and")]
         words = [w for w in words if w]

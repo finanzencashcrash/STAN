@@ -197,6 +197,23 @@ class Worker:
             elif task.kind == "learn":
                 from .reflect import learn
                 app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
+            elif task.kind == "application_mail":
+                note = app.applications.from_mail(app.google.mail_get(task.payload["mail"]), sent=bool(task.payload.get("sent")))
+                app.ledger.finish(lease, "done", result={"stand": note})
+                if note:
+                    app.channels.notify_owner(note, push="STAN: Bewerbungen", push_kind="mail")
+            elif task.kind == "statement":
+                p = task.payload
+
+                def save() -> None:
+                    app.ledger.heartbeat(lease, 1800)
+                    app.ledger.save_payload(lease, p)
+                res = app.contracts.read(p["document_id"], p.setdefault("stand", {}), save)
+                p["stand"] = {}  # die Buchungen stehen jetzt in der Tabelle, nicht noch einmal in der Aufgabe
+                save()
+                app.ledger.finish(lease, "done", result={"buchungen": res["buchungen"]})
+                name = (app.documents.manifest("owner", p["document_id"]) or {}).get("title") or p["document_id"]
+                app.channels.notify_owner(app.contracts.told(name, res), push="STAN: Kontoauszug ausgewertet", push_kind="reminders")
             elif task.kind == "lessons":
                 app.ledger.finish(lease, "done", result={"gelernt": app.selfcheck.learn(task.payload)})
             elif task.kind == "skill_run":
@@ -264,7 +281,7 @@ class Worker:
         app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
         if final and task.kind == "course":
             app.courses.gave_up(task.payload)
-        names = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten"}
+        names = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten", "statement": "Kontoauszug"}
         if final and task.kind in names and task.scope == "owner":
             p = task.payload
             what = p.get("title") or p.get("goal") or p.get("topic") or p.get("name") or p.get("document_id") or ""
@@ -366,6 +383,7 @@ class Worker:
         jobs = []
         if app.cfg.google.enabled and app.google.connected():
             jobs.append(("mail_poll", app.cfg.google.poll_minutes, lambda: poll(app)))
+            jobs.append(("sent_poll", 60, app.applications.poll_sent))
             jobs.append(("cal_reminder", 5, lambda: calendar_reminders(app)))
         if app.cfg.online.news_feeds:
             jobs.append(("news_poll", app.cfg.online.news_poll_hours * 60, lambda: app.web.poll_news()))
@@ -415,6 +433,15 @@ class Worker:
             log.warning("Lernen aus Gesprächen: %s", exc)
         if app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21:
             app.ledger.add("ahead", {}, priority=7, max_attempts=1, dedupe_key=f"ahead:{now.date().isoformat()}")
+        if now.hour >= 10 and not app.db.one("SELECT 1 FROM meta WHERE key=?", (key := f"fristen:{now.date().isoformat()}",)):
+            with app.db.tx() as c:
+                c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")
+                c.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+            for name, fn in (("Bewerbungen", app.applications.remind), ("Verträge", app.contracts.remind)):
+                try:
+                    fn()
+                except Exception as exc:
+                    log.warning("%s: %s", name, exc)
         if app.cfg.checks.enabled:
             try:
                 app.checks.enqueue_due()

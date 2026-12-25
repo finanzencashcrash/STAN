@@ -19,7 +19,7 @@ STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "bloc
 
 # Alles, was STAN im Hintergrund erledigt
 KINDS = ["mail_triage", "compile_document", "make_cards", "course", "research", "skill_run", "check_run", "learn", "ahead", "reflection", "briefing",
-         "weekly_plan", "backup", "work_list", "job", "lessons"]
+         "weekly_plan", "backup", "work_list", "job", "lessons", "application_mail", "statement"]
 
 
 # Arbeiten in Runden mit gespeichertem Stand: Dazwischen kommt immer etwas anderes dran

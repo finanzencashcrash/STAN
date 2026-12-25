@@ -44,7 +44,7 @@ class FakeLLM:
             return {"action": "answer"}
         nxt = self.steps.pop(0)
         nxt = nxt(messages) if callable(nxt) else nxt
-        if isinstance(nxt, dict) and nxt.get("action") == "answer" and "text" in nxt and '"stand"' in str(schema).replace("'", '"'):
+        if isinstance(nxt, dict) and nxt.get("action") == "answer" and "text" in nxt and "noch_offen" in str(schema):
             nxt = {"stand": "auskunft", **nxt}
         return nxt
 

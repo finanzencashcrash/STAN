@@ -66,6 +66,9 @@ STAN schaltet Thinking zusätzlich per `chat_template_kwargs.enable_thinking=fal
 
 ## Aktualisieren
 
+Aus dem Chat: „Update dich“ oder `/update`. STAN holt die neue Fassung, startet neu und schreibt danach, was neu ist und welche Aufträge weitergehen.
+Am PC:
+
 ```bash
 cd ~/stan && deploy/update.sh
 ```
@@ -224,6 +227,20 @@ stan bench --runs 3
 
 Einrichtung Schritt für Schritt: [GOOGLE.md](GOOGLE.md).
 
+## Lernkurse (lernkurs)
+
+„Mach mir aus D3 einen Lernkurs, Klausur am 20. Februar, 20 Minuten am Tag“ oder ohne Buch: „Bring mir Spanisch bei, Anfänger, für den Urlaub“.
+
+- Ein Buch wird entlang seines Inhaltsverzeichnisses in kleine Einheiten zerlegt. Je Einheit gibt es eine Erklärung, Fragen und Anwendungsfälle, nur aus dem Buch und
+  mit Seite. Vorbereitet werden immer nur die nächsten zwei Einheiten. Ohne Buch kommt der Stoff aus dem Wissen des Modells und kann Fehler enthalten.
+- **Von selbst:** Zu Beginn stündlich eine Frage zwischen 9 und 20 Uhr. „Frag mich alle 30 Minuten“, „nur Mo bis Fr“, „20 Fragen am Tag“, „Pause bis Montag“, „hör auf zu fragen“.
+  Solange eine Frage offen ist, kommt keine neue; nach drei Stunden verfällt sie. Du kannst zwischendurch alles andere schreiben.
+- **Mehrere Kurse** wechseln sich ab. „Ab jetzt nur Projektmanagement und Spanisch“ pausiert die übrigen, „wieder alles abwechselnd“ holt sie zurück, „Spanisch doppelt so oft“ geht auch.
+- Nicht Gewusstes kommt schneller wieder, vor der Prüfung kommt alles noch einmal. Verpasste Tage verteilen sich neu. Reicht der Takt nicht bis zur Prüfung, sagt STAN das.
+- „Das verstehe ich nicht“ → er erklärt es aus dem Buch, die Frage bleibt offen. „Heute nur Kapitel 3“, „Wo hänge ich?“, „Probeklausur“, „das war doch richtig“.
+
+Aufbau: `stan/learning/course.py`, Tests `tests/test_course.py`.
+
 ## Lernkarten
 
 1. Skript schicken (PDF, Folien, Word).
@@ -241,6 +258,21 @@ Export für andere Programme (Anki o. Ä.):
 ```bash
 stan cards export D3 --file statistik.tsv
 ```
+
+## Bewerbungen (bewerbungen)
+
+STAN führt eine Liste mit Stand: gefunden, beworben, antwort, gespräch, zusage, absage. Gesendete und eingehende Mails ändern ihn von selbst, auch wenn du direkt aus Gmail
+schreibst oder die Absage von einer no-reply-Adresse kommt. Dafür muss die Stelle wörtlich in der Mail stehen. Nach zwei Wochen Stille schlägt er einmal eine Nachfrage vor.
+Von Hand: „Trag ein: beworben bei X“, „Zeig meine Bewerbungen“, „Bei X hatte ich gestern das Gespräch“. Bewerbungen über Portale ohne Mail sieht er nicht.
+Programm: `stan/services/applications.py`, Tests `tests/test_trackers.py`.
+
+## Verträge und Ausgaben (vertraege)
+
+Kontoauszug schicken (PDF, CSV oder Excel) und „Werte den aus“. STAN liest die Buchungen, prüft Betrag und Tag gegen den Auszug und die Summe gegen die Kontostände, und findet, was
+regelmäßig abgeht. Geht die Summe nicht auf, sagt er das. Mehrere Auszüge dürfen sich überschneiden; wird etwas teurer, fällt es auf.
+Kündigungsfristen stehen auf keinem Auszug: „Das Fitnessstudio läuft bis 30.6., drei Monate Frist, verlängert sich um ein Jahr“, oder den Vertrag schicken. Erinnert wird drei Wochen und
+drei Tage vorher. „Was gebe ich im Monat aus?“ zeigt den Schnitt je Kategorie; auf Wunsch übernimmt er ihn in den Lebensplan.
+Programm: `stan/services/contracts.py`, Tests `tests/test_trackers.py`.
 
 ## Websuche, News, Wetter
 
@@ -582,6 +614,7 @@ löscht STAN nie selbst (kein `prune`).
 | WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
 | Suche findet nichts | `stan reindex` |
 | STAN kündigt nur an („Ich lege das an …“), es passiert nichts | `deploy/update.sh`, dann `/neu`; siehe „Ausführen statt Ankündigen“ |
+| Etwas an STAN klemmt | `/bericht`, die Datei weitergeben |
 | Falsches Dokument benutzt | `/neu`, dann mit ID fragen, oder `/alias` setzen |
 
 Den Suchindex, die Knowledge-Projektionen und den Status kann STAN jederzeit aus Originalen und Manifesten
@@ -726,6 +759,19 @@ Du kannst jederzeit in eigenen Worten fragen, was läuft oder hängt, und es nac
 Was nicht auf einmal in den Arbeitsspeicher des Modells passt, teilt STAN in Teile und liest bei Bedarf weiter. Jedes gekürzte
 Ergebnis sagt dem Modell, dass sein Werkzeug gekürzt hat und nicht der Absender. Zitierte ältere Mails unter einer Antwort lässt
 STAN zuerst weg und kann sie nachladen. In der Freigabefrage steht die Mail, wie sie rausgeht (ab 6000 Zeichen mit Hinweis gekürzt).
+
+## Selbstkontrolle (selbstkontrolle)
+
+- **Im Auftrag:** Alle vier Runden prüft ein eigener Blick, ob es vorangeht. Wenn nicht, geht STAN anders vor; hilft auch das nicht, schließt er mit dem Vorhandenen ab und sagt, was fehlt.
+  Vor dem Bericht vergleicht er das Ergebnis einmal mit dem Auftrag und holt Fehlendes nach.
+- **Bricht ein Auftrag ab:** erst ein anderer Weg, dann ein Neuanfang mit schlankem Stand, erst danach eine Meldung an dich.
+- **Rundherum:** Steht die Arbeit seit zweieinhalb Stunden, startet er sich einmal selbst neu. Klappt ein Abruf seit drei Stunden nicht, wiederholt sich ein Programmfehler oder wird die
+  Platte voll, sagt er es einmal.
+- **Fehlerbericht:** hängt an solchen Meldungen, sonst `/bericht` (geht auch ohne Modell). Darin stehen Fassung, Fehlerstellen und Werkzeugnamen. Jedes Wort, das nicht im Programm selbst
+  vorkommt, ist durch ▒ ersetzt.
+- **Lehren:** Ging in einem Auftrag etwas erst im zweiten Anlauf, merkt er sich das für die nächsten. „Was hast du aus deinen Aufträgen gelernt?“ zeigt es, einzelne lassen sich löschen.
+
+Programm: `stan/services/selfcheck.py`, `stan/services/update.py`, Tests `tests/test_selfcheck.py`.
 
 ## STAN denkt von sich aus mit
 

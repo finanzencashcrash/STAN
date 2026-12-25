@@ -18,6 +18,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 
+from ..llm.client import LLMError
 from ..util import BERLIN, clip, iso
 
 log = logging.getLogger("stan.mail")
@@ -82,6 +83,9 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     owner = app.cfg.owner_name
     result: dict = {"mail": handle, "von": info["from_name"], "betreff": info["subject"]}
     if info["bulk"]:
+        # Eingangsbestätigungen und Absagen kommen oft von „no-reply“-Adressen
+        if app.applications.concerns(info):
+            app.ledger.add("application_mail", {"mail": handle}, priority=5, dedupe_key=f"bewerbungsmail:{info['id']}")
         result.update(kategorie="newsletter", gemeldet=False)
         g.ref("mail", info["id"], {"from": info["from"], "subject": info["subject"], "kategorie": "newsletter"})
         return result
@@ -145,7 +149,13 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
         app.executor.run("active.add", {"section": "Deadlines", "text": f"{info['subject'][:100]} (Mail {handle}) "
                                         f"{t['frist']}"}, role="runtime", task_id=task_id)
         lines.append(f"Frist {t['frist']} unter Deadlines vermerkt.")
-    notify = cfg.notify_new_mail and (t["wichtig"] or t["antwort_noetig"] or t["termin_datum"])
+    try:
+        if note := app.applications.from_mail(info):
+            lines.append(note)
+    except LLMError as exc:  # später nachholen, die Meldung zur Mail wartet darauf nicht
+        log.info("Bewerbungsstand später: %s", exc)
+        note = app.ledger.add("application_mail", {"mail": handle}, priority=5, dedupe_key=f"bewerbungsmail:{info['id']}") and ""
+    notify = cfg.notify_new_mail and (note or t["wichtig"] or t["antwort_noetig"] or t["termin_datum"])
     if notify:
         app.channels.notify_owner("\n".join(lines), push="STAN: Neue wichtige Mail", push_kind="mail")
     result["gemeldet"] = bool(notify)

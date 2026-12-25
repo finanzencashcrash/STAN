@@ -174,6 +174,16 @@ class App:
         return Learning(self)
 
     @cached_property
+    def applications(self):
+        from .services.applications import Applications
+        return Applications(self)
+
+    @cached_property
+    def contracts(self):
+        from .services.contracts import Contracts
+        return Contracts(self)
+
+    @cached_property
     def selfcheck(self):
         from .services.selfcheck import SelfCheck
         return SelfCheck(self)
