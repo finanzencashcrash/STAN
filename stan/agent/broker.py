@@ -194,18 +194,6 @@ def _asked(question: str) -> list[str]:
     return [fold(stem(w)) for w in words(question) if len(w) >= 4 or w.isdigit()]
 
 
-def excerpt(text: str, question: str, room: int) -> str:
-    """Der Ausschnitt, in dem die meisten Wörter der Frage stehen."""
-    flat = re.sub(r"\s+", " ", text).strip()
-    if len(flat) <= room:
-        return flat
-    low, asked = flat.lower().replace("ä", "a").replace("ö", "o").replace("ü", "u"), _asked(question)
-    places = [m.start() for w in asked for m in re.finditer(re.escape(w), low)]
-    best = max(places, key=lambda p: (sum(w in low[max(0, p - 60):p - 60 + room] for w in asked), -p), default=0)
-    start = max(0, min(best - 60, len(flat) - room))
-    return ("…" if start else "") + flat[start:start + room] + ("…" if start + room < len(flat) else "")
-
-
 _ID = re.compile(r"^([A-Z]{1,3}\d+|keiner|allgemein)$")
 
 
@@ -357,12 +345,6 @@ def protocol(h: dict) -> str:
 def render_entry(h: dict) -> str:
     text = strip_log(h["content"]) if h["role"] == "assistant" else h["content"]
     return f"{text}\n{protocol(h)}".rstrip("\n")
-
-
-def history_messages(app, conv) -> list[dict]:
-    """Der aktive Verlauf, das Protokoll zur letzten Antwort als eigene Nachricht am Ende."""
-    out, log_ = weave(app, conv)
-    return [*out, {"role": "user", "content": log_}] if log_ else out
 
 
 def weave(app, conv, items: list[dict] = ()) -> tuple[list[dict], str]:

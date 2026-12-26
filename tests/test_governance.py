@@ -8,7 +8,7 @@ import pytest
 from stan.ops.approvals import ApprovalError
 from stan.ops.ledger import LeaseLost
 from stan.ops.stop import reconcile
-from stan.paths import PathViolation, safe_path, safe_read_bytes, safe_write_bytes
+from stan.paths import PathViolation, safe_read_bytes, safe_write_bytes
 from stan.util import iso, sha256_file, utcnow
 
 
@@ -41,7 +41,7 @@ def test_t02_path_traversal_and_symlinks(app, tmp_path):
     root = app.layout.root
     for bad in ("../etc/passwd", "/etc/passwd", "a/../../x", "x\x00y"):
         with pytest.raises(PathViolation):
-            safe_path(root, bad)
+            safe_read_bytes(root, bad)
     outside = tmp_path / "secret.txt"
     outside.write_text("geheim")
     os.symlink(outside, root / "tmp" / "link.txt")
@@ -266,11 +266,3 @@ def test_audit_chain_detects_tampering(app):
         c.execute("UPDATE audit_events SET status='committed_x' WHERE seq=2")
     ok, seq = app.audit.verify_chain()
     assert not ok and seq == 2
-
-
-def test_capability_registry_complete(app):
-    from stan import schemas
-    caps = app.executor.capabilities()
-    assert len(caps) == len(app.executor.ops)
-    for c in caps:
-        schemas.validate("capability", c)

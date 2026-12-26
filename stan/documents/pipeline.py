@@ -98,6 +98,10 @@ class IngestResult:
     supersedes: str | None = None
 
 
+def _origin(meta: dict) -> dict:
+    return {"filename": meta["filename"], "source": meta.get("source"), "received_at": meta["received_at"]}
+
+
 class DocumentService:
     def __init__(self, app):
         self.app = app
@@ -197,122 +201,111 @@ class DocumentService:
         qdir = self.L.quarantine_dir(scope)
         meta = json.loads(safe_read_bytes(qdir, f"{qref}.json"))
         data = safe_read_bytes(qdir, f"{qref}.bin", max_bytes=MAX_BYTES)
-        filename = meta["filename"]
-        sha = sha256_bytes(data)
-
         source = meta.get("source") or {}
         own = source.get("channel") in OWN_CHANNELS or source.get("kind") == "table_edit"
-        dup, note = self._find_by_hash(scope, sha), []
-        if dup and (own and safe_filename(dup["filename"]) != filename or dup.get("superseded_by") and (own or source.get("channel") in OWNER_CHANNELS)):
-            dup = None  # zurück zum alten Stand (oder derselbe Inhalt unter anderem Namen) ist eine neue Fassung, sonst bliebe die überholte gültig
-        elif dup and dup.get("superseded_by"):
-            now = dup
+        res = self._known(scope, data, meta, own, aliases) or self._new(scope, data, meta, own, title, aliases, replaces)
+        self._cleanup_quarantine(qdir, qref)
+        return res
+
+    def _known(self, scope: str, data: bytes, meta: dict, own: bool, aliases: list[str] | None) -> IngestResult | None:
+        """Derselbe Inhalt ist schon da: Herkunft dazuschreiben statt noch einmal anlegen."""
+        m, note = self._find_by_hash(scope, sha256_bytes(data)), []
+        channel = (meta.get("source") or {}).get("channel")
+        if not m or own and safe_filename(m["filename"]) != meta["filename"] or m.get("superseded_by") and (own or channel in OWNER_CHANNELS):
+            return None  # zurück zum alten Stand (oder derselbe Inhalt unter anderem Namen) ist eine neue Fassung, sonst bliebe die überholte gültig
+        if m.get("superseded_by"):
+            now = m
             while now.get("superseded_by") and (nxt := self.manifest(scope, now["superseded_by"])):
                 now = nxt
             note = [f"Das ist eine ältere Fassung, aktuell ist {now['document_id']}"]
-        if dup and self.unread(dup):  # damals nicht lesbar (z. B. ohne OCR): jetzt noch einmal versuchen
-            dup = self.reparse(scope, dup["document_id"])
-        if dup:
-            if dup.pop("hidden", None) and not dup.get("superseded_by"):  # entfernt und neu geschickt: auch in der Suche wieder da
-                self.app.search(scope).set_document_status(dup["document_id"], "active")
-            prov = dup.setdefault("provenance", [])
-            prov.append({"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]})
-            if aliases:
-                dup["aliases"] = sorted(set((dup.get("aliases") or []) + aliases))
-            self._write_manifest(scope, dup)
-            self._cleanup_quarantine(qdir, qref)
-            return IngestResult(dup["document_id"], dup["status"], True, dup["title"], dup["source_kind"],
-                                dup.get("dataset_ids", []), note, dup.get("supersedes"))
+        if self.unread(m):  # damals nicht lesbar (z. B. ohne OCR): jetzt noch einmal versuchen
+            m = self.reparse(scope, m["document_id"])
+        if m.pop("hidden", None) and not m.get("superseded_by"):  # entfernt und neu geschickt: auch in der Suche wieder da
+            self.app.search(scope).set_document_status(m["document_id"], "active")
+        m.setdefault("provenance", []).append(_origin(meta))
+        if aliases:
+            m["aliases"] = sorted({*(m.get("aliases") or []), *aliases})
+        self._write_manifest(scope, m)
+        return IngestResult(m["document_id"], m["status"], True, m["title"], m["source_kind"], m.get("dataset_ids", []), note, m.get("supersedes"))
 
+    def _new(self, scope: str, data: bytes, meta: dict, own: bool, title: str | None, aliases: list[str] | None, replaces: str | None) -> IngestResult:
+        filename = meta["filename"]
         kind = sniff_kind(data, filename)
         if kind not in ALLOWED_KINDS:
             raise ParseError(f"Dateityp {kind} nicht unterstützt")
-
-        doc_id = self._next_doc_id(scope)
-        # Original byteidentisch archivieren (Endung bleibt erhalten)
-        orig_rel = Path("documents") / "originals" / scope / sha / filename
-        base = self.L.scope_root(scope)
-        if not (base / orig_rel).exists():
-            safe_write_bytes(base, orig_rel, data, exclusive=True, mode=0o440)
-        m = {
-            "schema_version": 1, "document_id": doc_id, "scope": scope, "original_sha256": sha,
-            "original_path": str(orig_rel), "source_kind": kind, "received_at": meta["received_at"],
-            "parser_name": None, "parser_version": None, "pipeline_version": PIPELINE_VERSION,
-            "status": "archived", "knowledge_ids": [], "filename": filename, "size_bytes": len(data),
-            "title": title or Path(filename).stem, "aliases": aliases or [], "doc_type": None,
-            "provenance": [{"filename": filename, "source": meta.get("source"), "received_at": meta["received_at"]}],
-            "dataset_ids": [], "segment_count": 0, "warnings": [], "supersedes": None, "superseded_by": None,
-        }
-        self._write_manifest(scope, m)
-
+        m = self._archive(scope, data, meta, kind, title, aliases)
+        doc_id = m["document_id"]
         try:
             parsed = parse(data, filename, kind)
         except ParseError as exc:
             m["status"] = "needs_review"
             m["warnings"].append(str(exc))
             self._write_manifest(scope, m)
-            self._cleanup_quarantine(qdir, qref)
             return IngestResult(doc_id, "needs_review", False, m["title"], kind, [], m["warnings"])
+        self._contents(scope, m, parsed, None if title else title_from(filename, parsed.title_hint))
+        self._replace(scope, m, replaces, own)
+        m = self._index(scope, m)
+        if parsed.segments and kind != "csv" and not own:  # Wissen daraus gewinnt das Modell im Hintergrund
+            self.app.ledger.add("compile_document", {"document_id": doc_id}, scope=scope, priority=7, dedupe_key=f"compile:{scope}:{doc_id}:{PIPELINE_VERSION}")
+        return IngestResult(doc_id, m["status"], False, m["title"], kind, m["dataset_ids"], m["warnings"], m.get("supersedes"))
 
-        m["parser_name"], m["parser_version"] = parsed.parser_name, str(parsed.parser_version)
-        if not title:
-            m["title"] = title_from(filename, parsed.title_hint)
-        # abgeleiteten Text speichern (noch kein kuratiertes Memory)
-        derived_rel = Path("documents") / "derived" / doc_id
-        seg_json = [{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments]
-        safe_write_bytes(base, derived_rel / "segments.json", json.dumps(seg_json, ensure_ascii=False).encode())
-        md = "\n\n".join(f"<!-- {s.locator} -->\n{s.text}" for s in parsed.segments)
-        safe_write_bytes(base, derived_rel / "text.md", md.encode())
-        m["segment_count"] = len(parsed.segments)
+    def _archive(self, scope: str, data: bytes, meta: dict, kind: str, title: str | None, aliases: list[str] | None) -> dict:
+        """Das Original kommt Byte für Byte ins Archiv, mit einer Karteikarte (Manifest) dazu."""
+        sha, filename, base = sha256_bytes(data), meta["filename"], self.L.scope_root(scope)
+        rel = Path("documents") / "originals" / scope / sha / filename
+        if not (base / rel).exists():
+            safe_write_bytes(base, rel, data, exclusive=True, mode=0o440)
+        m = {
+            "schema_version": 1, "document_id": self._next_doc_id(scope), "scope": scope, "original_sha256": sha,
+            "original_path": str(rel), "source_kind": kind, "received_at": meta["received_at"],
+            "parser_name": None, "parser_version": None, "pipeline_version": PIPELINE_VERSION,
+            "status": "archived", "knowledge_ids": [], "filename": filename, "size_bytes": len(data),
+            "title": title or Path(filename).stem, "aliases": aliases or [], "doc_type": None, "provenance": [_origin(meta)],
+            "dataset_ids": [], "segment_count": 0, "warnings": [], "supersedes": None, "superseded_by": None,
+        }
+        self._write_manifest(scope, m)
+        return m
 
-        # Tabellen -> Datensätze
-        cols_all: list[str] = []
-        for t in parsed.tables:
-            if not t.rows:
-                continue
-            ds = self.app.tables.import_table(scope, doc_id, t)
-            m["dataset_ids"].append(ds.dataset_id)
-            cols_all += t.columns
-        m["doc_type"] = guess_doc_type(filename, m["title"], [str(c) for c in cols_all])
-        m["warnings"] += parsed.warnings
-        m["status"] = "needs_review" if parsed.needs_review and not parsed.segments and not m["dataset_ids"] else "parsed"
+    def _contents(self, scope: str, m: dict, parsed, title: str | None) -> None:
+        """Gelesenen Text ablegen (noch kein kuratiertes Gedächtnis) und Tabellen als Datensätze übernehmen."""
+        base, rel = self.L.scope_root(scope), Path("documents") / "derived" / m["document_id"]
+        safe_write_bytes(base, rel / "segments.json", json.dumps([{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments], ensure_ascii=False).encode())
+        safe_write_bytes(base, rel / "text.md", "\n\n".join(f"<!-- {s.locator} -->\n{s.text}" for s in parsed.segments).encode())
+        tables = [t for t in parsed.tables if t.rows]
+        m["dataset_ids"] += [self.app.tables.import_table(scope, m["document_id"], t).dataset_id for t in tables]
+        m.update(parser_name=parsed.parser_name, parser_version=str(parsed.parser_version), title=title or m["title"], segment_count=len(parsed.segments), warnings=m["warnings"] + parsed.warnings,
+                 status="needs_review" if parsed.needs_review and not parsed.segments and not m["dataset_ids"] else "parsed")
+        m["doc_type"] = guess_doc_type(m["filename"], m["title"], [str(c) for t in tables for c in t.columns])
 
-        # Versionserkennung: gleiche Datei (normalisierter Name) => neue Version ersetzt alte im Katalog
-        prev = self._previous_version(scope, filename, doc_id, kind, m["dataset_ids"]) if replaces is None else self.manifest(scope, replaces) if replaces else None
+    def _replace(self, scope: str, m: dict, replaces: str | None, own: bool) -> None:
+        """Gleiche Datei (normalisierter Name): Die neue Fassung löst die alte im Katalog ab."""
+        doc_id = m["document_id"]
+        prev = self._previous_version(scope, m["filename"], doc_id, m["source_kind"], m["dataset_ids"]) if replaces is None else self.manifest(scope, replaces) if replaces else None
         if prev:
-            m["supersedes"] = prev["document_id"]
-            prev["superseded_by"] = doc_id
+            m["supersedes"], prev["superseded_by"] = prev["document_id"], doc_id
             self._write_manifest(scope, prev)
             self.app.tables.retire_document(scope, prev["document_id"])
-            m["aliases"] = sorted(set(m["aliases"] + (prev.get("aliases") or [])))
+            m["aliases"] = sorted({*m["aliases"], *(prev.get("aliases") or [])})
         self._write_manifest(scope, m)
         if prev:
             from ..services.radar import record_document_change
             record_document_change(self.app, scope, prev, m, ordered=own)
             self.app.learning.mark_stale(scope, prev["document_id"], doc_id)
 
-        # Suchindex über Outbox (idempotent, Indexfehler zerstört nichts)
+    def _index(self, scope: str, m: dict) -> dict:
+        """In die Suche aufnehmen (über die Outbox: Ein Fehler dort zerstört nichts). Zu jeder Tabelle kommt ein Wissenseintrag, ohne Modell."""
+        doc_id = m["document_id"]
         self.app.outbox.enqueue("index_document", scope, doc_id, 1)
         self.app.outbox.process()
         m = self.manifest(scope, doc_id) or m
         m["search_indexed"] = True
-        # Tabellen: deterministisches (non_llm) Knowledge-Item je Datensatz – keine LLM-Zusammenfassung nötig
         if m["dataset_ids"] and m["status"] == "parsed":
-            for ds_id in m["dataset_ids"]:
-                kid = self._table_knowledge(scope, m, ds_id)
-                if kid and kid not in m["knowledge_ids"]:
-                    m["knowledge_ids"].append(kid)
+            m["knowledge_ids"] = list(dict.fromkeys([*m["knowledge_ids"], *(k for d in m["dataset_ids"] if (k := self._table_knowledge(scope, m, d)))]))
             if m["knowledge_ids"]:
                 m["status"] = "ready"
             self.app.outbox.process()
         self._write_manifest(scope, m)
-        # Knowledge-Kompilierung im Hintergrund (LLM, sequenziell)
-        if parsed.segments and kind not in ("csv",) and not own:
-            self.app.ledger.add("compile_document", {"document_id": doc_id}, scope=scope, priority=7,
-                                dedupe_key=f"compile:{scope}:{doc_id}:{PIPELINE_VERSION}")
-        self._cleanup_quarantine(qdir, qref)
-        return IngestResult(doc_id, m["status"], False, m["title"], kind, m["dataset_ids"], m["warnings"],
-                            m.get("supersedes"))
+        return m
 
     @staticmethod
     def unread(m: dict) -> bool:

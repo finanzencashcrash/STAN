@@ -121,10 +121,6 @@ def dump_yaml(obj: Any) -> str:
     return yaml.safe_dump(obj, allow_unicode=True, sort_keys=False, width=100)
 
 
-def write_yaml(path: Path, obj: Any) -> None:
-    atomic_write_text(path, dump_yaml(obj))
-
-
 def split_frontmatter(text: str) -> tuple[dict, str]:
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)

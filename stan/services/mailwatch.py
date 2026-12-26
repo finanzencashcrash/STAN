@@ -13,9 +13,7 @@ from __future__ import annotations
 
 from ..connectors.ops import draft_problem
 
-import json
 import logging
-import re
 from datetime import datetime, timedelta
 
 from ..llm.client import LLMError
@@ -200,21 +198,3 @@ def due(app, key: str, minutes: float) -> bool:
     with app.db.tx() as c:
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"tick:{key}", now.isoformat()))
     return True
-
-
-def mail_overview(app, limit: int = 8) -> str:
-    """Kompakte Liste für den Kontextblock (spart einen Werkzeugschritt)."""
-    rows = app.db.query("SELECT handle, data FROM ext_refs WHERE kind='mail' ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                        (limit,))
-    out = []
-    for r in rows:
-        d = json.loads(r["data"])
-        cat = f" [{d['kategorie']}]" if d.get("kategorie") else ""
-        out.append(f"- {r['handle']}{cat} {d.get('from', '')[:60]}: {d.get('subject', '')[:90]}"
-                   + (f" – {d['zusammenfassung'][:120]}" if d.get("zusammenfassung") else ""))
-    return "\n".join(out)
-
-
-def strip_handle(text: str) -> str | None:
-    m = re.search(r"\b(ENT\d+|M\d+|K\d+)\b", text.upper())
-    return m.group(1) if m else None

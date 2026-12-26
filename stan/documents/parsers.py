@@ -11,6 +11,7 @@ import csv
 import datetime as _dt
 import html
 import io
+import logging
 import re
 import struct
 import zipfile
@@ -21,6 +22,7 @@ from xml.etree import ElementTree as ET
 
 from . import ocr, office
 
+log = logging.getLogger("stan.documents")
 MAX_PDF_PAGES = 2000
 MAX_SHEET_ROWS = 200_000
 MAX_ZIP_EXPANSION = 300 * 1024 * 1024
@@ -184,32 +186,64 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
         text = page.get_text("text").strip()
         if len(text) < 20 or _is_scan(page, text):
             seen = _ocr_page(page)
+            if len(text) < 20 or seen and len(seen) > len(text):
+                empty_pages += 1
             if seen and len(seen) > len(text):
                 p.segments.append(Segment(f"page:{i}", seen, "OCR"))
                 p.needs_review = True
-                empty_pages += 1
                 continue
             if len(text) < 20:
-                empty_pages += 1
                 continue
-        # Tabellen der Seite zusätzlich strukturiert erfassen
-        try:
-            for t_i, tab in enumerate(page.find_tables().tables, start=1):
-                rows = tab.extract()
-                if rows and len(rows) > 1:
-                    cols = [str(c or f"spalte_{j+1}") for j, c in enumerate(rows[0])]
-                    p.tables.append(Table(f"Seite {i} Tabelle {t_i}", cols, rows[1:], f"page:{i}/table:{t_i}"))
-        except Exception:
-            pass
+        p.tables += _page_tables(page, i)
         p.segments.append(Segment(f"page:{i}", text))
-    meta_title = (doc.metadata or {}).get("title")
-    p.title_hint = meta_title.strip() if meta_title else None
+    p.title_hint = ((doc.metadata or {}).get("title") or "").strip() or None
     if empty_pages and empty_pages == doc.page_count and not p.segments:
         p.warnings.append("Scan-PDF ohne Textlayer und ohne verfügbare OCR")
         p.needs_review = True
     elif empty_pages:
         p.warnings.append(f"{empty_pages} Seite(n) ohne Textlayer")
     return p
+
+
+def _page_tables(page, no: int) -> list[Table]:
+    """Tabellen einer Seite, zusätzlich zum Text. Neuere Fassungen von PyMuPDF sehen dafür jede Seite mit einem eigenen Modell an, das dauert auf der CPU
+    Sekunden je Seite. Deshalb nur, wo überhaupt etwas nach Tabelle aussieht: Bei einem Buch sind das wenige Seiten."""
+    if not _looks_tabular(page):
+        return []
+    try:
+        found = [t.extract() for t in page.find_tables().tables]
+    except Exception as exc:
+        log.info("Tabellen auf Seite %d nicht gelesen: %s", no, exc)
+        return []
+    return [Table(f"Seite {no} Tabelle {k}", [str(c or f"spalte_{j}") for j, c in enumerate(rows[0], 1)], rows[1:], f"page:{no}/table:{k}")
+            for k, rows in enumerate(found, 1) if rows and len(rows) > 1]
+
+
+def _looks_tabular(page) -> bool:
+    """Gezogene Linien, oder zwei Zeilen dicht beieinander, in denen kurze Angaben mit deutlichem Abstand nebeneinander stehen."""
+    lines: dict[int, list] = {}
+    for x0, y0, x1, y1, word, *_ in page.get_text("words"):
+        lines.setdefault(round((y0 + y1) / 6), []).append((x0, x1, y1 - y0, word))
+    last = None
+    for n, key in enumerate(sorted(lines)):
+        row, parts = sorted(lines[key]), [[]]
+        for a, b in zip([None, *row], row):
+            if a and b[0] - a[1] > max(a[2], b[2]) * 0.9:
+                parts.append([])
+            parts[-1].append(b[3])
+        cells = [" ".join(x) for x in parts]
+        if len(cells) == 2 and re.fullmatch(r"\W*\w{0,3}[.)]?|\W+", cells[0]):  # Aufzählung, keine Tabelle
+            continue
+        if len(cells) > 2 or len(cells) == 2 and min(map(len, cells)) <= 30:
+            if last is not None and n - last <= 2:
+                return True
+            last = n
+    drawn = 0
+    for d in page.get_cdrawings():
+        drawn += sum(item[0] in ("l", "re") for item in d["items"])
+        if drawn >= 4:
+            return True
+    return False
 
 
 def _is_scan(page, text: str) -> bool:

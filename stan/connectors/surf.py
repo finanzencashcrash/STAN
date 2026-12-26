@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
@@ -61,61 +62,71 @@ def _join(parts: list[str]) -> str:
 
 def compact(snapshot: str) -> tuple[str, dict[str, tuple[str, str]]]:
     """Lesbarer Text mit Kennungen an allem, was sich bedienen lässt, dazu Kennung -> (Art, Name)."""
-    refs: dict[str, tuple[str, str]] = {}
+    tree, page = yaml.load(snapshot, Loader) if snapshot.strip() else [], Tree()
+    lines = [line.rstrip() for x in tree or [] for line in page.text(x).split("\n")]
+    return "\n".join(k for k, _ in itertools.groupby(line for line in lines if line)), page.refs  # dieselbe Zeile mehrmals hintereinander: einmal
 
-    def node(x, seen: str = "") -> str:
-        if not isinstance(x, dict):
-            key, kids, value = str(x), [], ""
-        else:
-            key, rest = next(iter(x.items()))
-            key, kids, value = str(key), rest if isinstance(rest, list) else [], "" if isinstance(rest, list) or rest is None else str(rest)
+
+class Tree:
+    """Der Baum einer Seite, Element für Element in Text übersetzt."""
+    MARK = re.compile(r"\[\w*e\d+ [^\]]*\]")
+    STATES = (("checked", "an"), ("pressed", "gedrückt"), ("expanded", "offen"), ("disabled", "gesperrt"), ("selected", "gewählt"))
+    PLAIN = ("generic", "navigation", "main", "banner", "contentinfo", "region", "separator", "list", "group")  # ihr Name sagt nichts
+
+    def __init__(self):
+        self.refs: dict[str, tuple[str, str]] = {}
+
+    def text(self, x) -> str:
+        key, rest = next(iter(x.items())) if isinstance(x, dict) else (x, None)
+        key, kids, value = str(key), rest if isinstance(rest, list) else [], "" if isinstance(rest, list) or rest is None else str(rest)
         if key.startswith("/"):  # Adressen und Platzhalter: Geklickt wird über die Kennung
             return ""
         if key == "text":
             return value.strip()
         role, name, marks = _split(key)
-        name, ref = " ".join(name.split()), marks.get("ref")
-        kind = ROLES.get(role)
+        name = " ".join(name.split())
         if role in ("combobox", "listbox") and kids:
-            options = [(_split(str(next(iter(k)) if isinstance(k, dict) else k))) for k in kids]
-            shown = [n + ("*" if m.get("selected") else "") for r, n, m in options if r == "option"]
-            value, kids = value or " | ".join(shown[:25]) + (f" | … ({len(shown)} insgesamt)" if len(shown) > 25 else ""), [] if shown else kids
-        if not kind and marks.get("cursor") == "pointer" and ref and role != "img":
-            text = name or _join([value, *(node(k) for k in kids)])
-            if text and "\n" not in text and not re.search(r"\[\w*e\d+ ", text) and len(text) < 120:
-                refs[ref] = (role, text)
-                return f"[{ref} {text}]"
+            value, kids = self._options(value, kids)
+        if marks.get("ref") and ROLES.get(role):
+            return self._control(role, name, marks, value, kids)
+        if marks.get("ref") and marks.get("cursor") == "pointer" and role != "img":
+            return self._clickable(role, name or _join([value, *map(self.text, kids)]), marks["ref"])
+        return self._block(role, name, marks, value, [self.text(k) for k in kids])
+
+    @staticmethod
+    def _options(value: str, kids: list) -> tuple[str, list]:
+        shown = [n + ("*" if m.get("selected") else "") for r, n, m in (_split(str(next(iter(k)) if isinstance(k, dict) else k)) for k in kids) if r == "option"]
+        return value or " | ".join(shown[:25]) + (f" | … ({len(shown)} insgesamt)" if len(shown) > 25 else ""), [] if shown else kids
+
+    def _clickable(self, role: str, text: str, ref: str) -> str:
+        """Etwas ohne Rolle, auf das der Mauszeiger reagiert: nur mit kurzem Text und ohne eigene Bedienelemente darin."""
+        if not text or "\n" in text or self.MARK.search(text) or len(text) >= 120:
             return text
-        if kind and ref:
-            inner = _join([node(k) for k in kids])
-            nested = re.findall(r"\[\w*e\d+ [^\]]*\]", inner)
-            label = name or re.sub(r"\[\w*e\d+ [^\]]*\]", "", inner).strip().replace("\n", " ") or (value if role not in FIELDS else "")
-            refs[ref] = (role, label)
-            state = [w for k, w in (("checked", "an"), ("pressed", "gedrückt"), ("expanded", "offen"), ("disabled", "gesperrt"), ("selected", "gewählt")) if marks.get(k)]
-            tail = f" = {value}" if value and role in FIELDS | {"listbox"} else ""
-            return " ".join([f"[{ref} {kind} {label[:140]}{tail}{' (' + ', '.join(state) + ')' if state else ''}]".replace("  ", " "), *nested])
-        body = [node(k) for k in kids]
-        if role == "heading":
-            text = name or _join([value, *body])
-            return "\n" + "#" * int(marks.get("level", 2)) + " " + text.replace("\n", " ")
-        if role == "row":
-            return " | ".join(b.replace("\n", " ") for b in body if b) or name
-        if role == "img":
-            return f"(Bild: {name[:80]})" if name else ""
+        self.refs[ref] = (role, text)
+        return f"[{ref} {text}]"
+
+    def _control(self, role: str, name: str, marks: dict, value: str, kids: list) -> str:
+        inner = _join([self.text(k) for k in kids])
+        label = name or self.MARK.sub("", inner).strip().replace("\n", " ") or (value if role not in FIELDS else "")
+        self.refs[marks["ref"]] = (role, label)
+        state = ", ".join(word for k, word in self.STATES if marks.get(k))
+        tail = (f" = {value}" if value and role in FIELDS | {"listbox"} else "") + (f" ({state})" if state else "")
+        return " ".join([f"[{marks['ref']} {ROLES[role]} {label[:140]}{tail}]".replace("  ", " "), *self.MARK.findall(inner)])
+
+    def _block(self, role: str, name: str, marks: dict, value: str, body: list[str]) -> str:
         inner = _join([value, *body])
-        if role in ("dialog", "alertdialog"):
-            return f"\n== Fenster{': ' + name if name else ''} ==\n{inner}\n== Ende Fenster =="
-        if role == "listitem" and inner:
-            return "- " + inner.strip()
-        return inner or (name if role not in ("generic", "navigation", "main", "banner", "contentinfo", "region", "separator", "list", "group") else "")
-    tree = yaml.load(snapshot, Loader) if snapshot.strip() else []
-    text = "\n".join(node(x) for x in tree or [])
-    lines, last = [], None
-    for line in (l.rstrip() for l in text.split("\n")):
-        if line and line != last:
-            lines.append(line)
-            last = line
-    return "\n".join(lines), refs
+        match role:
+            case "heading":
+                return "\n" + "#" * int(marks.get("level", 2)) + " " + (name or inner).replace("\n", " ")
+            case "row":
+                return " | ".join(b.replace("\n", " ") for b in body if b) or name
+            case "img":
+                return f"(Bild: {name[:80]})" if name else ""
+            case "dialog" | "alertdialog":
+                return f"\n== Fenster{': ' + name if name else ''} ==\n{inner}\n== Ende Fenster =="
+            case "listitem" if inner:
+                return "- " + inner.strip()
+        return inner or (name if role not in self.PLAIN else "")
 
 
 # Gehört zum Handgriff ein Formular, in dem eine Nachricht, ein Kontakt, ein Passwort oder eine Datei steht? Suchfelder zählen nicht, auch wenn sie mehrzeilig gebaut sind.
@@ -206,7 +217,7 @@ class Surf:
         return name
 
     # ---------- Bedienen ----------
-    def _call(self, key: str, tool: str, **args) -> str:
+    def _call(self, key: str, tool: str, /, **args) -> str:
         for _ in range(4):
             r = self.app.extensions.raw(self._name(key), tool, args)
             text = unpack(r)[0]

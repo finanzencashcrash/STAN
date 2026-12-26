@@ -118,9 +118,10 @@ def test_hits_must_fit_the_question(e):
     assert "Belege" not in broker.moment_block(e.app, e.conv(), "Gestern Abend mit Kollegen beim Bowling gewesen, endlich mal gewonnen")
 
 
-def test_excerpt_shows_the_place_that_answers():
+def test_excerpt_shows_the_place_that_answers(e):
     text = "Vorspann. " * 80 + "Die Kündigungsfrist beträgt fünf Monate zum Quartalsende. " + "Nachspann. " * 80
-    got = broker.excerpt(text, "Welche Kündigungsfrist gilt?", 300)
+    add_document(e.app, "Mietvertrag Neu.md", f"# Mietvertrag\n{text}".encode(), "whatsapp")
+    got = next(h for h in e.app.search("owner").search("Welche Kündigungsfrist gilt?", k=5) if "Mietvertrag" in h.title).excerpt(300)
     assert "fünf Monate" in got and len(got) <= 302 and got.startswith("…") and got.endswith("…")
 
 

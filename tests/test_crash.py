@@ -38,7 +38,7 @@ def bomb(e, at: int):
             return out
         setattr(obj, name, run)
     wrap(e.app.executor, "run")
-    wrap(e.app.executor, "_set_state", after=False)  # gewirkt, aber noch nicht vermerkt
+    wrap(e.app.executor, "settle", after=False)  # gewirkt, aber noch nicht vermerkt
     wrap(e.app.ledger, "save_payload")
     wrap(e.app.llm, "json", after=False)
     wrap(e.app.llm, "chat", after=False)

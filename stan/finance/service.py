@@ -16,7 +16,7 @@ from ..util import BERLIN
 from . import engine as E
 from . import intake as I
 from . import parse
-from .fmt import eur, eur_m, pct
+from .fmt import eur, eur_m
 from .report import DISCLAIMER, chart_png, report_pdf, result_text, summary
 from .store import MAIN, FinanceStore
 

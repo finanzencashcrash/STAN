@@ -93,108 +93,132 @@ def plain_value(old, is_date: bool, value):
 
 def edit_cells(data: bytes, sheet: str, edits: list[dict]) -> bytes:
     """Zellen setzen (Zahl, Text, Formel mit „=“, None = leeren). ValueError, wenn es nicht geht."""
-    from lxml import etree
-    from openpyxl.formula.translate import Translator
-    from openpyxl.utils import get_column_letter
-    from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900, to_excel
     z = zipfile.ZipFile(io.BytesIO(data))
     book, wb, sheets = _sheets(z)
-    path = sheets[sheet]
-    root = _parse(z.read(path))
-    body = root.find(f"{S}sheetData")
-    rows = {int(r.get("r")): r for r in body if r.get("r")}
-    epoch = CALENDAR_MAC_1904 if (pr := wb.find(f"{S}workbookPr")) is not None and pr.get("date1904") in ("1", "true") else CALENDAR_WINDOWS_1900
-    merged = [m.get("ref") for m in root.iter(f"{S}mergeCell")]
-    changed: dict[str, bytes] = {}
+    s = _Sheet(z, sheets[sheet], wb)
+    for e in edits:
+        s.set(e["cell"], e["value"])
+    s.resize()
+    _recalculate(wb)
+    drop = {n for n in z.namelist() if n.endswith("/calcChain.xml")}  # Rechenreihenfolge legt Excel beim Öffnen neu an
+    return _repack(z, {**s.tables, s.path: _dump(s.root), book: _dump(wb), **(_without_chain(z, book) if drop else {})}, drop)
 
-    def cell(ref: str):
+
+class _Sheet:
+    """Ein Tabellenblatt, an dem Zellen geändert werden. Alles andere bleibt, wie es ist."""
+
+    def __init__(self, z, path: str, wb):
+        from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900
+        self.z, self.path, self.root = z, path, _parse(z.read(path))
+        self.body = self.root.find(f"{S}sheetData")
+        self.rows = {int(r.get("r")): r for r in self.body if r.get("r")}
+        self.merged = [m.get("ref") for m in self.root.iter(f"{S}mergeCell")]
+        self.epoch = CALENDAR_MAC_1904 if (pr := wb.find(f"{S}workbookPr")) is not None and pr.get("date1904") in ("1", "true") else CALENDAR_WINDOWS_1900
+        self.tables: dict[str, bytes] = {}
+
+    def set(self, ref: str, value) -> None:
         r, c = _split(ref)
-        if r not in rows:
-            rows[r] = etree.Element(f"{S}row", r=str(r))
-            body.insert(sum(1 for x in body if int(x.get("r") or 0) < r), rows[r])
-        row = rows[r]
-        for i, x in enumerate(row):
-            col = _split(x.get("r"))[1]
-            if col == c:
-                return x
-            if col > c:
-                break
-        else:
-            i = len(row)
+        if hit := next((m for m in self.merged if _inside(m, r, c) and m.split(":")[0].replace("$", "") != ref), None):
+            raise ValueError(f"{ref} gehört zu den verbundenen Zellen {hit}. Der Inhalt steht in {hit.split(':')[0]}")
+        node = self._cell(ref, r, c)
+        self._free_shared(node)
+        for x in list(node):
+            node.remove(x)
+        for k in ("t", "cm", "vm"):
+            node.attrib.pop(k, None)
+        if value is not None and value != "":
+            self._write(node, value)
+            self._rename_column(r, c, value)
+
+    def _cell(self, ref: str, r: int, c: int):
+        from lxml import etree
+        from openpyxl.utils import get_column_letter
+        if r not in self.rows:
+            self.rows[r] = etree.Element(f"{S}row", r=str(r))
+            self.body.insert(sum(1 for x in self.body if int(x.get("r") or 0) < r), self.rows[r])
+        row = self.rows[r]
+        cols = [_split(x.get("r"))[1] for x in row]
+        if c in cols:
+            return row[cols.index(c)]
         new = etree.Element(f"{S}c", r=ref)
-        above = next((x for x in rows.get(r - 1, ()) if x.get("r") == f"{get_column_letter(c)}{r - 1}"), None)
+        above = next((x for x in self.rows.get(r - 1, ()) if x.get("r") == f"{get_column_letter(c)}{r - 1}"), None)
         if above is not None and above.get("s") and r - 1 > 1:  # neue Zeile unter einer Tabelle sieht aus wie die darüber
             new.set("s", above.get("s"))
-        row.insert(i, new)
+        row.insert(next((i for i, x in enumerate(cols) if x > c), len(cols)), new)
         return new
 
-    def free_shared(master) -> None:
+    def _free_shared(self, master) -> None:
         """Gemeinsame Formel: Hängen andere Zellen an dieser, bekommen sie ihre eigene, sonst wären sie kaputt."""
+        from openpyxl.formula.translate import Translator
         f = master.find(f"{S}f")
         if f is None or f.get("t") != "shared" or not f.text:
             return
-        for x in body.iter(f"{S}c"):
+        for x in self.body.iter(f"{S}c"):
             g = x.find(f"{S}f")
             if g is not None and g is not f and g.get("t") == "shared" and g.get("si") == f.get("si") and not g.text:
                 g.text = Translator(f"={f.text}", origin=master.get("r")).translate_formula(x.get("r"))[1:]
                 for k in ("t", "si", "ref"):
                     g.attrib.pop(k, None)
 
-    for e in edits:
-        r, c = _split(e["cell"])
-        if hit := next((m for m in merged if _inside(m, r, c) and m.split(":")[0].replace("$", "") != e["cell"]), None):
-            raise ValueError(f"{e['cell']} gehört zu den verbundenen Zellen {hit}. Der Inhalt steht in {hit.split(':')[0]}")
-        node, v = cell(e["cell"]), e["value"]
-        free_shared(node)
-        for x in list(node):
-            node.remove(x)
-        for k in ("t", "cm", "vm"):
-            node.attrib.pop(k, None)
-        if v is None or v == "":
-            continue
-        if isinstance(v, str) and v.startswith("=") and len(v) > 1:
-            etree.SubElement(node, f"{S}f").text = v[1:]
-        elif isinstance(v, bool):
-            node.set("t", "b")
-            etree.SubElement(node, f"{S}v").text = str(int(v))
-        elif isinstance(v, (int, float)):
-            etree.SubElement(node, f"{S}v").text = repr(v)
-        elif isinstance(v, (datetime, date)):
-            etree.SubElement(node, f"{S}v").text = repr(to_excel(v, epoch))
-        else:
+    def _write(self, node, value) -> None:
+        from lxml import etree
+        from openpyxl.utils.datetime import to_excel
+        if isinstance(value, str) and not (value.startswith("=") and len(value) > 1):
             node.set("t", "inlineStr")
             t = etree.SubElement(etree.SubElement(node, f"{S}is"), f"{S}t")
-            t.text = v
+            t.text = value
             t.set(XML_SPACE, "preserve")
-        for kind, part in _rels(z, path).values():  # Kopf einer formatierten Tabelle: Name steht zusätzlich in der Tabelle selbst
-            if kind == "table" and part in z.namelist():
-                tab = _parse(changed.get(part) or z.read(part))
-                r1, c1, _, c2 = _box(tab.get("ref"))
-                if r == r1 and c1 <= c <= c2 and tab.get("headerRowCount") != "0":
-                    list(tab.iter(f"{S}tableColumn"))[c - c1].set("name", str(v))
-                    changed[part] = _dump(tab)
-    dim = root.find(f"{S}dimension")
-    if dim is not None:  # Leser verlassen sich auf diese Angabe und übersähen sonst neue Zeilen
-        cells = [_split(x.get("r")) for x in body.iter(f"{S}c")]
-        if cells:
-            dim.set("ref", f"{get_column_letter(min(c for _, c in cells))}{min(r for r, _ in cells)}:{get_column_letter(max(c for _, c in cells))}{max(r for r, _ in cells)}")
+            return
+        tag, text = "v", None
+        if isinstance(value, str):
+            tag, text = "f", value[1:]
+        elif isinstance(value, bool):
+            node.set("t", "b")
+            text = str(int(value))
+        else:
+            text = repr(to_excel(value, self.epoch) if isinstance(value, (datetime, date)) else value)
+        etree.SubElement(node, f"{S}{tag}").text = text
+
+    def _rename_column(self, r: int, c: int, value) -> None:
+        """Kopf einer formatierten Tabelle: Der Name steht zusätzlich in der Tabelle selbst."""
+        for kind, part in _rels(self.z, self.path).values():
+            if kind != "table" or part not in self.z.namelist():
+                continue
+            tab = _parse(self.tables.get(part) or self.z.read(part))
+            r1, c1, _, c2 = _box(tab.get("ref"))
+            if r == r1 and c1 <= c <= c2 and tab.get("headerRowCount") != "0":
+                list(tab.iter(f"{S}tableColumn"))[c - c1].set("name", str(value))
+                self.tables[part] = _dump(tab)
+
+    def resize(self) -> None:
+        """Leser verlassen sich auf die angegebene Größe und übersähen sonst neue Zeilen."""
+        from openpyxl.utils import get_column_letter as letter
+        dim, cells = self.root.find(f"{S}dimension"), [_split(x.get("r")) for x in self.body.iter(f"{S}c")]
+        if dim is not None and cells:
+            r, c = zip(*cells)
+            dim.set("ref", f"{letter(min(c))}{min(r)}:{letter(max(c))}{max(r)}")
+
+
+def _recalculate(wb) -> None:
+    """Excel und LibreOffice rechnen beim nächsten Öffnen alles neu."""
+    from lxml import etree
     calc = wb.find(f"{S}calcPr")
     if calc is None:
         calc = etree.Element(f"{S}calcPr")
-        after = [x for x in wb if x.tag in (f"{S}{n}" for n in ("sheets", "functionGroups", "externalReferences", "definedNames"))]
-        after[-1].addnext(calc)
+        [x for x in wb if x.tag in (f"{S}{n}" for n in ("sheets", "functionGroups", "externalReferences", "definedNames"))][-1].addnext(calc)
     calc.set("fullCalcOnLoad", "1")
-    changed |= {path: _dump(root), book: _dump(wb)}
-    drop = {n for n in z.namelist() if n.endswith("/calcChain.xml")}  # Rechenreihenfolge legt Excel beim Öffnen neu an
-    if drop:
-        rel = posixpath.join(posixpath.dirname(book), "_rels", f"{posixpath.basename(book)}.rels")
-        for part, key in ((rel, "Target"), ("[Content_Types].xml", "PartName")):
-            tree = _parse(z.read(part))
-            for x in list(tree):
-                if (x.get(key) or "").endswith("calcChain.xml"):
-                    tree.remove(x)
-            changed[part] = _dump(tree)
-    return _repack(z, changed, drop)
+
+
+def _without_chain(z, book: str) -> dict[str, bytes]:
+    """Verweise auf die gelöschte Rechenreihenfolge entfernen."""
+    out, rel = {}, posixpath.join(posixpath.dirname(book), "_rels", f"{posixpath.basename(book)}.rels")
+    for part, key in ((rel, "Target"), ("[Content_Types].xml", "PartName")):
+        tree = _parse(z.read(part))
+        for x in list(tree):
+            if (x.get(key) or "").endswith("calcChain.xml"):
+                tree.remove(x)
+        out[part] = _dump(tree)
+    return out
 
 
 def formula_cells(data: bytes, empty_only: bool = False) -> int:

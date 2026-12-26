@@ -23,7 +23,6 @@ import hashlib
 import html
 import json
 import logging
-import os
 import re
 import secrets
 import threading
@@ -62,6 +61,33 @@ REFS_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS ext_refs_kind ON ext_refs(kind, created_at)",
 ]
 PREFIX = {"mail": "M", "draft": "ENT", "event": "K"}
+
+
+def _taken_apart(mail) -> tuple[list, list]:
+    """Text und Anhänge einer Mail, jeweils ohne die Kopfzeilen des Ganzen."""
+    if mail.get_content_type() == "multipart/mixed":
+        parts = list(mail.iter_parts())
+        return [p for p in parts if not p.get_filename()], [p for p in parts if p.get_filename()]
+    text = copy.deepcopy(mail)
+    for k in {k for k in text.keys() if not k.lower().startswith("content-")}:
+        del text[k]
+    return [text], []
+
+
+def _attached(name: str, data: bytes) -> EmailMessage:
+    from ..documents.make import mime_of
+    main, _, sub = mime_of(name).partition("/")
+    p = EmailMessage(policy=policy.default)
+    p.set_content(data, maintype=main, subtype=sub, filename=name, disposition="attachment")
+    return p
+
+
+def _joined(parts: list) -> EmailMessage:
+    out = EmailMessage(policy=policy.default)
+    out.make_mixed()
+    for p in parts:
+        out.attach(p)
+    return out
 
 
 class GoogleError(Exception):
@@ -595,44 +621,22 @@ class Google:
         did, old = self.resolve(handle, "draft")
         m = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
         cur = message_from_bytes(_unb64url(m["raw"]), policy=policy.default)
-        thread_id = m.get("threadId")
-        mixed = cur.get_content_type() == "multipart/mixed"
-        parts = list(cur.iter_parts()) if mixed else []
-        atts = [p for p in parts if p.get_filename()]
-        if body is None:
-            text = [p for p in parts if not p.get_filename()] if mixed else [copy.deepcopy(cur)]
-            for t in text if not mixed else []:
-                for k in set(t.keys()):
-                    if not k.lower().startswith("content-"):
-                        del t[k]
-        else:
+        text, atts = _taken_apart(cur)
+        before = [p.get_filename() for p in atts]
+        if body is not None:
             text = [EmailMessage(policy=policy.default)]
             text[0].set_content(body)
-        before = [p.get_filename() for p in atts]
         if files is not None:
             mine = {*(old.get("anhänge") or []), *(n for n, _ in files)}
-            atts = [p for p in atts if p.get_filename() not in mine] if files else []
-            for name, data in files:
-                from ..documents.make import mime_of
-                main, _, sub = mime_of(name).partition("/")
-                p = EmailMessage(policy=policy.default)
-                p.set_content(data, maintype=main, subtype=sub, filename=name, disposition="attachment")
-                atts.append(p)
-        head = {k: str(cur[k]) for k in ("From", "To", "Cc", "Bcc", "Subject", "In-Reply-To", "References", "Reply-To") if cur[k]}
+            atts = [*(p for p in atts if files and p.get_filename() not in mine), *(_attached(n, d) for n, d in files)]
+        head, thread_id = {k: str(cur[k]) for k in ("From", "To", "Cc", "Bcc", "Subject", "In-Reply-To", "References", "Reply-To") if cur[k]}, m.get("threadId")
         if reply_handle:
             reply = self.mail_get(reply_handle)
             thread_id = reply["thread_id"]
-            head.update({"To": to or self.reply_address(reply), "In-Reply-To": reply["message_id"],
-                         "References": f"{reply.get('references', '')} {reply['message_id']}".strip()})
+            head.update({"To": to or self.reply_address(reply), "In-Reply-To": reply["message_id"], "References": f"{reply.get('references', '')} {reply['message_id']}".strip()})
         head.update({k: v for k, v in (("To", to), ("Cc", cc), ("Subject", subject)) if v is not None})
         self._check_draft(head.get("To", ""), head.get("Cc"), sum(len(p.get_payload(decode=True) or b"") for p in atts))
-        if len(text) == 1 and not atts:
-            out = text[0]
-        else:
-            out = EmailMessage(policy=policy.default)
-            out.make_mixed()
-            for p in (*text, *atts):
-                out.attach(p)
+        out = text[0] if len(text) == 1 and not atts else _joined([*text, *atts])
         for k, v in head.items():
             if v:
                 out[k] = v
@@ -807,10 +811,3 @@ class Google:
         now = datetime.now(TZ)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         return self.events(start, start + timedelta(days=2), max_results=60)
-
-
-def secure_permissions(path) -> None:
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass

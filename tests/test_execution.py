@@ -7,6 +7,12 @@ from stan.agent import broker
 from stan.agent.steps import fit_messages
 
 
+def history_messages(app, conv):
+    """Der Verlauf, wie ihn das Modell bekommt: das Protokoll zur letzten Antwort als eigene Nachricht am Ende."""
+    out, log = broker.weave(app, conv)
+    return [*out, {"role": "user", "content": log}] if log else out
+
+
 def owner_conv(app):
     return app.sessions.get_or_create("whatsapp", "491700000001", "owner", "owner")
 
@@ -58,7 +64,7 @@ def test_correction_only_once_and_honest_hint(app):
     h = app.sessions.history(conv.conv_id)[-1]
     assert h["meta"]["announce"] is True
     # Im nächsten Prompt ist die Ankündigung als „nichts ausgeführt“ markiert
-    msgs = broker.history_messages(app, conv)
+    msgs = history_messages(app, conv)
     assert "nichts ausgeführt" in msgs[-1]["content"]
 
 
@@ -99,12 +105,12 @@ def test_history_contains_action_and_approval_line(app):
                      {"action": "answer", "text": "Nachricht vorbereitet, wartet auf Freigabe."}]
     r = app.agent.handle(conv, "Schreib Anna per WhatsApp an 4915112345678: Bin gleich da")
     code = r.approvals[0].short_code
-    msgs = broker.history_messages(app, conv)
+    msgs = history_messages(app, conv)
     assert msgs[-1] == {"role": "user", "content": f"[Aktionen: send_message: Freigabe {code} offen]"}  # nie in STANs eigener Antwort
     assert "Aktionen" not in msgs[-2]["content"]
     # Freigabe per Code landet ebenfalls im Verlauf – das Modell weiß danach, dass sie erledigt ist
     assert app.agent.handle(conv, f"ok {code}").text.startswith("Erledigt") and sent
-    msgs = broker.history_messages(app, conv)
+    msgs = history_messages(app, conv)
     assert msgs[-3]["content"].endswith(f"ok {code}") and "message.send: erledigt" in msgs[-1]["content"]
 
 
@@ -112,10 +118,10 @@ def test_action_line_is_prefix_stable(app):
     conv = owner_conv(app)
     app.llm.steps = [REMIND, {"action": "answer", "text": "Erinnerung gesetzt."}]
     app.agent.handle(conv, "Erinnere mich in einer Stunde an den Müll")
-    first = broker.history_messages(app, conv)
+    first = history_messages(app, conv)
     app.llm.answers = ["Gern."]
     app.agent.handle(conv, "Danke")
-    second = broker.history_messages(app, conv)
+    second = history_messages(app, conv)
     assert second[:len(first) - 1] == first[:-1] and second[len(first) - 1]["content"].startswith(first[-1]["content"])
     assert "set_reminder: erledigt" in first[-1]["content"]
 

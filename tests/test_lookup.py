@@ -4,9 +4,13 @@ import sqlite3
 import time
 
 from stan.documents.catalog import Catalog
-from stan.util import fold, inside_query, read_yaml, substring_index, write_yaml
+from stan.util import atomic_write_text, dump_yaml, fold, inside_query, read_yaml, substring_index
 
 from conftest import ingest
+
+
+def write_yaml(path, obj):
+    atomic_write_text(path, dump_yaml(obj))
 
 
 def test_yaml_is_read_again_only_after_a_change_and_never_shared(tmp_path):

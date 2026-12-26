@@ -137,6 +137,8 @@ def test_searching_clicking_and_downloading_on_a_real_page(e, web):
     assert "Gehalt: 15 Euro" in more and "Du planst Termine" not in more and len(more) < len(out) / 3  # nur das Neue
     found = run_tool(c, "browser", {"tun": "schreiben", "element": ref(out, "Feld Suche"), "text": "Kiel", "absenden": True})
     assert "Treffer fuer Kiel" in found and not c.pending_approvals  # eine Suche fragt nicht
+    run_tool(c, "browser", {"tun": "schreiben", "element": ref(out, "Feld Suche"), "text": "Bremen"})
+    assert "Treffer fuer Bremen" in run_tool(c, "browser", {"tun": "taste", "text": "Enter"})
     note = run_tool(c, "browser", {"tun": "klicken", "element": ref(out, "Knopf Hinweis")})
     assert "Achtung Wartung" in note
     got = run_tool(c, "browser", {"tun": "klicken", "element": ref(out, "Preisliste")})

@@ -18,7 +18,7 @@ from functools import cached_property
 
 import yaml
 
-from ..util import atomic_write_text, fold
+from ..util import atomic_write_text, fold, reason
 
 DIRECTORY = "https://raw.githubusercontent.com/APIs-guru/openapi-directory/gh-pages/v2/"
 MONTH = 30 * 86400
@@ -68,11 +68,18 @@ class Shelf:
             if not fresh:
                 try:
                     self.dir.mkdir(parents=True, exist_ok=True)
-                    atomic_write_text(file, json.dumps(shape(self._get(url)), ensure_ascii=False, default=str))
+                    atomic_write_text(file, json.dumps(self._shaped(shape, url), ensure_ascii=False, default=str))
                 except Exception:
                     if not file.is_file():  # eine alte Beschreibung ist besser als keine
                         raise
             return json.loads(file.read_text(encoding="utf-8"))
+
+    def _shaped(self, shape, url: str):
+        data = self._get(url)
+        try:
+            return shape(data)
+        except (ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:  # etwas anderes als erwartet: Fehlerseite, umgebautes Verzeichnis
+            raise ServiceError(f"{url} liefert nichts Brauchbares: {reason(exc)}") from exc
 
     def listing(self) -> list[dict]:
         def shape(data: bytes) -> list[dict]:

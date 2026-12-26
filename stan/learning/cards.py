@@ -351,96 +351,95 @@ class Learning:
 
     def answer(self, conv, text: str) -> str | None:
         """Nächste Nachricht während einer Abfrage verarbeiten; None = gehört nicht zur Abfrage."""
+        from ..agent.intent import meaning
         state = dict(conv.state or {})
         q = state["quiz"]
-        cards = q["cards"]
-        from ..agent.intent import meaning
-        now = self.get(cards[q["i"]]) if q["i"] < len(cards) else None
-        art, _ = meaning(self.app, (f"Karteikarte: {now['question']}" if now else "") + (" (Bewerte dich mit 1–4.)" if q.get("await_grade") else ""),
+        card = self.get(q["cards"][q["i"]]) if q["i"] < len(q["cards"]) else None
+        art, _ = meaning(self.app, (f"Karteikarte: {card['question']}" if card else "") + (" (Bewerte dich mit 1–4.)" if q.get("await_grade") else ""),
                          text, MEANINGS, {"fertig": "beenden", "weiß nicht": "weiss_nicht", "doch richtig": "doch_richtig"})
         if art == "anderes":
             return None
-        if art == "erklaeren" and now and not q.get("exam"):
-            try:
-                return self.app.courses.explain(now, text) + f"\n\nZurück zur Frage:\n{now['question']}"
-            except Exception:  # Modell weg: dann wenigstens die Lösung
-                return f"Ich kann gerade nicht erklären. Musterlösung: {now['answer']}"
+        if art == "erklaeren" and card and not q.get("exam"):
+            return self._explained(card, text)
         if art == "beenden":
             return self._finish(conv, q)
         if art == "karte_falsch" and q.get("last"):
-            self.app.executor.run("learning.flag", {"card_id": q["last"], "reason": text[:150]}, scope=conv.scope,
-                                  role="runtime")
-            return f"Karte {q['last']} gemeldet und aus der Abfrage genommen.\n\n" + \
-                (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards)) if q["i"] < len(cards) else self._finish(conv, q))
+            self.app.executor.run("learning.flag", {"card_id": q["last"], "reason": text[:150]}, scope=conv.scope, role="runtime")
+            return self._next(conv, q, f"Karte {q['last']} gemeldet und aus der Abfrage genommen.\n\n")
         if art == "doch_richtig" and q.get("last") and q.get("last_verdict") in ("falsch", "teilweise"):
-            self.app.executor.run("learning.review", {"card_id": q["last"], "grade": 3, "verdict": "korrigiert"},
-                                  scope=conv.scope, role="runtime")
-            q[q["last_verdict"]] -= 1
-            q["richtig"] += 1
-            q["last_verdict"] = "richtig"
-            self.app.sessions.set_state(conv.conv_id, state)
-            conv.state = state
-            return "Korrigiert: richtig.\n\n" + (self._ask(self.get(cards[q['i']]), q["i"] + 1, len(cards))
-                                                     if q["i"] < len(cards) else self._finish(conv, q))
-        card = self.get(cards[q["i"]])
-        if card is None:
+            return self._corrected(conv, state)
+        if card is None:  # inzwischen gelöscht
             q["i"] += 1
-            return self._finish(conv, q) if q["i"] >= len(cards) else self._ask(self.get(cards[q["i"]]), q["i"] + 1, len(cards))
+            return self._next(conv, q)
+        return self._judged(conv, state, card, text, art)
 
+    def _explained(self, card: dict, text: str) -> str:
+        try:
+            return self.app.courses.explain(card, text) + f"\n\nZurück zur Frage:\n{card['question']}"
+        except Exception:  # Modell weg: dann wenigstens die Lösung
+            return f"Ich kann gerade nicht erklären. Musterlösung: {card['answer']}"
+
+    def _corrected(self, conv, state: dict) -> str:
+        """„doch richtig“: Die letzte Bewertung war zu streng."""
+        q = state["quiz"]
+        self.app.executor.run("learning.review", {"card_id": q["last"], "grade": 3, "verdict": "korrigiert"}, scope=conv.scope, role="runtime")
+        q[q["last_verdict"]] -= 1
+        q["richtig"] += 1
+        q["last_verdict"] = "richtig"
+        self._remember(conv, state)
+        return self._next(conv, q, "Korrigiert: richtig.\n\n")
+
+    def _judged(self, conv, state: dict, card: dict, text: str, art: str) -> str:
+        """Die Antwort bewerten: mit dem Modell, oder der Lernende bewertet sich selbst."""
+        q, feedback, own = state["quiz"], "", text
         if q.get("await_grade"):
-            m = re.match(r"^\s*([1-4])\s*$", text)
-            if not m:
+            if not (m := re.match(r"^\s*([1-4])\s*$", text)):
                 return "Bitte bewerte mit 1 (nicht gewusst), 2 (schwer), 3 (gut) oder 4 (leicht)."
-            grade = int(m.group(1))
-            verdict = {1: "falsch", 2: "teilweise", 3: "richtig", 4: "richtig"}[grade]
-            feedback = ""
+            grade, own = int(m[1]), q.get("pending_answer", "")
+            verdict = {1: "falsch", 2: "teilweise"}.get(grade, "richtig")
             q["await_grade"] = False
-            answer_text = q.get("pending_answer", "")
+        elif art == "weiss_nicht":
+            verdict, grade = "falsch", 1
         else:
-            answer_text = text
-            if art == "weiss_nicht":
-                verdict, feedback, grade = "falsch", "", 1
-            elif self.cfg.llm_grading:
-                try:
-                    verdict, feedback = self._grade_llm(card, text)
-                    grade = {"richtig": 3, "teilweise": 2, "falsch": 1}[verdict]
-                except Exception:
-                    q["await_grade"] = True
-                    q["pending_answer"] = text
-                    self.app.sessions.set_state(conv.conv_id, state)
-                    conv.state = state
-                    return (f"Musterlösung: {card['answer']}{self._source(card)}\n\n"
-                            "Wie gut wusstest du es? 1 nicht · 2 schwer · 3 gut · 4 leicht")
-            else:
-                q["await_grade"] = True
-                q["pending_answer"] = text
-                self.app.sessions.set_state(conv.conv_id, state)
-                conv.state = state
-                return (f"Musterlösung: {card['answer']}{self._source(card)}\n\n"
-                        "Wie gut wusstest du es? 1 nicht · 2 schwer · 3 gut · 4 leicht")
-
-        self.app.executor.run("learning.review", {"card_id": card["card_id"], "grade": grade, "verdict": verdict,
-                                                  "answer": answer_text[:1000]}, scope=conv.scope, role="runtime")
+            got = self._graded(card, text)
+            if not got:
+                q["await_grade"], q["pending_answer"] = True, text
+                self._remember(conv, state)
+                return f"Musterlösung: {card['answer']}{self._source(card)}\n\nWie gut wusstest du es? 1 nicht · 2 schwer · 3 gut · 4 leicht"
+            verdict, feedback = got
+            grade = {"richtig": 3, "teilweise": 2, "falsch": 1}[verdict]
+        self.app.executor.run("learning.review", {"card_id": card["card_id"], "grade": grade, "verdict": verdict, "answer": own[:1000]}, scope=conv.scope, role="runtime")
         q[verdict] += 1
-        q["last"], q["last_verdict"] = card["card_id"], verdict
-        q["i"] += 1
+        q["last"], q["last_verdict"], q["i"] = card["card_id"], verdict, q["i"] + 1
+        told = self._told(q, card, verdict, feedback, art == "weiss_nicht")
+        self._remember(conv, state)
+        return self._next(conv, q, told)
+
+    def _graded(self, card: dict, text: str) -> tuple[str, str] | None:
+        try:
+            return self._grade_llm(card, text) if self.cfg.llm_grading else None
+        except Exception:
+            return None
+
+    def _told(self, q: dict, card: dict, verdict: str, feedback: str, gave_up: bool) -> str:
+        """Was nach einer Antwort dasteht. In der Probeklausur kommt die Auflösung erst am Schluss."""
         if q.get("exam"):
             if verdict != "richtig":
                 q.setdefault("wrong", []).append(card["card_id"])
-            self.app.sessions.set_state(conv.conv_id, state)
-            conv.state = state
-            return self._finish(conv, q) if q["i"] >= len(cards) else "Notiert.\n\n" + self._ask(self.get(cards[q["i"]]), q["i"] + 1, len(cards))
-        icon = {"richtig": "Richtig.", "teilweise": "Teilweise.", "falsch": "Nicht ganz."}[verdict]
-        if art == "weiss_nicht" and verdict == "falsch":
-            icon = "Dann zur Auflösung."
-        fb = f" {feedback}" if feedback else ""
-        msg = f"{icon}{fb}\nMusterlösung: {card['answer']}{self._source(card)}"
-        if verdict == "falsch" and not q.get("takt") and cards.count(card["card_id"]) < 2:
-            cards.append(card["card_id"])  # am Ende der Runde noch einmal
-        if verdict != "richtig" and self.cfg.llm_grading and art != "weiss_nicht":
-            msg += "\n(Falsch bewertet? „doch richtig“)"
+            return "Notiert.\n\n"
+        if verdict == "falsch" and not q.get("takt") and q["cards"].count(card["card_id"]) < 2:
+            q["cards"].append(card["card_id"])  # am Ende der Runde noch einmal
+        word = "Dann zur Auflösung." if gave_up and verdict == "falsch" else {"richtig": "Richtig.", "teilweise": "Teilweise.", "falsch": "Nicht ganz."}[verdict]
+        appeal = "\n(Falsch bewertet? „doch richtig“)" if verdict != "richtig" and self.cfg.llm_grading and not gave_up else ""
+        return " ".join(x for x in (word, feedback) if x) + f"\nMusterlösung: {card['answer']}{self._source(card)}{appeal}\n\n"
+
+    def _remember(self, conv, state: dict) -> None:
         self.app.sessions.set_state(conv.conv_id, state)
         conv.state = state
-        if q["i"] >= len(q["cards"]):
-            return self._finish(conv, q, msg + "\n\n")
-        return msg + "\n\n" + self._ask(self.get(q["cards"][q["i"]]), q["i"] + 1, len(q["cards"]))
+
+    def _next(self, conv, q: dict, before: str = "") -> str:
+        """Die nächste Frage, oder die Bilanz."""
+        n = len(q["cards"])
+        if q["i"] < n:
+            return before + self._ask(self.get(q["cards"][q["i"]]), q["i"] + 1, n)
+        return self._finish(conv, q, "" if q.get("exam") else before)

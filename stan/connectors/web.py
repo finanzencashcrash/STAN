@@ -19,12 +19,12 @@ import re
 import socket
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import timedelta
 from email.utils import parsedate_to_datetime
 
 import httpx
 
-from ..util import BERLIN, iso, utcnow
+from ..util import iso, utcnow
 
 NEWS_SCHEMA = """CREATE TABLE IF NOT EXISTS news_items (
   item_id TEXT PRIMARY KEY, feed TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, published TEXT,
@@ -468,7 +468,3 @@ class Web:
 def _charset(ctype: str) -> str | None:
     m = re.search(r"charset=([\w-]+)", ctype or "", re.I)
     return m.group(1) if m else None
-
-
-def berlin_now() -> datetime:
-    return datetime.now(BERLIN)

@@ -231,56 +231,64 @@ class SkillStore:
 
     def edit(self, name: str, a: dict) -> dict:
         """Einen Skill beider Arten ändern, ohne ihn neu zu schreiben: umbenennen, Texte, Eckdaten, frühere Fassung zurückholen."""
-        from ..documents.ops import apply_edits
-        old, was = self.get(name), self.versions(name)
-        if n := a.get("version"):
-            if n not in was:
-                raise SkillError(f"Fassung {n} von {name} gibt es nicht. Vorhanden: {', '.join(map(str, was)) or 'keine frühere'}")
-            sk = json.loads(was[n].read_text(encoding="utf-8"))
-        elif old:
-            sk = dict(old)
-        else:
-            raise SkillError(f"Skill {name} gibt es nicht" + (f". Gelöscht, frühere Fassungen: {', '.join(map(str, was))} (zurückholen mit version)" if was else ""))
-        guide = bool(sk.get("kind"))  # Anleitung und Programm bestehen aus einem Text, ein Ablauf aus Schritten
-        for k in ("title", "goal", "input", "trigger", "documents"):
-            if a.get(k) not in (None, "") and not (guide and k in ("trigger", "documents") or sk.get("kind") == "anleitung" and k == "input"):
-                sk[k] = a[k]
+        old, new_name = self.get(name), a.get("neuer_name") or name
+        sk = self._version(name, a.get("version"))
+        kind = sk.get("kind")  # Anleitung und Programm bestehen aus einem Text, ein Ablauf aus Schritten
+        fixed = {"anleitung": ("trigger", "documents", "input"), "programm": ("trigger", "documents")}.get(kind, ())
+        sk.update({k: a[k] for k in ("title", "goal", "input", "trigger", "documents") if a.get(k) not in (None, "") and k not in fixed})
         if a.get("ersetzen") or a.get("anhaengen"):
-            if guide:
-                sk["text"] = apply_edits(sk["text"], a)
-            elif a.get("anhaengen"):
-                raise SkillError("Ein Ablauf besteht aus Schritten: neuen Schritt mit skill_edit_step action=insert einfügen")
-            else:
-                sk["steps"] = [dict(st) for st in sk["steps"]]
-                for e in a["ersetzen"]:
-                    spots = [(d, k) for d, keys in ((sk, ("title", "goal", "input")), *((st, ("title", "instruction")) for st in sk["steps"])) for k in keys if e["alt"] in d.get(k, "")]
-                    if not spots:
-                        raise SkillError(f"Nichts geändert. Diese Stelle steht so nicht in {name}: {e['alt'][:120]}. Erst skill_show, dann wörtlich abschreiben")
-                    for d, k in spots:
-                        d[k] = d[k].replace(e["alt"], e["neu"])
-        new_name = a.get("neuer_name") or name
+            self._rewrite(sk, a)
         if new_name != name and self.get(new_name):
             raise SkillError(f"{new_name} gibt es schon")
         sk["name"] = new_name
         if old and new_name == name and all(sk.get(k) == old.get(k) for k in ("title", "goal", "input", "trigger", "documents", "text", "steps", "kind")):
             raise SkillError("Keine Änderung angegeben")
-        if sk.get("kind") == "programm":
-            self._store(sk) if new_name == name else self.save_program({k: sk[k] for k in PROGRAM_SCHEMA["properties"]})
-            out = self.get(new_name)
-        elif guide:
-            from .learn import GUIDE_SCHEMA
-            try:
-                fits({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
-            except jsonschema.ValidationError as exc:
-                raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
-            out = self._store(sk)
-        else:
-            out = self.save(sk)
+        out = self._saved(sk, renamed=new_name != name)
         if new_name != name and old:
             self.delete(name)
             with self.app.db.tx() as c:  # Prüfaufgaben, die ihn benutzen, ziehen mit um
                 c.execute("UPDATE checks SET skill=? WHERE skill=?", (new_name, name))
         return out
+
+    def _version(self, name: str, n: int | None) -> dict:
+        """Die heutige Fassung, oder eine frühere."""
+        now, was = self.get(name), self.versions(name)
+        if n and n not in was:
+            raise SkillError(f"Fassung {n} von {name} gibt es nicht. Vorhanden: {', '.join(map(str, was)) or 'keine frühere'}")
+        if not n and not now:
+            raise SkillError(f"Skill {name} gibt es nicht" + (f". Gelöscht, frühere Fassungen: {', '.join(map(str, was))} (zurückholen mit version)" if was else ""))
+        return json.loads(was[n].read_text(encoding="utf-8")) if n else dict(now)
+
+    @staticmethod
+    def _rewrite(sk: dict, a: dict) -> None:
+        """Textstellen ersetzen oder etwas anhängen."""
+        from ..documents.ops import apply_edits
+        if sk.get("kind"):
+            sk["text"] = apply_edits(sk["text"], a)
+            return
+        if a.get("anhaengen"):
+            raise SkillError("Ein Ablauf besteht aus Schritten: neuen Schritt mit skill_edit_step action=insert einfügen")
+        sk["steps"] = [dict(st) for st in sk["steps"]]
+        places = [(sk, k) for k in ("title", "goal", "input")] + [(st, k) for st in sk["steps"] for k in ("title", "instruction")]
+        for e in a["ersetzen"]:
+            spots = [(d, k) for d, k in places if e["alt"] in d.get(k, "")]
+            if not spots:
+                raise SkillError(f"Nichts geändert. Diese Stelle steht so nicht in {sk['name']}: {e['alt'][:120]}. Erst skill_show, dann wörtlich abschreiben")
+            for d, k in spots:
+                d[k] = d[k].replace(e["alt"], e["neu"])
+
+    def _saved(self, sk: dict, renamed: bool) -> dict:
+        if not sk.get("kind"):
+            return self.save(sk)
+        if sk["kind"] == "programm":
+            self._store(sk) if not renamed else self.save_program({k: sk[k] for k in PROGRAM_SCHEMA["properties"]})
+            return self.get(sk["name"])
+        from .learn import GUIDE_SCHEMA
+        try:
+            fits({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
+        except jsonschema.ValidationError as exc:
+            raise SkillError(f"Anleitung ungültig: {exc.message[:200]}") from exc
+        return self._store(sk)
 
     def edit_step(self, name: str, step: int, action: str, fields: dict) -> dict:
         sk = self.get(name)

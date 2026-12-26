@@ -8,6 +8,7 @@ Klassen je Absatz: erster (Block ganz oben), datum (kurze Zeile mit Datum), betr
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 
@@ -57,63 +58,74 @@ def rules(css: str) -> dict[str, dict[str, str]]:
 def read(data: bytes, filename: str) -> str:
     """CSS aus einer Vorlage. Wirft NoLook, wenn die Datei keine Gestaltung hat."""
     import pymupdf
+    doc = pymupdf.open("pdf", _as_pdf(data, filename))
+    lines = [ln for no in range(min(4, len(doc))) for ln in _lines(doc[no], no)]
+    count = Counter()
+    for ln in lines:
+        for s in ln["spans"]:
+            n = len(s["text"].strip())
+            count.update({("size", round(s["size"] * 2) / 2): n, ("font", _family(s)): n, ("color", s["color"]): n, "alles": n})
+    if count["alles"] < 40:
+        raise NoLook(f"{filename} enthält keinen Text, an dem sich die Gestaltung ablesen ließe (Scan oder Bild)")
+
+    def usual(kind: str):
+        return max((k for k in count if k[0] == kind), key=count.get)[1]
+    x0, y0, x1, y1 = (pick(ln["box"][i] for ln in lines) for i, pick in enumerate((min, min, max, max)))
+    page = doc[0].rect
+    css = [f"@page {{margin: {y0:.0f}pt {page.width - x1:.0f}pt {min(page.height - y1, 85):.0f}pt {x0:.0f}pt}}",
+           f"body {{font-family: {usual('font')}; font-size: {usual('size'):g}pt; line-height: {_spacing(lines, x0, x1):g}; color: #{usual('color'):06x}}}"]
+    return "\n".join(css + _parts([ln for ln in lines if ln["page"] == 0], x0, x1))
+
+
+def _as_pdf(data: bytes, filename: str) -> bytes:
     from . import office
     ext = "." + filename.rsplit(".", 1)[-1].lower()
-    if ext != ".pdf":
-        if ext != ".docx" and office.TARGET.get(ext) != "docx":
-            raise NoLook(f"{filename} hat selbst keine Gestaltung zum Übernehmen. Beschreibt der Text eine, lies ihn und gib sie mit aussehen (CSS) an")
-        try:
-            data = office.convert(data, ext, "pdf")[0]
-        except OSError as exc:
-            raise NoLook(f"Gestaltung von {filename} nicht lesbar: {exc}. Eine PDF-Fassung der Vorlage geht ohne LibreOffice") from exc
-    doc = pymupdf.open("pdf", data)
-    sizes, serif, colors, gaps = Counter(), Counter(), Counter(), Counter()
-    blocks, rows, x0, x1, y0, y1 = [], [], [], [], [], []
-    width, height = doc[0].rect.width, doc[0].rect.height
-    for no, page in enumerate(doc):
-        if no > 3:
-            break
-        for b in page.get_text("dict")["blocks"]:
-            lines = [(ln["bbox"], [s for s in ln["spans"] if s["text"].strip()]) for ln in b.get("lines", [])]
-            lines = [(box, spans) for box, spans in lines if spans]
-            if not lines:
-                continue
-            for box, spans in lines:
-                x0.append(box[0]), x1.append(box[2]), y0.append(box[1]), y1.append(box[3])
-                for s in spans:
-                    n = len(s["text"].strip())
-                    sizes[round(s["size"] * 2) / 2] += n
-                    serif["mono" if s["flags"] & 8 else "serif" if s["flags"] & 4 or re.search(r"times|serif|garamond|georgia|cambria|roman", s["font"].replace("SansSerif", ""), re.I)
-                          and not re.search(r"sans", s["font"], re.I) else "sans-serif"] += n
-                    colors[s["color"]] += n
-            for (a, sp), (c, _) in zip(lines, lines[1:]):
-                if 0 < c[3] - a[3] < 40:
-                    gaps[round((c[3] - a[3]) / sp[0]["size"], 2)] += 1
-            rows += [(no, box, sp[0]["size"]) for box, sp in lines]
-            if no == 0:
-                spans = [s for _, sp in lines for s in sp]
-                blocks.append({"text": " ".join(s["text"] for s in spans), "x0": min(box[0] for box, _ in lines), "x1": max(box[2] for box, _ in lines), "y": lines[0][0][1],
-                               "bold": all(s["flags"] & 16 or "bold" in s["font"].lower() for s in spans), "size": round(max(s["size"] for s in spans) * 2) / 2, "color": spans[0]["color"]})
-    if not sizes or sum(sizes.values()) < 40:
-        raise NoLook(f"{filename} enthält keinen Text, an dem sich die Gestaltung ablesen ließe (Scan oder Bild)")
-    left, right = min(x0), width - max(x1)
-    inner = width - left - right
-    top, bottom = min(y0), height - max(y1)
-    # Zeilenabstand: Zeilen, die bis zum Rand laufen, gehen in der nächsten weiter. Manche Programme legen jede Zeile einzeln ab, Blöcke allein genügen nicht
-    rows.sort(key=lambda r: (r[0], r[1][1]))
-    wrapped = Counter(round((c[3] - a[3]) / s, 2) for (n, a, s), (m, c, _) in zip(rows, rows[1:]) if n == m and a[2] > width - right - inner * 0.15 and a[0] < left + inner * 0.1 and 0 < c[3] - a[3] < 40)
-    gaps = wrapped or gaps
-    size, color = sizes.most_common(1)[0][0], colors.most_common(1)[0][0]
-    space = min(1.8, max(1.0, gaps.most_common(1)[0][0])) if gaps else 1.35
-    css = [f"@page {{margin: {top:.0f}pt {right:.0f}pt {min(bottom, 85):.0f}pt {left:.0f}pt}}",
-           f"body {{font-family: {'monospace' if (f := serif.most_common(1)[0][0]) == 'mono' else f}; font-size: {size:g}pt; line-height: {space:g}; color: #{color:06x}}}"]
-    got: set[str] = set()
-    for n, b in enumerate(sorted(blocks, key=lambda b: b["y"]), 1):
-        role = classes(n, b["text"], b["bold"])[1:]
+    if ext == ".pdf":
+        return data
+    if ext != ".docx" and office.TARGET.get(ext) != "docx":
+        raise NoLook(f"{filename} hat selbst keine Gestaltung zum Übernehmen. Beschreibt der Text eine, lies ihn und gib sie mit aussehen (CSS) an")
+    try:
+        return office.convert(data, ext, "pdf")[0]
+    except OSError as exc:
+        raise NoLook(f"Gestaltung von {filename} nicht lesbar: {exc}. Eine PDF-Fassung der Vorlage geht ohne LibreOffice") from exc
+
+
+def _lines(page, no: int) -> list[dict]:
+    """Alle Zeilen mit Text: Seite, Block, Lage, Schriftstücke."""
+    return [{"page": no, "block": k, "box": ln["bbox"], "spans": spans} for k, b in enumerate(page.get_text("dict")["blocks"])
+            for ln in b.get("lines", []) if (spans := [s for s in ln["spans"] if s["text"].strip()])]
+
+
+def _family(span: dict) -> str:
+    font = span["font"].lower()
+    if span["flags"] & 8:
+        return "monospace"
+    return "serif" if span["flags"] & 4 or "sans" not in font and re.search(r"times|serif|garamond|georgia|cambria|roman", font) else "sans-serif"
+
+
+def _spacing(lines: list[dict], left: float, right: float) -> float:
+    """Zeilenabstand. Am sichersten sind Zeilen, die bis zum Rand laufen und in der nächsten weitergehen: Manche Programme legen jede Zeile einzeln ab,
+    Blöcke allein genügen dann nicht. Ohne solche zählen die Zeilen innerhalb eines Blocks."""
+    def gaps(pairs) -> Counter:
+        return Counter(round((b["box"][3] - a["box"][3]) / a["spans"][0]["size"], 2) for a, b in pairs if a["page"] == b["page"] and 0 < b["box"][3] - a["box"][3] < 40)
+    inner, order = right - left, sorted(lines, key=lambda ln: (ln["page"], ln["box"][1]))
+    found = (gaps((a, b) for a, b in zip(order, order[1:]) if a["box"][2] > right - inner * 0.15 and a["box"][0] < left + inner * 0.1)
+             or gaps((a, b) for a, b in zip(lines, lines[1:]) if a["block"] == b["block"]))
+    return min(1.8, max(1.0, found.most_common(1)[0][0])) if found else 1.35
+
+
+def _parts(lines: list[dict], left: float, right: float) -> list[str]:
+    """Wie Absender, Datum, Betreff und die anderen festen Teile auf der ersten Seite gesetzt sind."""
+    blocks = [list(g) for _, g in itertools.groupby(lines, key=lambda ln: ln["block"])]
+    css, got, inner = [], set(), right - left
+    for n, block in enumerate(sorted(blocks, key=lambda b: b[0]["box"][1]), 1):
+        spans = [s for ln in block for s in ln["spans"]]
+        bold = all(s["flags"] & 16 or "bold" in s["font"].lower() for s in spans)
+        role = classes(n, " ".join(s["text"] for s in spans), bold)[1:]
         if not role or role[0] in got:
             continue
         got.add(role[0])
-        l_gap, r_gap = b["x0"] - left, width - right - b["x1"]
-        align = "left" if l_gap < inner * 0.08 else "right" if r_gap < inner * 0.08 or l_gap > inner * 0.45 else "center" if abs(l_gap - r_gap) < inner * 0.08 else "left"
-        css.append(f".{role[0]} {{text-align: {align}; font-size: {b['size']:g}pt; color: #{b['color']:06x}; font-weight: {'bold' if b['bold'] else 'normal'}}}")
-    return "\n".join(css)
+        before, behind = min(ln["box"][0] for ln in block) - left, right - max(ln["box"][2] for ln in block)
+        align = ("left" if before < inner * 0.08 else "right" if behind < inner * 0.08 or before > inner * 0.45 else "center" if abs(before - behind) < inner * 0.08 else "left")
+        css.append(f".{role[0]} {{text-align: {align}; font-size: {round(max(s['size'] for s in spans) * 2) / 2:g}pt; color: #{spans[0]['color']:06x}; font-weight: {'bold' if bold else 'normal'}}}")
+    return css

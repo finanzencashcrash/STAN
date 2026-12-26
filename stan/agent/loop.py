@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Callable
 
 from ..documents.parsers import sniff_kind
@@ -39,8 +40,19 @@ def approval_channel(conv) -> str | None:
     if conv.role != "owner":
         return None
     return {"whatsapp": "whatsapp_owner", "web": "web_session", "cli": "cli_local"}.get(conv.channel)
+
+
 CARRY_ON = ("[Freigabe erteilt: {}. Das Ergebnis steht direkt darüber.] Mach mit dem Auftrag weiter, zu dem das gehört, bis er ganz erledigt ist. "
             "Ist er damit erledigt, sag nur kurz das Ergebnis.")
+
+
+@dataclass
+class Taken:
+    """Was aus den mitgeschickten Dateien geworden ist."""
+    docs: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    seen: list[str] = field(default_factory=list)       # was auf Bildern zu sehen ist
+    pictures: list[dict] = field(default_factory=list)  # einsortierte Bilder
 
 
 class Agent:
@@ -80,78 +92,87 @@ class Agent:
 
     def _handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
                 on_token: Callable[[str], None] | None = None, quoted: str | None = None, live: Live | None = None) -> Reply:
-        app = self.app
-        text = (text or "").strip()
-        quoted = clip((quoted or "").strip(), 2000) or None
-        new_docs: list[str] = []
-        ingest_notes: list[str] = []
-        seen_images: list[str] = []
-        sorted_images: list[dict] = []
-        for filename, data in attachments or []:
+        text, quoted, live = (text or "").strip(), clip((quoted or "").strip(), 2000) or None, live or Live()
+        got = self._take(conv, attachments or [], text, live)
+        if got.pictures:
+            return self._sorted(conv, got)
+        if hit := self._decided(conv, text, quoted, bool(attachments), on_token):
+            return hit
+        if not text:
+            return self._only_files(conv, got) if attachments else Reply("Leere Nachricht.")
+        out, waiting = self._quiz(conv, text) if not attachments else (None, "")
+        if out:
+            return out
+        r = route(text)
+        if r.command and not attachments:
+            if r.command == "bericht" and conv.role == "owner":  # geht auch, wenn das Modell weg ist
+                return Reply("Fehlerbericht ohne private Inhalte, zum Weiterleiten an Claude:", files=[self.app.selfcheck.report(r.command_args)])
+            return Reply(commands.run(self.app, conv, r))
+        reply = Turn(self, conv, r, got.docs, on_token, quoted=quoted, seen=got.seen, live=live).run()
+        if got.notes:
+            reply.text = "\n".join(got.notes) + "\n\n" + reply.text
+        reply.text += waiting
+        return reply
+
+    # ---------------- Mitgeschickte Dateien ----------------
+    def _take(self, conv, attachments: list[tuple[str, bytes]], text: str, live: Live) -> Taken:
+        """Dateien aufnehmen. Ein Bild ohne Text wird einsortiert, mit Text angesehen."""
+        got = Taken()
+        for filename, data in attachments:
             note, doc_id = self._ingest(conv, filename, data)
-            ingest_notes.append(note)
+            got.notes.append(note)
             if doc_id:
-                new_docs.append(doc_id)
+                got.docs.append(doc_id)
             if not doc_id or sniff_kind(data, filename) == "archive":  # das Modell muss davon wissen, sonst antwortet es, als wäre nichts gekommen
-                live = live or Live()
                 live.note = f"{live.note}\nDatei aus dieser Nachricht: {note}".strip()
             if not text:
                 if pic := self._sort_picture(conv, filename, data, doc_id):
-                    sorted_images.append(pic)
-                continue
-            desc = self._look(conv, filename, data, text, doc_id)
-            if desc:
-                seen_images.append(desc)
-        if sorted_images:
-            from ..services import pictures
-            reply = pictures.summary(sorted_images)
-            where = ", ".join(f"{s['doc'] or 'ohne Ablage'}" + (f" liegt in {s['pfad']}" if s.get("pfad") else "") for s in sorted_images)
-            app.sessions.add(conv.conv_id, "user", f"[Bild gesendet: {where}]")
-            app.sessions.add(conv.conv_id, "assistant", reply)
-            ws = broker.resolve_working_set(app, conv, "", new_docs)
-            app.sessions.set_working_set(conv.conv_id, ws)
-            conv.working_set = ws
-            return Reply(reply)
-        # „ok“ / „nein“ als Antwort auf eine zitierte Freigabe-Nachricht
-        if quoted and conv.role == "owner":
-            m = re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)
-            if m and (SHORT_YES.match(text) or SHORT_NO.match(text)):
-                return self._decide_and_go(conv, m.group(1), bool(SHORT_YES.match(text)), on_token)
-        hit = self._confirm_last(conv, text, on_token) if text and not attachments else None
-        if hit is not None:
+                    got.pictures.append(pic)
+            elif seen := self._look(conv, filename, data, text, doc_id):
+                got.seen.append(seen)
+        return got
+
+    def _sorted(self, conv, got: Taken) -> Reply:
+        from ..services import pictures
+        where = ", ".join(f"{s['doc'] or 'ohne Ablage'}" + (f" liegt in {s['pfad']}" if s.get("pfad") else "") for s in got.pictures)
+        return self._noted(conv, f"[Bild gesendet: {where}]", pictures.summary(got.pictures), got.docs)
+
+    def _only_files(self, conv, got: Taken) -> Reply:
+        return self._noted(conv, f"[Datei gesendet: {', '.join(got.docs) or 'fehlgeschlagen'}]", "\n".join(got.notes) + "\nWas soll ich damit machen?", got.docs)
+
+    def _noted(self, conv, said: str, reply: str, docs: list[str]) -> Reply:
+        """Ohne Modell beantwortet: trotzdem in den Verlauf, damit „fass das zusammen“ danach weiß, worum es geht."""
+        ws = broker.resolve_working_set(self.app, conv, "", docs)
+        self.app.sessions.set_working_set(conv.conv_id, ws)
+        conv.working_set = ws
+        self.app.sessions.add(conv.conv_id, "user", said)
+        self.app.sessions.add(conv.conv_id, "assistant", reply)
+        return Reply(reply)
+
+    # ---------------- Antworten, die ohne Modell gehen ----------------
+    def _decided(self, conv, text: str, quoted: str | None, files: bool, on_token) -> Reply | None:
+        """Eine Entscheidung über eine Freigabe: auf die zitierte Nachricht, auf die letzte Frage oder mit Code."""
+        if quoted and conv.role == "owner" and (m := re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)) and (SHORT_YES.match(text) or SHORT_NO.match(text)):
+            return self._decide_and_go(conv, m[1], bool(SHORT_YES.match(text)), on_token)
+        if not text or files:
+            return None
+        if hit := self._confirm_last(conv, text, on_token):
             return hit
-        if not text:
-            if ingest_notes:
-                ws = broker.resolve_working_set(app, conv, "", new_docs)
-                app.sessions.set_working_set(conv.conv_id, ws)
-                conv.working_set = ws
-                reply = "\n".join(ingest_notes) + "\nWas soll ich damit machen?"
-                app.sessions.add(conv.conv_id, "user", f"[Datei gesendet: {', '.join(new_docs) or 'fehlgeschlagen'}]")
-                app.sessions.add(conv.conv_id, "assistant", reply)
-                return Reply(reply)
-            return Reply("Leere Nachricht.")
-
-        suffix = ""
-        if (quiz := app.learning.waiting(conv)) and not attachments and not text.startswith(("/", "!")) and not OK_CODE.match(text):
-            out = app.learning.answer(conv, text)
-            if out is not None:
-                app.sessions.add(conv.conv_id, "user", text)
-                app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
-                return Reply(out)
-            suffix = "" if quiz.get("takt") else "\n\n(Die Abfrage wartet: Antworte auf die letzte Karte oder schreib „fertig“.)"
-
         r = route(text)
-        if r.command in ("ok", "nein") and not attachments and conv.role == "owner":
+        if r.command in ("ok", "nein") and conv.role == "owner":
             return self._decide_and_go(conv, r.command_args.strip().upper(), r.command == "ok", on_token)
-        if r.command and not attachments:
-            if r.command == "bericht" and conv.role == "owner":  # geht auch, wenn das Modell weg ist
-                return Reply("Fehlerbericht ohne private Inhalte, zum Weiterleiten an Claude:", files=[app.selfcheck.report(r.command_args)])
-            return Reply(commands.run(app, conv, r))
-        reply = Turn(self, conv, r, new_docs, on_token, quoted=quoted, seen=seen_images, live=live).run()
-        if ingest_notes:
-            reply.text = "\n".join(ingest_notes) + "\n\n" + reply.text
-        reply.text += suffix
-        return reply
+        return None
+
+    def _quiz(self, conv, text: str) -> tuple[Reply | None, str]:
+        """Läuft eine Abfrage, ist die Nachricht meist die Antwort darauf. Sonst nur der Hinweis, dass die Karte noch wartet."""
+        quiz = self.app.learning.waiting(conv)
+        if not quiz or text.startswith(("/", "!")) or OK_CODE.match(text):
+            return None, ""
+        if (out := self.app.learning.answer(conv, text)) is not None:
+            self.app.sessions.add(conv.conv_id, "user", text)
+            self.app.sessions.add(conv.conv_id, "assistant", out, {"quiz": True})
+            return Reply(out), ""
+        return None, "" if quiz.get("takt") else "\n\n(Die Abfrage wartet: Antworte auf die letzte Karte oder schreib „fertig“.)"
 
     def _confirm_last(self, conv, text: str, on_token=None) -> Reply | None:
         """„ja“/„nein“ direkt nach einer Freigabe-Frage entscheidet genau diese eine."""

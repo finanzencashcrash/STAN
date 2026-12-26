@@ -61,31 +61,6 @@ def _open_dir_chain(base: Path, parts: list[str], create: bool) -> int:
         raise
 
 
-def safe_path(base: Path, rel: str | os.PathLike, *, must_exist: bool = False) -> Path:
-    """Liefert base/rel, nachdem jeder existierende Bestandteil symlinkfrei geprüft wurde."""
-    parts = _clean_parts(rel)
-    try:
-        fd = _open_dir_chain(base, parts[:-1], create=False)
-    except FileNotFoundError:
-        if must_exist:
-            raise
-        return base.joinpath(*parts)
-    try:
-        try:
-            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            if must_exist:
-                raise
-            return base.joinpath(*parts)
-        if stat.S_ISLNK(st.st_mode):
-            raise PathViolation(f"Symlink nicht erlaubt: {rel}")
-        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-            raise PathViolation(f"Hardlink nicht erlaubt: {rel}")
-        return base.joinpath(*parts)
-    finally:
-        os.close(fd)
-
-
 def safe_read_bytes(base: Path, rel: str | os.PathLike, max_bytes: int | None = None) -> bytes:
     parts = _clean_parts(rel)
     dfd = _open_dir_chain(base, parts[:-1], create=False)
@@ -196,11 +171,8 @@ class Layout:
     def events_dir(self, scope: str) -> Path: return self.scope_root(scope) / "events"
     def decisions_dir(self, scope: str) -> Path: return self.scope_root(scope) / "decisions"
     def documents_dir(self, scope: str) -> Path: return self.scope_root(scope) / "documents"
-    def originals_dir(self, scope: str) -> Path: return self.documents_dir(scope) / "originals" / scope
     def manifests_dir(self, scope: str) -> Path: return self.documents_dir(scope) / "manifests"
-    def derived_dir(self, scope: str) -> Path: return self.documents_dir(scope) / "derived"
     def quarantine_dir(self, scope: str) -> Path: return self.documents_dir(scope) / "quarantine"
-    def snapshots_dir(self, scope: str) -> Path: return self.documents_dir(scope) / "snapshots"
     def search_db(self, scope: str) -> Path:
         check_scope(scope)
         return self.db / "search" / f"{scope}.sqlite"
@@ -208,20 +180,3 @@ class Layout:
         check_scope(scope)
         return self.db / "tables" / f"{scope}.sqlite"
     def staging(self, task_id: str) -> Path: return self.root / "staging" / task_id
-
-    # Geschützte Pfade: Worker-Tools dürfen hier nie direkt schreiben.
-    def protected_prefixes(self) -> list[Path]:
-        return [
-            self.core, self.root / "identity", self.implementation / "approvals", self.audit_dir,
-            self.db, self.root / "documents" / "originals",
-        ]
-
-    def is_protected(self, path: Path) -> bool:
-        p = Path(os.path.abspath(path))
-        for prefix in self.protected_prefixes():
-            try:
-                p.relative_to(os.path.abspath(prefix))
-                return True
-            except ValueError:
-                continue
-        return "/originals/" in str(p)
