@@ -27,7 +27,7 @@ class FakeGoogle:
 
     def __init__(self):
         self.calendars: list[dict] = []  # weitere Kalender neben dem eigenen
-        self.messages, self.drafts, self.events = {}, {}, {}
+        self.messages, self.drafts, self.events, self.deleted = {}, {}, {}, {}
         self.sent, self.trashed = [], []
         self.files: dict[str, bytes] = {}
         self.threads: dict[str, str | None] = {}  # Entwurf -> Verlauf
@@ -138,6 +138,8 @@ class FakeGoogle:
         if "/calendar/v3/" in path:
             cal = path.split("/calendars/")[1].split("/")[0]
             m = re.search(r"/events/(\w+)$", path)
+            if m and req.method == "PATCH" and body.get("status") == "confirmed" and m.group(1) in self.deleted:
+                self.events[m.group(1)] = self.deleted.pop(m.group(1))
             if m and m.group(1) not in self.events:  # wie Google: gelöscht heißt 410
                 return httpx.Response(410, json={"error": {"code": 410, "message": "Resource has been deleted"}})
             if req.method == "POST":
@@ -148,18 +150,18 @@ class FakeGoogle:
                 self.events[m.group(1)].update({k: {a: b for a, b in v.items() if b is not None} if isinstance(v, dict) else v
                                                 for k, v in body.items()}, etag="2")
             if m and req.method == "DELETE":
-                self.events.pop(m.group(1))
+                self.deleted[m.group(1)] = self.events.pop(m.group(1))
                 return httpx.Response(204)
             if m:
                 return ok(self.events[m.group(1)])
             lo, hi = (datetime.fromisoformat(req.url.params[k].replace("Z", "+00:00")) for k in ("timeMin", "timeMax"))
             q = req.url.params.get("q", "").lower()
 
-            def at(e):
-                s = e["start"]
+            def at(e, edge="start"):
+                s = e[edge]
                 return datetime.fromisoformat(s["dateTime"]) if "dateTime" in s else \
                     datetime.fromisoformat(s["date"]).replace(tzinfo=BERLIN)
-            return ok({"items": sorted((e for e in self.events.values() if e.get("_cal", "primary") == cal and lo <= at(e) < hi and q in e["summary"].lower()), key=at)})
+            return ok({"items": sorted((e for e in self.events.values() if e.get("_cal", "primary") == cal and lo < at(e, "end") and at(e) < hi and q in e["summary"].lower()), key=at)})
         return httpx.Response(404, json={"error": {"message": f"unbekannt {path}"}})
 
     def mail(self, draft_id: str):

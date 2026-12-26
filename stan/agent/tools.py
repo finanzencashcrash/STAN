@@ -157,10 +157,18 @@ def _exec(ctx, op: str, args: dict) -> str:
                      **({"schon_offen": older, "dazu": "Ist eine davon damit hinfällig: selbstkontrolle was=zurueckziehen"} if older and ctx.conv is not None else {}),
                      "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
-        ctx.record(op, "erledigt", text=brief(r.data))
-        return _fmt({"status": "erledigt", "ergebnis": r.data})
+        ctx.record(op, "erledigt", text=brief(r.data) + (f" (nr {r.undo})" if r.undo else ""))
+        return _fmt({"status": "erledigt", "ergebnis": r.data, **({"nr": r.undo} if r.undo else {})})
     ctx.record(op, "fehler", text=r.message or r.status)
     return _fmt({"status": r.status, "fehler": r.message})
+
+
+def t_undo(ctx, a):
+    from datetime import datetime
+    from ..util import BERLIN
+    if a.get("nr"):
+        return _exec(ctx, "change.undo", {"nr": a["nr"]})
+    return _fmt({"änderungen": [{"nr": r["nr"], "was": r["was"], "wann": f"{datetime.fromisoformat(r['at']).astimezone(BERLIN):%d.%m. %H:%M}"} for r in ctx.app.undo.last(ctx.scope, 15)] or "keine"})
 
 
 # ---------------- Lesen ----------------
@@ -540,6 +548,9 @@ def _mail_rows(mails: list[dict]) -> list[dict]:
 
 
 def t_mail_search(ctx, a):
+    if a.get("ohne_antwort"):
+        rows = ctx.app.google.unanswered(a.get("query") or "", limit=a.get("max", 25))
+        return _fmt({"ohne_antwort": [{"id": m["handle"], "an": m["to"], "betreff": m["subject"], "datum": m["date"], "vorschau": clip(m["snippet"], 200, "nur Vorschau")} for m in rows] or "keine", "hinweis": "Vom Owner geschrieben, seitdem kam in dem Verlauf nichts zurück (3 bis 45 Tage alt). Nicht jede braucht eine Antwort."})
     query = a.get("query") or "in:inbox"
     n, page = a.get("max", 10), a.get("seite", 1)
     mails = ctx.app.google.mail_list(query, n + 1, (page - 1) * n)
@@ -1208,9 +1219,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("forget", "Eintrag (N…) von der Merkliste streichen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": _fact_ids(c)}}}, t_forget, owner_only=True),
-    Tool("create_file", "Datei erstellen und dem Owner schicken: Brief, Bericht, Liste, Tabelle. content = Markdown "
-         "(# Überschrift, **fett**, Listen, | Tabelle |). format: pdf für alles, was jemand liest oder bekommt (Brief, Bewerbung, Bericht), docx zum Bearbeiten, xlsx/csv für Tabellen, md/txt nur auf Wunsch, jede andere Textart (html, ics, json, py …) mit ihrer Endung, content ist dann die Datei selbst. "
-         "aus = D… statt content: vorhandenes Dokument umwandeln, ohne den Text abzuschreiben. vorlage = D…, dessen Gestaltung gelten soll; aussehen = eigene Gestaltung als CSS "
+    Tool("create_file", "Datei erstellen und dem Owner schicken. content = Markdown "
+         "(# Überschrift, **fett**, Listen, | Tabelle |). format: pdf für alles, was jemand liest oder bekommt, docx zum Bearbeiten, xlsx/csv für Tabellen, md/txt nur auf Wunsch, jede andere Textart (html, ics, json, py …) mit ihrer Endung, content ist dann die Datei selbst. "
+         "aus = D… statt content: vorhandenes Dokument umwandeln. vorlage = D…, dessen Gestaltung gelten soll; aussehen = eigene Gestaltung als CSS "
          "(@page margin, body, p, h1, .erster = Block ganz oben, .datum, .betreff). Summen und Schnitte vorher mit calc oder table_query rechnen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
@@ -1224,8 +1235,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
              "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=4200),
-    Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, sortieren, "
-         "verschieben, Programme, Netz, Systemzustand. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
+    Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, "
+         "verschieben, Programme, Netz, System. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
          "minuten = Zeitgrenze (sonst 3). Programme, die offen bleiben sollen: systemd-run --user --collect …",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["befehl", "aendern"], "properties": {
              "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500},
@@ -1246,6 +1257,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("remove_document", "Dokument aus Liste und Suche entfernen (Original bleibt im Archiv). zurueck=true holt es wieder.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c) + [m["document_id"] for m in c.app.documents.look(c.scope).all if m.get("hidden")]}, "zurueck": {"type": "boolean"}}}, t_remove_document, owner_only=True),
+    Tool("rueckgaengig", "Änderungen zurückdrehen (Termin, Mail, Datei, Dokument, Erinnerung, Merkliste, Skill …). nr aus dem Ergebnis der Änderung, ohne nr: Liste der letzten.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {"nr": {"type": "array", "maxItems": 50, "items": {"type": "integer"}}}}, t_undo, owner_only=True),
     Tool("record_decision", "Entscheidung mit Begründung, Optionen und Reviewtermin festhalten.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["date", "domain", "title"],
                     "properties": {"date": DATE, "domain": S, "title": S, "reason": {"type": "string"},
@@ -1271,14 +1284,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
                                        "properties": {"cell": {"type": "string", "pattern": r"^[A-Z]{1,3}[1-9]\d*$"},
                                                       "value": {"type": ["string", "number", "null"]}}}}}},
          t_edit_table, owner_only=True),
-    Tool("mail_search", "Gmail durchsuchen (Gmail-Suchsyntax, z. B. „from:prof is:unread newer_than:7d“).",
+    Tool("mail_search", "Gmail durchsuchen (Gmail-Suchsyntax, z. B. „from:prof is:unread newer_than:7d“). ohne_antwort: Mails des Owners, auf die niemand geantwortet hat.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
-             "query": {"type": "string"}, "max": {"type": "integer", "minimum": 1, "maximum": 50}, "seite": {"type": "integer", "minimum": 1, "maximum": 20}}}, t_mail_search,
+             "query": {"type": "string"}, "max": {"type": "integer", "minimum": 1, "maximum": 50}, "seite": {"type": "integer", "minimum": 1, "maximum": 20}, "ohne_antwort": {"type": "boolean"}}}, t_mail_search,
          owner_only=True),
     Tool("mail_read", "Eine Mail samt Anhängen vollständig lesen (Kennung M…). Mit mit_verlauf auch die darunter zitierten älteren Mails, mit links auch die Links (z. B. Stellen aus Job-Mails).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "mit_verlauf": {"type": "boolean"}, "links": {"type": "boolean"}}}, t_mail_read, owner_only=True),
-    Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet; ein Text nur für den Chat braucht keinen). Antwort: reply_to=M…, neue Mail: to+subject. "
+    Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet). Antwort: reply_to=M…, neue Mail: to+subject. "
          "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen vorhandenen Entwurf: nur angeben, was sich ändert (body dann komplett, attachments ersetzt deine Anhänge; "
          "was der Owner in Gmail selbst angehängt hat, bleibt). „keine“ entfernt cc bzw. alle Anhänge.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
@@ -1357,7 +1370,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "tun": {"enum": ["oeffnen", "lesen", "klicken", "schreiben", "taste", "zurueck", "hochladen", "bild", "schliessen"]}, "url": {"type": "string", "maxLength": 2000},
              "element": {"type": "string", "pattern": r"^(f\d+)?e\d+$"}, "text": {"type": "string", "maxLength": 8000}, "absenden": {"type": "boolean"},
              "dateien": {"type": "array", "maxItems": 5, "items": _have(_doc_ids(c))}}}, t_browser, owner_only=True),
-    Tool("erweiterung", "Dienste anbinden, für die ein Werkzeug fehlt (Notion, Spotify, Home Assistant, tausende mehr, jede Schnittstelle mit OpenAPI-Beschreibung: paket openapi:https://…). suchen (suche), verbinden (name, paket, zugang = Namen "
+    Tool("erweiterung", "Dienste anbinden, für die ein Werkzeug fehlt (Notion, Spotify, Home Assistant …, jede Schnittstelle mit OpenAPI-Beschreibung: paket openapi:https://…). suchen (suche), verbinden (name, paket, zugang = Namen "
          "der Schlüssel), zeigen (name, werkzeug oder suche), nutzen (name, werkzeug, eingaben), trennen, freie_hand (fragt nicht mehr, nur auf Wunsch des Owners).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
              "was": {"enum": ["suchen", "verbinden", "zeigen", "nutzen", "trennen", "freie_hand"]}, "suche": {"type": "string", "maxLength": 80},
@@ -1441,7 +1454,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("skill_save", "Festen Hintergrund-Ablauf anlegen oder ersetzen (immer gleiche Schrittkette auf eine Eingabe). Schritte: instruction + optional EIN tool; "
                        "uses = Daten des Schritts (eingabe, schrittN, Dokument-IDs); bind = Werkzeug-Argument fest aus "
                        "eingabe/schrittN (z. B. body=schritt3, attachments=schritt6,D3). show=true: Ergebnis dem Owner zeigen. Lange Vorlagen (Workflow, Humanizer, Lebenslauf) NICHT "
-                       "abschreiben, sondern als Dokument in documents + uses angeben.",
+                       "abschreiben, sondern als Dokument in documents + uses.",
          _skill_def_schema, t_skill_save, owner_only=True, arg_tokens=2600),
     Tool("skill_edit_step", "Einen Schritt eines Ablaufs ändern, einfügen (action=insert) oder löschen (action=delete); vorher mit skill_show ansehen. uses/bind wie bei skill_save, "
          "bind auch fest (format \"=pdf\") oder auf ein Dokument (vorlage \"D9\"). Nicht Genanntes bleibt.",
@@ -1516,9 +1529,8 @@ def _check_schema(required, extra=None):
 
 
 TOOLS.update({t.name: t for t in [
-    Tool("check_create", "Wiederkehrende Prüfaufgabe anlegen, die STAN selbst ausführt (Mail, Kalender, Web, Kairos …). "
-         "instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. Zu kind "
-         "gehört time, weekday (mehrere: tage), day oder every_minutes; alle=N für jedes N-te Mal (alle 3 Tage: daily, alle=3). notify=always nur, wenn auch „nichts“ gemeldet werden soll.", _check_schema(["title", "instruction", "kind"]),
+    Tool("check_create", "Auftrag, den STAN später (kind=once: date, time) oder regelmäßig selbst ausführt. instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. "
+         "Zu kind gehört time, weekday (mehrere: tage), day oder every_minutes; alle=N: jedes N-te Mal. notify=always nur, wenn auch „nichts“ gemeldet werden soll.", _check_schema(["title", "instruction", "kind"]),
          t_check_create, owner_only=True, arg_tokens=900),
     Tool("check_list", "Vorhandene Prüfaufgaben mit Nummer, Zeitplan und letztem Ergebnis.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_check_list, owner_only=True),
@@ -1565,7 +1577,7 @@ def t_think(ctx, a):
 
 
 TOOLS.update({t.name: t for t in [
-    Tool("programm", "Python-Programm schreiben und ausführen: wenn viele Einträge durchzugehen, genau zu zählen, zu rechnen, zu vergleichen oder umzuformen sind, statt Werkzeuge einzeln aufzurufen. "
+    Tool("programm", "Python-Programm schreiben und ausführen: wenn viele Einträge durchzugehen, genau zu zählen, zu rechnen, zu vergleichen oder umzuformen sind, statt einzelner Aufrufe. "
          "Darin geht jedes Werkzeug: for m in stan.mail_search(query='in:inbox', max=100)['mails']: … stan.frage(text, wahl=['ja','nein']) oder felder={'betrag':'zahl'} lässt dich je Eintrag urteilen, "
          "stan.datei('x.png', bytes) schickt eine Datei. print() ist das Ergebnis. Dateien und Netz sonst nur über Werkzeuge. name + zweck + angaben: als eigenes Werkzeug behalten, später nur name und args.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
@@ -1703,9 +1715,9 @@ TOOLS.update({t.name: t for t in [
     Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
-    Tool("lernkurs", "Lernkurse: dem Owner ein Buch (D…) oder ein Thema (z. B. Spanisch) beibringen: fragt von selbst regelmäßig ab, erklärt, wiederholt Schwaches, plant bis zur Prüfung. "
+    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen: fragt von selbst regelmäßig ab, erklärt, wiederholt Schwaches, plant bis zur Prüfung. "
          "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen (Stand, Schwächen, Kapitel), aendern (kurs + was neu ist; kapitel = nur diese, [] = wieder alle; "
-         "gewicht = kommt öfter dran; status), nur (kurse = nur diese laufen), alle (wieder alles abwechselnd), takt (für alle Kurse: alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
+         "gewicht = kommt öfter dran; status), nur (kurse = nur diese laufen), alle (wieder alle), takt (alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
          "von, bis, tage, an, pause_bis; 10 Minuten Lernen sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (letzte Bewertung war zu streng), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
     Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
@@ -1719,7 +1731,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "set_reminder", "list_reminders", "change_reminder", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
               "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
               "table_query", "describe_table", "edit_table", "trading_stats", "calc", "programm", "nachdenken",
-              "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
+              "remember", "forget", "memory", "add_task", "task_done", "rueckgaengig", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
               "chat_search", "send_message",
               "web_search", "web_open", "browser", "job_search", "weather", "news", "erweiterung",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "skill_delete",

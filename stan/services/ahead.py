@@ -18,7 +18,7 @@ log = logging.getLogger("stan.ahead")
 TOOLS = ["mail_search", "mail_read", "calendar_list", "search", "read_document", "chat_search", "list_reminders", "weather"]
 TASK = """Denk für den Owner voraus. Unten steht, was in den nächsten zwei Wochen ansteht, was im Posteingang liegt und worüber ihr zuletzt
 gesprochen habt. Geh es Punkt für Punkt durch und verbinde es miteinander und mit dem, was du über ihn weißt. Gesucht ist, was ihm sonst entgeht: ein Konflikt, eine
-Frist ohne Zeit dafür, eine zugesagte Sache, die liegen blieb, etwas, das vor einem Termin noch fehlt. Kein Überblick, keine
+Frist ohne Zeit dafür, eine zugesagte Sache, die liegen blieb, eine Frage, auf die niemand geantwortet hat, etwas, das vor einem Termin noch fehlt. Kein Überblick, keine
 Aufzählung von Bekanntem: Den gibt es morgens schon. Fehlt dir etwas (Mailtext, Dokument), lies es nach; behaupte nur, was dasteht. Genau eine Sache, die wichtigste (betrifft sie mehrere Termine, nenne alle); anderes weglassen. Was der Owner
 selbst übernehmen wollte oder schon weiß, ist keine.
 belege: die zwei oder drei Stellen, aus denen es sich ergibt, wörtlich abgeschrieben (Termin mit Datum, Satz aus Mail oder Gespräch).
@@ -108,7 +108,10 @@ def overview(app) -> str:
     asks = {"calendar_list": {"from": today.isoformat(), "to": (today + timedelta(days=14)).isoformat()},
             "mail_search": {"query": "in:inbox newer_than:14d", "max": 12}, "list_reminders": {}}
     names = [t.name for t in tools_for(app, "owner") if t.name in asks]
-    return "\n\n".join(f"<{n}>\n{run_tool(ctx, n, asks[n])}\n</{n}>" for n in names)
+    if "mail_search" in names:
+        asks["ohne_antwort"] = {"ohne_antwort": True, "max": 8}
+        names.append("ohne_antwort")
+    return "\n\n".join(f"<{n}>\n{run_tool(ctx, 'mail_search' if n == 'ohne_antwort' else n, asks[n])}\n</{n}>" for n in names)
 
 
 def think(app, heartbeat=None) -> str | None:

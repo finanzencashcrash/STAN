@@ -175,10 +175,10 @@ class TableStore:
         finally:
             conn.close()
 
-    def retire_document(self, scope: str, document_id: str) -> None:
+    def set_document_status(self, scope: str, document_id: str, status: str) -> None:
         conn = self._conn(scope)
         with conn:
-            conn.execute("UPDATE datasets SET status='superseded' WHERE document_id=?", (document_id,))
+            conn.execute("UPDATE datasets SET status=? WHERE document_id=?", (status, document_id))
         conn.close()
 
     def sample(self, scope: str, ds: Dataset, n: int = 3) -> list[dict]:

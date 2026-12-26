@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import PIPELINE_VERSION, schemas
+from ..ops import undo
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
 from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
 from . import parsers
@@ -191,6 +192,9 @@ class DocumentService:
         core = {k: m[k] for k in schemas.bundle()["$defs"]["manifest"]["properties"] if k in m}
         schemas.validate("manifest", core)
         p = self.manifest_path(scope, m["document_id"])
+        if undo.STEPS.get() is not None:
+            old = self.manifest(scope, m["document_id"])
+            undo.note("dokument", id=m["document_id"], vorher=old and {k: old.get(k) for k in undo.CARD}, nachher={k: m.get(k) for k in undo.CARD})
         safe_write_bytes(self.L.root, p.relative_to(self.L.root), dump_yaml(m).encode())
         self._catalog(scope).changed()
 
@@ -206,6 +210,17 @@ class DocumentService:
         res = self._known(scope, data, meta, own, aliases) or self._new(scope, data, meta, own, title, aliases, replaces)
         self._cleanup_quarantine(qdir, qref)
         return res
+
+    def adjust(self, scope: str, m: dict, fields: dict) -> None:
+        """Angaben auf der Karteikarte ändern (None = weg), Suche und Tabellen richten sich danach."""
+        for k, v in fields.items():
+            m[k] = v
+            if v is None and k == "hidden":
+                m.pop(k)
+        self._write_manifest(scope, m)
+        gone = bool(m.get("superseded_by"))
+        self.app.search(scope).set_document_status(m["document_id"], "superseded" if gone or m.get("hidden") else "active")
+        self.app.tables.set_document_status(scope, m["document_id"], "superseded" if gone else "active")
 
     def _known(self, scope: str, data: bytes, meta: dict, own: bool, aliases: list[str] | None) -> IngestResult | None:
         """Derselbe Inhalt ist schon da: Herkunft dazuschreiben statt noch einmal anlegen."""
@@ -284,7 +299,7 @@ class DocumentService:
         if prev:
             m["supersedes"], prev["superseded_by"] = prev["document_id"], doc_id
             self._write_manifest(scope, prev)
-            self.app.tables.retire_document(scope, prev["document_id"])
+            self.app.tables.set_document_status(scope, prev["document_id"], "superseded")
             m["aliases"] = sorted({*m["aliases"], *(prev.get("aliases") or [])})
         self._write_manifest(scope, m)
         if prev:

@@ -267,8 +267,9 @@ class Run:
         if isinstance(data, dict):
             if "fehler" in data:
                 raise ProgramError(f"stan.{name}: {data['fehler']}")
-            if data.get("status") == "erledigt" and set(data) <= {"status", "ergebnis", "hinweis"}:
-                return data.get("ergebnis")
+            if data.get("status") == "erledigt" and set(data) <= {"status", "ergebnis", "hinweis", "nr"}:
+                res = data.get("ergebnis")
+                return {"nr": data["nr"], **res} if "nr" in data and isinstance(res, dict) else res
         return data
 
     def _believe(self, name: str, args: dict, text: str) -> None:

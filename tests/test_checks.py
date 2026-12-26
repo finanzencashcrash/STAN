@@ -1,6 +1,6 @@
 """Prüfaufgaben: anlegen im Chat, Zeitplan, selbstständige Ausführung, Meldung nur bei Bedarf, Grenzen."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -118,3 +118,29 @@ def test_yes_to_offer_switches_to_check_tools(app):
                      {"action": "answer", "text": "Angelegt."}]
     app.agent.handle(c, "ja")
     assert [x["title"] for x in app.checks.list()] == ["Belege"]
+
+
+# ---------------- Einmal zu einer festen Zeit ----------------
+def test_an_order_for_later_runs_once_as_a_normal_job(tmp_path):
+    from stan import evaluate
+    from conftest import FakeLLM
+    e = evaluate.Env(tmp_path, llm=FakeLLM())
+    now = datetime.now(BERLIN)
+    c = e.app.checks.create({"title": "Zugpreise", "instruction": "Such die Zugpreise nach Kiel heraus.", "kind": "once", "date": f"{now + timedelta(days=1):%Y-%m-%d}", "time": "18:00"}, e.conv().conv_id)
+    assert "einmal am" in e.app.checks.line(c) and e.app.checks.enqueue_due() == 0
+    with e.app.db.tx() as t:
+        t.execute("UPDATE checks SET next_ts=1")  # der Zeitpunkt ist da, auch wenn der PC bis eben aus war
+    assert e.app.checks.enqueue_due() == 1 and e.app.checks.enqueue_due() == 0 and e.app.checks.list() == []
+    jobs = [t for t in e.app.ledger.list() if t.kind == "job"]
+    assert len(jobs) == 1 and "Zugpreise nach Kiel" in jobs[0].payload["goal"] and jobs[0].payload["foreign"] and jobs[0].payload["conv_id"] == e.conv().conv_id
+
+
+def test_once_without_a_day_is_the_next_time_and_never_in_the_past():
+    now = datetime.now(BERLIN)
+    s = C.schedule_of({"kind": "once", "time": "00:00"})
+    assert C.next_run(s, now) > now and s["date"] == f"{now + timedelta(days=1):%Y-%m-%d}"
+    with pytest.raises(C.CheckError, match="vorbei"):
+        C.next_run(C.schedule_of({"kind": "once", "date": "2020-01-01"}), now)
+    with pytest.raises(C.CheckError, match="gibt es nicht"):
+        C.next_run(C.schedule_of({"kind": "once", "date": "2027-02-30"}), now)
+    assert "date" not in C.schedule_of({"kind": "daily"}, s)

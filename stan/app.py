@@ -52,6 +52,7 @@ class App:
         from .memory.store import MemoryStore
         self.memory = MemoryStore(self.layout)
 
+        from .ops import undo as undo_ops
         from .memory import ops as memory_ops
         from .documents import ops as doc_ops
         from .tables import ops as table_ops
@@ -64,7 +65,7 @@ class App:
         from .connectors import surf as surf_ops
         from .learning import ops as learning_ops
         from .services import skills as skill_ops
-        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, own_ops, connector_ops, pc_ops, extension_ops, surf_ops, learning_ops, skill_ops):
+        for mod in (undo_ops, memory_ops, doc_ops, table_ops, channel_ops, service_ops, own_ops, connector_ops, pc_ops, extension_ops, surf_ops, learning_ops, skill_ops):
             mod.register(self.executor)
 
         self.outbox.handlers["index_knowledge"] = lambda scope, ref, rev: self.search(scope).index_knowledge(ref)
@@ -91,6 +92,11 @@ class App:
     def documents(self):
         from .documents.pipeline import DocumentService
         return DocumentService(self)
+
+    @cached_property
+    def undo(self):
+        from .ops.undo import Undo
+        return Undo(self)
 
     @cached_property
     def pc(self):

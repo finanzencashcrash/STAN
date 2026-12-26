@@ -180,6 +180,7 @@ Im Chat (WhatsApp, Web, CLI):
 | `/lernen`, `/lernen D3`, „frag mich ab“ | Lernabfrage starten. „weiß nicht“ zeigt die Lösung, „doch richtig“ korrigiert die Bewertung, „Karte falsch“ meldet eine Karte, „fertig“ beendet |
 | `/karten` | Lernstand je Stapel |
 | `/wetter`, `/news` | Wetter, gesammelte Meldungen |
+| `/zurück`, `/zurück 12` | die letzten Änderungen mit Nummer, diese Änderung zurückdrehen (mehrere: `/zurück 12 13`) |
 | `/erinnerungen` | geplante Erinnerungen (R1, R2 …). „Erinnere mich morgen um 9 an …“, „jeden Montag um 8 …“, „lösche R2“ |
 | `/woche` | Wochenplan: Termine, Fristen, Erinnerungen, Mails mit Antwortbedarf, fällige Karten, drei Prioritäten |
 | `/recherche THEMA`, „recherchier …“ | Hintergrundrecherche mit Bericht als Dokument |
@@ -235,6 +236,8 @@ stan erweiterung
 ## Gmail und Kalender
 
 Einrichtung Schritt für Schritt: [GOOGLE.md](GOOGLE.md).
+
+Trägt STAN einen Termin ein oder verschiebt ihn, sieht er, was zur selben Zeit schon im Kalender steht. „Auf welche meiner Mails hat niemand geantwortet?“ geht auch, und im Wochenplan stehen sie von selbst.
 
 ## Lernkurse (lernkurs)
 
@@ -454,7 +457,7 @@ Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, M
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
 
-Zum Vergleichen von Fassungen gibt es drei Messungen, die kein Modell brauchen: `python bench/tempo.py` (ein Tag mit STAN, gerechnet mit den Geschwindigkeiten dieses PCs),
+Zum Vergleichen von Fassungen gibt es Messungen, die kein Modell brauchen, vor allem: `python bench/tempo.py` (ein Tag mit STAN, gerechnet mit den Geschwindigkeiten dieses PCs),
 `python bench/programm.py` (nur STANs eigener Code) und `python bench/stoerung.py` (Störungen aller Art: Kommt jede Nachricht genau einmal an?). Mit `--tree ORDNER` messen sie eine andere Fassung.
 
 ## Skills: eigene Abläufe
@@ -516,6 +519,20 @@ für Arbeitgeber und Partner mit Vertrag. LinkedIn verbietet Bots in den Nutzung
 gesperrt werden. STAN lädt dort deshalb nichts hoch. Sinnvoll ist ein zusätzlicher Skill-Schritt
 „Bewerbungspaket“: Kurzprofil, Antworten auf typische Screening-Fragen und Anschreiben zum Einfügen.
 
+## Programme für viele Dinge auf einmal (programm)
+
+Einzeln nachsehen heißt: Das Modell liest jedes Ergebnis und schreibt jeden nächsten Aufruf. Bei 300 Mails sind das 300 Runden. Für so etwas schreibt STAN ein kurzes Programm, das seine Werkzeuge selbst
+in einer Schleife aufruft (`stan/agent/program.py`). „Wie viel habe ich dieses Jahr laut Mails bei Amazon ausgegeben?“, „Welche meiner 200 Dokumente nennen eine Kündigungsfrist?“
+
+- Gezählt und gerechnet wird genau, nicht geschätzt. Wo ein Urteil nötig ist („Ist das eine Rechnung?“), fragt das Programm je Eintrag das Modell.
+- Es hat kein Netz, sieht deine Dateien nur lesend und keine Zugangsdaten. Alles, was etwas bewirkt, geht durch dieselben Prüfungen und Freigaben wie sonst.
+- „Behalte das als Werkzeug“ speichert es als Skill. Danach läuft es auf Zuruf oder als Prüfaufgabe.
+
+## Gründlich überlegen (nachdenken)
+
+Normal antwortet STAN sofort. Bei schwierigen Fragen (abwägen, planen, knifflige Logik) nimmt er sich vorher ein bis zwei Minuten zum Nachdenken, wenn das Modell es für nötig hält oder du es sagst
+(„überleg dir das gründlich“).
+
 ## Ausführen statt Ankündigen
 
 Kleine lokale Modelle antworten gern mit „Ich lege das jetzt an …“, ohne etwas zu tun. Das Modell gibt deshalb zu jeder Antwort an, wie es steht, und der Code
@@ -549,7 +566,7 @@ und `pc_write` (Dateien anlegen, ändern, Dokumente aus dem Chat in einen Ordner
 - **Nach fremdem Text und im Hintergrund** arbeitet er ebenfalls ohne Rückfrage, aber in einem Arbeitsbereich: Schreiben geht nur in deinen sichtbaren
   Ordnern (Dokumente, Downloads, Projekte …), ohne Netz. So kann eine präparierte Mail oder Webseite nichts installieren und nichts verschicken. Dateien in
   diesen Ordnern kann er dabei ändern oder löschen; dagegen hilft das Backup. Fehlt bubblewrap, fragt er in diesem Fall.
-- `pc_write` legt die alte Fassung in `~/stan-data/pc-sicherung/`. „Mach das rückgängig“ holt sie zurück.
+- `pc_write` legt die alte Fassung in `~/stan-data/pc-sicherung/`. „Mach das rückgängig“ dreht die Änderung zurück.
 - Seine eigenen Einstellungen (`~/.config/stan/stan.yaml`) kann er lesen und auf Wunsch ändern. Eine Fassung, mit der er nicht mehr startet, schreibt er nicht.
 - **Unsichtbar bleiben** SSH- und andere Schlüssel, Passwortspeicher, Browser-Profile und STANs eigene Daten und Zugänge. Weitere Ordner: `pc.private`.
 - **Nicht möglich** sind Befehle mit `sudo`: Dafür bräuchte er dein Passwort.
@@ -588,7 +605,7 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
 
 - **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und alles von ganzen Absendern auf einmal wegräumen (das können hunderte Mails sein). Aus dem Hintergrund verschickt STAN nie etwas von allein.
 - **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe, Dokumente, Tabellen,
-  Projekte, Kontakte, Mails markieren oder in den Papierkorb legen. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich zurücknehmen.
+  Projekte, Kontakte, Mails markieren oder in den Papierkorb legen. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich [zurückdrehen](#zurückdrehen-rueckgaengig).
 - **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
   vergessen, Anleitungen speichern oder löschen, Entwürfe und Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
   Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
@@ -765,10 +782,13 @@ nur auf deinen ausdrücklichen Wunsch ein.
 
 ## Prüfaufgaben (STAN arbeitet selbstständig)
 
-Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
+**Einmal zu einer festen Zeit:** „Such mir heute um 18 Uhr die Zugpreise heraus“ oder „Fass mir am 3. Januar die Mails der Feiertage zusammen“. Zur Uhrzeit beginnt ein normaler Auftrag, das Ergebnis kommt von selbst.
+War der PC da aus, beginnt er beim nächsten Start.
+
+**Immer wieder:** Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
 Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
 Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, jedes N-te Mal (alle 3 Tage, alle 6 Monate), Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
-einen Skill starten. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
+einen Skill oder ein behaltenes Programm starten. Ein Programm läuft ganz ohne Modell, also in Sekunden; gibt es nichts aus, bleibt STAN still. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
 
 Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach
 in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich immer“ geht auch). Ein Lauf kann eine
@@ -811,6 +831,17 @@ selbst neu. Erst wenn das nichts hilft, steht es einmal im Briefing, mit Namen u
 verfällt es.
 Du kannst jederzeit in eigenen Worten fragen, was läuft oder hängt, und es nachholen oder verwerfen lassen, auch einzeln.
 
+## Zurückdrehen (rueckgaengig)
+
+„Mach das rückgängig“, „hol die gelöschten Mails zurück“, „der Termin soll wieder am Montag sein“: Jede Änderung hat eine Nummer und einen gemerkten Stand von vorher (`stan/ops/undo.py`).
+
+- **Geht für alles, was STAN selbst ändert:** Termine, Mails (Papierkorb, gelesen, Markierung), Entwürfe, Dokumente, Tabellen, Dateien über `pc_write`, Erinnerungen, Merkliste, Aufgaben, Projekte,
+  Kontakte, Skills, Prüfaufgaben, Lernkarten und Kurse. Ein Test führt jede dieser Aktionen aus, dreht sie zurück und vergleicht. Kommt eine neue dazu, muss sie zurückdrehbar sein oder begründen, warum nicht.
+- **Geht nicht:** was dein Haus verlassen hat (gesendete Mails und Nachrichten, abgeschickte Formulare, Änderungen bei fremden Diensten) und was ein Befehl mit `pc_shell` getan hat. Dagegen hilft das Backup.
+- Was danach noch dazukam, bleibt: Zurückgedreht wird nur diese eine Änderung. Hat inzwischen jemand genau dieselbe Stelle geändert, sagt STAN das, statt sie zu überschreiben.
+- „Doch nicht“ geht auch: Das Zurückdrehen ist selbst eine Änderung mit Nummer.
+- `/zurück` zeigt die letzten Änderungen und geht auch ohne Modell. Aufgehoben werden 60 Tage oder 2000 Änderungen.
+
 ## Lange Mails, Dokumente und Seiten
 
 Was nicht auf einmal in den Arbeitsspeicher des Modells passt, teilt STAN in Teile und liest bei Bedarf weiter. Jedes gekürzte
@@ -851,6 +882,7 @@ Einmal am Tag (ab 16 Uhr) sieht STAN ungefragt in Kalender, Mails, Aufgaben und 
 letzten Gespräch und sucht nach etwas, das dir sonst entgeht: ein Konflikt, eine Zusage, die liegen blieb, etwas, das vor
 einem Termin noch fehlt. Ein zweiter, strenger Blick entscheidet, ob es eine Nachricht wert ist. Meist kommt keine.
 
+- Er sieht auch Mails von dir, auf die niemand geantwortet hat.
 - Der Lauf liest nur. Er sendet, löscht und ändert nichts, nutzt kein Web und bietet höchstens etwas an („ja“ genügt dann).
 - Jeder Hinweis braucht mindestens zwei Zitate aus Kalender, Mails oder Gespräch. Der Code prüft, dass es sie wirklich gibt.
   Was STAN selbst einmal gesagt hat, zählt nicht als Beleg. Kairos-Daten bleiben außen vor.

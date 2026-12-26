@@ -76,7 +76,7 @@ SLASH = {
     "senden": ("send_message", {"to": "491700000009", "text": "x"}), "lernen": ("quiz_start", {}), "karten": ("make_cards", {"document_id": "D1"}), "mails": ("mail_search", None),
     "termine": ("calendar_list", None), "wetter": ("weather", None), "news": ("news", None), "erinnerungen": ("list_reminders", {}), "woche": ("selbstkontrolle", {"was": "woche"}),
     "recherche": ("research", None), "skill": ("skill_run", None), "skills": ("skill_list", {}), "check": ("check_run", None), "checks": ("check_list", {}),
-    "update": ("selbstkontrolle", {"was": "update"}), "bericht": ("selbstkontrolle", {"was": "bericht"}),
+    "zurueck": ("rueckgaengig", {}), "update": ("selbstkontrolle", {"was": "update"}), "bericht": ("selbstkontrolle", {"was": "bericht"}),
     "kairos": ("kairos_read", {"was": "warten"}), "eingang": ("kairos_capture", {"text": "Rückruf"}), "plan": ("lebensplan", {"was": "zeigen"}),
 }
 CLI = {

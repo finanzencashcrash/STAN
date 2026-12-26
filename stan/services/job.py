@@ -36,10 +36,10 @@ def new_state(goal: str, *, talk: str = "", private: bool = False, foreign: bool
             "started": time.time(), **more}
 
 
-def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "") -> str:
-    """Auftrag anlegen. Das Gespräch davor kommt mit: „mach das“ ist ohne es nicht zu verstehen.
+def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "", later: bool = False) -> str:
+    """Auftrag anlegen. Das Gespräch davor kommt mit: „mach das“ ist ohne es nicht zu verstehen. later: früher bestellt, da geht es inzwischen um anderes.
     words, proof: was der Owner wörtlich geschrieben hat und was bis dahin gelesen wurde. Nur daraus stammen Empfänger."""
-    talk = [f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 900)}" for h in app.sessions.history(conv.conv_id, limit=8)] if conv else []
+    talk = [f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 900)}" for h in app.sessions.history(conv.conv_id, limit=8)] if conv and not later else []
     urls = set()
     for k in kept:  # Links aus dem Gespräch davor sind bekannt, nicht ausgedacht
         if r := app.db.one("SELECT text FROM tool_results WHERE id=? AND scope='owner'", (int(k[1:]),)):

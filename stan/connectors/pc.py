@@ -26,6 +26,7 @@ import time
 from functools import cached_property
 from pathlib import Path
 
+from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, LEVEL
 from ..util import iso, sha256_bytes
@@ -220,6 +221,7 @@ class PC:
 
     def write(self, p: Path, text: str | bytes) -> str | None:
         """Schreiben mit Sicherung der alten Fassung. Gibt den Ort der Sicherung zurück."""
+        undo.file(p)
         saved = None
         if p.exists():
             old = self.bytes(p)

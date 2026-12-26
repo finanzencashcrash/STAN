@@ -282,14 +282,24 @@ def _create(app, a, scope):
         raise OperationError(str(exc)) from exc
     # nicht doppelt anlegen: gleicher Titel zur gleichen Zeit ist schon da
     t = build_times(a["date"], a.get("start"), a.get("end"), a.get("duration_min"))
-    for ev in _call(app.google.events, t["_from"], t["_to"]):
+    there = _call(app.google.events, t["_from"], t["_to"])
+    for ev in there:
         if ev["title"].strip().lower() == a["title"].strip().lower() and datetime.fromisoformat(ev["start"]) == t["_from"]:
             return OpResult({"termin": ev["handle"], "wann": ev["when"], "titel": ev["title"], "hinweis": "stand schon im Kalender"},
                             target_ref=f"gcal:{ev['handle']}")
     info = _call(app.google.event_create, body)
     return OpResult({"termin": info["handle"], "wann": info["when"],
-                     "titel": info["title"], **({"wiederholung": repeat_de(a["repeat"], a.get("alle"), a.get("repeat_until"))} if a.get("repeat") else {})},
+                     "titel": info["title"], **_beside(there, t, info), **({"wiederholung": repeat_de(a["repeat"], a.get("alle"), a.get("repeat_until"))} if a.get("repeat") else {})},
                     target_ref=f"gcal:{info['handle']}")
+
+
+def _beside(events: list[dict], t: dict, mine: dict) -> dict:
+    """Was zur selben Zeit schon im Kalender steht. Ganztägiges (Urlaub, Geburtstag) steht einem Termin nicht im Weg."""
+    if t["_all_day"]:
+        return {}
+    other = [f"{e['title']} ({e['when']})" for e in events if not e["all_day"] and e["handle"] != mine["handle"]
+             and datetime.fromisoformat(e["start"]) < t["_to"] and datetime.fromisoformat(e["end"]) > t["_from"]]
+    return {"gleichzeitig": other} if other else {}
 
 
 TIMES = ("date", "start", "end", "duration_min")
@@ -376,7 +386,7 @@ def _update(app, a, scope):
         body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": a["reminder_min"]}]}
     if times:
         try:
-            b, _ = _event_body({"title": cur["title"], **times})
+            b, when = _event_body({"title": cur["title"], **times})
         except ValueError as exc:
             raise OperationError(str(exc)) from exc
         # das jeweils andere Feld ausdrücklich leeren, sonst lehnt Google den Wechsel ganztägig <-> mit Uhrzeit ab
@@ -384,7 +394,8 @@ def _update(app, a, scope):
     if not body:
         raise OperationError("Keine Änderung angegeben")
     info = _call(app.google.event_patch, cur["handle"], body)
-    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"]}, target_ref=f"gcal:{a['event']}")
+    beside = _beside(_call(app.google.events, when["_from"], when["_to"]), when, info) if times else {}
+    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"], **beside}, target_ref=f"gcal:{a['event']}")
 
 
 def _delete_describe(app, a, scope):

@@ -503,8 +503,11 @@ def test_reminders_from_before_keep_the_31st(e):
     from stan.services.reminders import Reminders
     from stan.util import BERLIN
     e.app.reminders.create("owner", "Miete", datetime(2027, 1, 31, 9, tzinfo=BERLIN), "monthly")
-    with e.app.db.tx() as c:
-        c.execute("ALTER TABLE reminders DROP COLUMN day")
+    import sqlite3
+    old = sqlite3.connect(e.app.layout.ops_db)  # so sah die Tabelle früher aus
+    old.execute("ALTER TABLE reminders DROP COLUMN day")
+    old.commit()
+    old.close()
     r = Reminders(e.app)
     r.due(datetime(2027, 2, 1, tzinfo=BERLIN))
     r.due(datetime(2027, 3, 1, tzinfo=BERLIN))

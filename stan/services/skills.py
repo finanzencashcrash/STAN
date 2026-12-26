@@ -22,6 +22,7 @@ from pathlib import Path
 import jsonschema
 
 from ..schemas import fits
+from ..ops import undo
 from ..ops.trust import OWN, below
 from ..util import atomic_write_text, iso
 
@@ -42,6 +43,7 @@ NOT_A_STEP = {
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
                      "keep_working", "work_list", "background_tasks", "selbstkontrolle", "research", "quiz_start", "lernkurs", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
     "browser": "braucht mehrere Handgriffe hintereinander, je nachdem, was die Seite zeigt: gehört in einen Auftrag",
+    "rueckgaengig": "was zurück soll, sagt der Owner im Gespräch",
     "nachdenken": "gehört in ein Gespräch oder einen Auftrag, dort liegt das Ganze vor",
     **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter")}
 REF_RE = r"^(eingabe|schritt[1-9]\d?|D\d{1,6})$"
@@ -176,6 +178,7 @@ class SkillStore:
         if not old:
             raise SkillError(f"Skill {name} gibt es nicht")
         self.hist.mkdir(parents=True, exist_ok=True)
+        undo.file(self._path(name))
         self._path(name).replace(self.hist / f"{name}-v{old.get('version', 1)}-gelöscht.json")
         return old
 
@@ -218,6 +221,7 @@ class SkillStore:
         skill["version"] = (old or {}).get("version", 0) + 1
         skill["updated_at"] = iso()
         skill["created_at"] = (old or {}).get("created_at", skill["updated_at"])
+        undo.file(self._path(skill["name"]))
         atomic_write_text(self._path(skill["name"]), json.dumps(skill, ensure_ascii=False, indent=2))
         return skill
 

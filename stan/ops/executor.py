@@ -19,6 +19,7 @@ import jsonschema
 
 from ..schemas import fits
 from ..util import iso, new_id, payload_hash, reason
+from . import undo
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
 from .ledger import Lease, LeaseLost
@@ -71,6 +72,7 @@ class ExecResult:
     message: str = ""
     approval: Approval | None = None
     execution_id: str | None = None
+    undo: int | None = None  # Nummer, unter der sich das zurückdrehen lässt (ops/undo.py)
 
     @property
     def ok(self) -> bool:
@@ -171,8 +173,10 @@ class Executor:
         except AuditError as exc:
             x.state("failed", f"audit: {exc}")
             return ExecResult("blocked", message="Audit nicht möglich – Aktion blockiert")
+        kept = app.undo
         try:
-            res = op.run(app, args, scope)
+            with undo.paused() if name in undo.NEVER else undo.recording() as steps:
+                res = op.run(app, args, scope)
         except OperationError as exc:
             return x.ended("failed", exc, str(exc))
         except ExternalUncertain as exc:
@@ -188,10 +192,11 @@ class Executor:
         except Exception as exc:
             return x.ended("outcome_unknown" if op.external else "failed", exc, reason(exc), f"{type(exc).__name__}: {exc}")
         x.state("committed", None, res.after_hash, res.data)
+        nr = kept.keep(x.id, name, args, scope, res.data, steps) if steps else None
         self._overtaken(op, args, scope)
         if not x.audit("committed", res.after_hash, target=res.target_ref):
             return ExecResult("outcome_unknown", data=res.data, execution_id=x.id, message="ausgeführt, aber Audit fehlgeschlagen – Incident")
-        return ExecResult("done", data=res.data, execution_id=x.id)
+        return ExecResult("done", data=res.data, execution_id=x.id, undo=nr)
 
     def _refused(self, op: Operation | None, name: str, args: dict, scope: str, role: str) -> str:
         """Grund, warum das hier gar nicht geht, oder leer."""

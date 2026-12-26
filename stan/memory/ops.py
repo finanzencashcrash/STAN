@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 
 from .. import schemas
+from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
@@ -22,8 +23,14 @@ def _rel(app, path):
 
 def _write(app, path, text: str, exclusive: bool = False) -> str:
     data = text.encode("utf-8")
+    undo.file(path)
     safe_write_bytes(app.layout.root, _rel(app, path), data, exclusive=exclusive)
     return sha256_bytes(data)
+
+
+def _remove(path) -> None:
+    undo.file(path)
+    path.unlink()
 
 
 def not_owner(app, args, scope, role):
@@ -120,7 +127,7 @@ def _record_remove(app, args, scope):
         if not path.exists():
             raise OperationError("Diesen Eintrag gibt es nicht")
         old = _archive(app, path)
-        path.unlink()
+        _remove(path)
     return OpResult({"entfernt": args["id"]}, target_ref=str(_rel(app, old)))
 
 
@@ -317,7 +324,7 @@ def _project_write(app, args, scope):
         if not p.exists():
             raise OperationError("Projekt nicht gefunden")
         old = _archive(app, p)
-        p.unlink()
+        _remove(p)
         return OpResult({"ok": True, "archiviert": args["project_id"]}, target_ref=str(_rel(app, old)))
     if p.exists() and p.read_text(encoding="utf-8").strip() not in ("", args["content"].strip()):  # die alte Fassung bleibt im Archiv
         _archive(app, p)
@@ -354,7 +361,7 @@ def _contact_upsert(app, args, scope):
         if not doc:
             raise OperationError("Diesen Kontakt gibt es nicht")
         old = _archive(app, p)
-        p.unlink()
+        _remove(p)
         return OpResult({"entfernt": doc.get("name") or args["contact_id"]}, target_ref=str(_rel(app, old)))
     doc.update(args["data"])
     doc = {k: v for k, v in doc.items() if v != ""}

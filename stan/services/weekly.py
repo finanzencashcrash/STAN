@@ -49,6 +49,8 @@ def week_sections(app, days: int = 7) -> list[tuple[str, list[str]]]:
             if d.get("antwort_noetig") and app.google.waiting_for_reply(r["handle"]):
                 need.append(f"{r['handle']} {d.get('from', '')[:40]}: {d.get('subject', '')[:70]}")
         out.append(("Mails mit Antwortbedarf", need))
+        if app.google.connected():
+            out.append(("Noch ohne Antwort auf deine Mail", [f"{m['handle']} {m['to'][:40]}: {m['subject'][:70]}" for m in app.google.unanswered(days=21, limit=6)]))
     except Exception:
         pass
     try:

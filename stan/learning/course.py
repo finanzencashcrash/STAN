@@ -122,7 +122,7 @@ class Courses:
 
     def _meta(self, key: str, value: str) -> None:
         with self.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+            c.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     # ---------------- Kurse ----------------
     def list(self, scope: str = "owner", status: str | None = None) -> list[dict]:

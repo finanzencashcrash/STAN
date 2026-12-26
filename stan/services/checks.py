@@ -35,7 +35,7 @@ SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS checks (
   next_ts INTEGER NOT NULL, last_ts INTEGER, last_result TEXT, last_hash TEXT, fails INTEGER NOT NULL DEFAULT 0,
   runs INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"""
 
-KINDS = ["daily", "weekdays", "weekly", "biweekly", "monthly", "interval"]
+KINDS = ["once", "daily", "weekdays", "weekly", "biweekly", "monthly", "interval"]
 WD = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 MIN_INTERVAL = 30
 
@@ -43,6 +43,7 @@ PROPS = {
     "title": {"type": "string", "minLength": 3, "maxLength": 80},
     "instruction": {"type": "string", "minLength": 10, "maxLength": 3000},
     "kind": {"enum": KINDS},
+    "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
     "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
     "weekday": {"enum": WD},
     "tage": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"enum": WD}},
@@ -60,7 +61,7 @@ class CheckError(ValueError):
 
 def schedule_of(a: dict, base: dict | None = None) -> dict:
     s = dict(base or {})
-    new = {k: a[k] for k in ("kind", "time", "weekday", "tage", "day", "alle", "every_minutes") if a.get(k) not in (None, "", [])}
+    new = {k: a[k] for k in ("kind", "date", "time", "weekday", "tage", "day", "alle", "every_minutes") if a.get(k) not in (None, "", [])}
     if new.get("kind", s.get("kind")) != s.get("kind"):
         s.pop("alle", None)  # „jeden Monat“ nach „alle 3 Tage“ heißt nicht alle 3 Monate
     if any(k in new and new[k] != s.get(k) for k in ("kind", "alle", "day")):
@@ -69,13 +70,18 @@ def schedule_of(a: dict, base: dict | None = None) -> dict:
     if a.get("weekday") and not a.get("tage"):
         s.pop("tage", None)  # ein neuer einzelner Tag löst die alte Auswahl ab
     if s.get("kind") not in KINDS:
-        raise CheckError("Zeitplan fehlt: täglich, werktags, wöchentlich, monatlich oder Intervall")
+        raise CheckError("Zeitplan fehlt: einmal, täglich, werktags, wöchentlich, monatlich oder Intervall")
     if s["kind"] == "interval":
         if not s.get("every_minutes"):
             raise CheckError("Beim Intervall fehlt every_minutes (mindestens 30)")
         s["every_minutes"] = max(MIN_INTERVAL, int(s["every_minutes"]))
     else:
         s.setdefault("time", "09:00")
+    if s["kind"] == "once":
+        now = datetime.now(BERLIN)
+        s.setdefault("date", (now + timedelta(days=s["time"] <= f"{now:%H:%M}")).date().isoformat())  # ohne Tag: das nächste Mal, dass es so spät ist
+    else:
+        s.pop("date", None)
     if s["kind"] in ("weekly", "biweekly"):
         s["tage"] = sorted(set(s.get("tage") or [s.get("weekday") or "Mo"]), key=WD.index)
     if s["kind"] == "monthly":
@@ -110,6 +116,14 @@ def next_run(s: dict, after: datetime) -> datetime:
             t = (t + timedelta(days=1 if t.hour >= 22 else 0)).replace(hour=7, minute=0)
         return t.replace(second=0, microsecond=0)
     h, m = map(int, s["time"].split(":"))
+    if s["kind"] == "once":
+        try:
+            t = datetime.fromisoformat(s["date"]).replace(hour=h, minute=m, tzinfo=BERLIN)
+        except ValueError:
+            raise CheckError(f"Den Tag {s['date']} gibt es nicht") from None
+        if t <= after:
+            raise CheckError(f"{t:%d.%m.%Y %H:%M} ist schon vorbei")
+        return t
     for offset in range(0, 63 * _step(s)):
         d = (after + timedelta(days=offset)).replace(hour=h, minute=m, second=0, microsecond=0)
         if d <= after:
@@ -131,6 +145,8 @@ def describe(s: dict) -> str:
     if k == "interval":
         m = s["every_minutes"]
         return f"alle {m // 60} h" if m % 60 == 0 else f"alle {m} min"
+    if k == "once":
+        return f"einmal am {s['date'][8:]}.{s['date'][5:7]}. um {s['time']}"
     days = " und ".join(s.get("tage") or [str(s.get("weekday"))])
     n = _step(s)
     if n > 1 and k != "biweekly" or n > 2:
@@ -156,7 +172,7 @@ class Checks:
         return d
 
     def list(self) -> list[dict]:
-        return [self._row(r) for r in self.app.db.query("SELECT * FROM checks WHERE status!='deleted' ORDER BY id")]
+        return [self._row(r) for r in self.app.db.query("SELECT * FROM checks WHERE status NOT IN ('deleted','done') ORDER BY id")]
 
     def get(self, cid: int) -> dict | None:
         r = self.app.db.one("SELECT * FROM checks WHERE id=? AND status!='deleted'", (cid,))
@@ -206,6 +222,8 @@ class Checks:
         return self.get(cid)
 
     def line(self, c: dict) -> str:
+        if c["schedule"]["kind"] == "once" and c["status"] == "active":
+            return f"#{c['id']} {c['title']} – {describe(c['schedule'])}"
         state = "pausiert" if c["status"] == "paused" else "nächster Lauf " + datetime.fromtimestamp(
             c["next_ts"], BERLIN).strftime("%d.%m. %H:%M")
         return f"#{c['id']} {c['title']} – {describe(c['schedule'])}, {state}"
@@ -217,12 +235,26 @@ class Checks:
         for c in self.list():
             if c["status"] != "active" or c["next_ts"] > now.timestamp():
                 continue
+            n += 1
+            if c["schedule"]["kind"] == "once":
+                self._once(c)
+                continue
             self.app.ledger.add("check_run", {"check_id": c["id"]}, priority=5, max_attempts=1,
                                 dedupe_key=f"check:{c['id']}:{c['next_ts']}")
             with self.app.db.tx() as t:  # verpasste Läufe (PC aus) werden zu einem zusammengefasst
                 t.execute("UPDATE checks SET next_ts=? WHERE id=?", (int(next_run(c["schedule"], now).timestamp()), c["id"]))
-            n += 1
         return n
+
+    def _once(self, c: dict) -> None:
+        """Für einen festen Zeitpunkt bestellt: ein ganz normaler Auftrag, der jetzt anfängt. War der PC da gerade aus, fängt er beim nächsten Start an."""
+        from .job import start
+        with self.app.db.tx() as t:  # erst abhaken, sonst liefe er nach einem Absturz ein zweites Mal
+            t.execute("UPDATE checks SET status='done' WHERE id=?", (c["id"],))
+        if c["skill"]:
+            self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True}, priority=4, max_attempts=1)
+        else:
+            start(self.app, c["instruction"], c["conv_id"] and self.app.sessions.get(c["conv_id"]), later=True,
+                  notes=f"Am {c['created_at'][8:10]}.{c['created_at'][5:7]}. für jetzt bestellt ({describe(c['schedule'])}).")
 
     def run_now(self, cid: int) -> None:
         if not self.get(cid):
@@ -275,7 +307,7 @@ Regeln:
 
 
 SUGGEST = {"type": "object", "additionalProperties": False, "required": ["title", "instruction", "kind"],
-           "properties": {k: PROPS[k] for k in ("title", "instruction", "kind", "time", "weekday", "every_minutes")}}
+           "properties": {**{k: PROPS[k] for k in ("title", "instruction", "time", "weekday", "every_minutes")}, "kind": {"enum": [k for k in KINDS if k != "once"]}}}
 QUOTED = {"type": "object", "additionalProperties": False, "required": ["action", "belege", "relevant", "text"], "properties": {  # erst die Fundstellen, dann der Schluss
     "action": {"const": "report"}, "belege": {"type": "array", "maxItems": 3, "items": {
         "type": "object", "additionalProperties": False, "required": ["quelle", "zitat"], "properties": {

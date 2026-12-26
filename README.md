@@ -63,7 +63,7 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 ## Was drin ist
 
 - **Kanäle:** WhatsApp (Baileys-Sidecar, QR-Code in der Web-UI; läuft auch auf deiner eigenen Nummer über den Self-Chat „Nachricht an dich selbst“, STAN antwortet mit „STAN: “), lokale Web-UI (Chat mit Streaming, Dokumente, Freigaben, Status, WhatsApp), CLI.
-- **Dokumente:** PDF (inkl. Tabellen, OCR-Fallback), DOCX, PPTX, XLSX (Werte und Formeln), CSV, HTML/Markdown/Text, Bilder (OCR), Audio (faster-whisper). Ablauf: Quarantäne → SHA-256 → unverändertes Original im Archiv → Manifest → Segmente mit Fundstellen (`page:3`, `sheet:Noten!A1:D9`) → Suchindex → Knowledge.
+- **Dokumente:** PDF (inkl. Tabellen, OCR-Fallback), DOCX, PPTX, XLSX (Werte und Formeln), CSV, HTML/Markdown/Text, Bilder (OCR), Audio (faster-whisper), alte und freie Office-Formate (DOC, XLS, PPT, ODT, ODS, ODP, RTF), Mail (EML), Kalender (ICS), Kontakte (VCF), E-Books (EPUB) und Archive (ZIP, TAR, GZ). Aus beschädigten Office-Dateien holt er heraus, was noch lesbar ist. Ablauf: Quarantäne → SHA-256 → unverändertes Original im Archiv → Manifest → Segmente mit Fundstellen (`page:3`, `sheet:Noten!A1:D9`) → Suchindex → Knowledge.
 - **Tabellen:** Jedes Sheet wird eine SQLite-Tabelle mit Excel-Zeilennummern. Abfragen sind read-only, auf erlaubte Tabellen beschränkt und haben ein Zeitlimit. Beim Ändern entstehen Snapshot und neue Version.
 - **Suche:** SQLite FTS5 + exakte Zahlensuche + optional Embeddings, zusammengeführt mit RRF. Jederzeit neu aufbaubar.
 - **Gedächtnis:** Identität (nur bestätigte Teile kommen in den Prompt), Ontologie, aktiver Kontext, Projekte, Ereignisse, Entscheidungen, Knowledge mit Revisionen, Kontakte.
@@ -72,6 +72,9 @@ Die Web-UI läuft auf http://127.0.0.1:8770. Im Terminal geht es mit `stan chat`
 - **Hintergrund:** Inbox-Ordner, Knowledge-Kompilierung mit Zahlenprüfung, Open-Loop-Briefing, Monatsreflexion, Änderungsradar für neue Dokumentversionen, Ressourcen-Admission (RAM/Last), Backup mit Borg und Restore-Test.
 - **Gmail + Google Kalender:** Mails lesen und selbst einordnen, Antwortentwürfe automatisch im Entwürfe-Ordner, Senden nur mit `ok CODE`. Termine lesen, an Termine erinnern, Termine aus Mails erkennen. Anlegen, Ändern und Löschen auf Zuruf, auch ganze Serien und in allen eingeblendeten Kalendern. Einrichtung: [`docs/GOOGLE.md`](docs/GOOGLE.md).
 - **Lernkurse:** Lehrbuch oder Thema (Spanisch) als Kurs mit Erklärungen, Fragen und Anwendungsfällen. STAN fragt von selbst im gewünschten Takt, mehrere Kurse abwechselnd, plant bis zur Prüfung.
+- **Rückgängig:** jede Änderung, die STAN macht, lässt sich mit einem Satz zurückdrehen, auch Wochen später und ohne spätere Änderungen zu verlieren.
+- **Programme:** Für viele Einträge auf einmal (Mails, Dokumente, Tabellen) schreibt STAN ein kurzes, abgeschottetes Programm und rechnet genau, statt zu schätzen. Behaltene Programme laufen nach Zeitplan ganz ohne Modell.
+- **Aufträge für später:** „heute um 18 Uhr“, „jeden Freitag“. STAN fängt dann von selbst an.
 - **Verwaltet sich selbst:** Briefing, Freigaben, Neustart, Backup, Suche, Einstellungen, Tempo, Update – alles, was du an STAN bedienen kannst, kann er auch. Bei dir bleiben Freigaben erteilen, STOP aufheben und Anmeldungen.
 - **Selbstkontrolle:** merkt, wenn ein Auftrag nicht vorankommt, steuert selbst um, schreibt sonst einen Fehlerbericht ohne private Inhalte. Update aus dem Chat.
 - **Bewerbungen und Verträge:** Bewerbungsstand aus Mails, Abos und feste Kosten aus Kontoauszügen, Erinnerung vor Kündigungsfristen.

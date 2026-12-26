@@ -15,6 +15,7 @@ HELP = """STAN-Befehle:
 • /docs – Dokumentliste · /alias D3 Notenübersicht – Dokument benennen
 • /freigaben – offene Freigaben · ok CODE / nein CODE – entscheiden
 • /aufgaben – Aufgaben und Merkliste · /briefing – Open-Loop-Briefing
+• /zurück – letzte Änderungen · /zurück 12 – diese zurückdrehen
 • /mails – neue Mails · /senden ENT3 – Entwurf zum Senden freigeben
 • /termine – nächste 7 Tage · /wetter · /news
 • /lernen [D3] – Abfrage starten („fertig“ beendet) · /karten – Lernstand
@@ -143,6 +144,16 @@ def week(app, conv, arg):
 def reminders(app, conv, arg):
     return "\n".join(f"• {r['id']} {r['wann']} ({r['wiederholung']}): {r['text']}" for r in app.reminders.list(conv.scope)) or \
         "Keine Erinnerungen geplant. „Erinnere mich morgen um 9 an …“"
+
+
+@command("zurueck")
+def undo(app, conv, arg):
+    nrs = [int(n) for n in re.findall(r"\d+", arg)]
+    if nrs:
+        res = app.executor.run("change.undo", {"nr": nrs}, role="owner", scope=conv.scope)
+        return "Zurückgedreht: " + "; ".join(res.data["zurückgedreht"]) + (f"\nNicht: {x}" if (x := res.data.get("nicht_zurückgedreht")) else "") if res.ok else res.message
+    last = app.undo.last(conv.scope, 12)
+    return "\n".join(f"{r['nr']} – {r['was']}" for r in last) + f"\n\nZurückdrehen: /zurück {last[0]['nr']}" if last else "Es gibt nichts zurückzudrehen."
 
 
 @command("mails")

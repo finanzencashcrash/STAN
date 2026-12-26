@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from ..ops import undo
 from ..util import atomic_write_text, clip, iso
 from .web import page_links
 
@@ -61,6 +62,22 @@ REFS_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS ext_refs_kind ON ext_refs(kind, created_at)",
 ]
 PREFIX = {"mail": "M", "draft": "ENT", "event": "K"}
+
+
+EVENT_FIELDS = ("summary", "start", "end", "location", "description", "recurrence", "reminders", "attendees", "colorId", "transparency", "visibility")
+MAX_RAW = 10_000_000
+
+
+def _fields(e: dict, keys) -> dict:
+    """Diese Felder eines Termins so, dass sie sich wieder eintragen lassen. Google verlangt, das jeweils andere Zeitfeld ausdrücklich zu leeren."""
+    return {k: {"date": None, "dateTime": None, "timeZone": None, **(e.get(k) or {})} if k in ("start", "end") else e.get(k) for k in keys}
+
+
+def _content(message: dict) -> dict:
+    """Ein Entwurf mit allem, was drinsteht."""
+    if len(message["raw"]) > MAX_RAW:
+        undo.too_big()
+    return {"raw": message["raw"], **({"threadId": t} if (t := message.get("threadId")) else {})}
 
 
 def _taken_apart(mail) -> tuple[list, list]:
@@ -375,7 +392,7 @@ class Google:
                 "reply_to": hd.get("reply-to", ""), "message_id": hd.get("message-id", ""), "references": hd.get("references", ""),
                 "bulk": bool(hd.get("list-unsubscribe") or hd.get("list-id") or hd.get("precedence", "").lower() in ("bulk", "list")
                              or re.search(r"no-?reply|newsletter|mailer-daemon|notifications?@", addr, re.I))}
-        info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"]})
+        info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"], "labels": info["labels"]})
         return info
 
     HEADERS = ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id", "Precedence", "Message-ID", "References", "Reply-To")
@@ -401,10 +418,36 @@ class Google:
             def back(i):
                 if "TRASH" in self._req("GET", f"{GMAIL}/messages/{i}", params={"format": "minimal"}).get("labelIds", []):
                     self._req("POST", f"{GMAIL}/messages/{i}/untrash")
-            self._each(back, ids)
+                    return i
+            if out := [i for i in self._each(back, ids) if i]:
+                undo.note("mail", ids=out, dazu=[], weg=["TRASH"])
             remove = [*remove, "SPAM"]
         self._req("POST", f"{GMAIL}/messages/batchModify", json={"ids": ids, "addLabelIds": add, "removeLabelIds": remove})
+        self._labelled(handles, add, remove)
         return len(ids)
+
+    def _labelled(self, handles: list[str], add: list[str], remove: list[str]) -> None:
+        """Festhalten, an welchen Mails sich welches Label wirklich geändert hat: Zurückgedreht wird nur das. Unbekannter Stand zählt als geändert."""
+        changed: dict[tuple[str, bool], list[str]] = {}
+        for h in handles:
+            mid, data = self.resolve(h, "mail")
+            have = data.get("labels")
+            for label, on in [*((x, True) for x in add), *((x, False) for x in remove if x != "SPAM" or "SPAM" in (have or []))]:
+                if have is None or (label in have) != on:
+                    changed.setdefault((label, on), []).append(mid)
+            if have is not None:
+                self.ref("mail", mid, {"labels": [*(x for x in have if x not in remove), *(x for x in add if x not in have)]})
+        for (label, on), ids in changed.items():
+            undo.note("mail", ids=ids, dazu=[label] if on else [], weg=[] if on else [label])
+
+    def relabel(self, ids: list[str], add: list[str], remove: list[str]) -> None:
+        """Label an Mails nach ihrer Kennung bei Gmail setzen und nehmen, auch INBOX und TRASH."""
+        for i in range(0, len(ids), 500):
+            self._req("POST", f"{GMAIL}/messages/batchModify", json={"ids": ids[i:i + 500], "addLabelIds": add, "removeLabelIds": remove})
+        undo.note("mail", ids=ids, dazu=add, weg=remove)
+        with self.app.db.tx() as c:  # der gemerkte Stand gilt nicht mehr
+            for i in ids:
+                c.execute("UPDATE ext_refs SET data=json_remove(data, '$.labels') WHERE kind='mail' AND ext_id=?", (i,))
 
     def label_id(self, name: str, create: bool = False) -> str:
         labels = self._req("GET", f"{GMAIL}/labels").get("labels", [])
@@ -424,6 +467,20 @@ class Google:
             return False
         at = int(mine.get("internalDate", 0))
         return at > (time.time() - days * 86400) * 1000 and not any("SENT" in m.get("labelIds", []) and int(m.get("internalDate", 0)) > at for m in thread)
+
+    def unanswered(self, query: str = "", days: int = 45, after: int = 3, limit: int = 25) -> list[dict]:
+        """Selbst Geschriebenes, auf das im selben Verlauf nichts mehr zurückkam. Eine je Verlauf, die neueste zuerst; an sich selbst und an Automaten zählt nicht."""
+        mine: dict[str, dict] = {}
+        for m in self.mail_list(f"in:sent newer_than:{days}d older_than:{after}d {query}".strip(), 60):
+            to = [x.lower() for _, x in getaddresses([m["to"], m["cc"]])]
+            if any(x and x != m["from_addr"] and not re.search(r"no-?reply|newsletter|mailer-daemon", x) for x in to):
+                mine.setdefault(m["thread_id"], m)
+
+        def quiet(m: dict) -> bool:
+            thread = self._req("GET", f"{GMAIL}/threads/{m['thread_id']}", params={"format": "minimal"}).get("messages", [])
+            return not any(int(x.get("internalDate", 0)) > int(next((y.get("internalDate", 0) for y in thread if y["id"] == m["id"]), 0)) for x in thread if x["id"] != m["id"])
+        waiting = list(mine.values())
+        return [m for m, ok in zip(waiting, self._each(quiet, waiting)) if ok][:limit]
 
     def mail_ids(self, query: str, limit: int) -> list[str]:
         return self._ids(query, limit)
@@ -469,9 +526,7 @@ class Google:
         return ", ".join(addr for _, addr in getaddresses([target]) if addr)
 
     def trash_ids(self, ids: list[str]) -> int:
-        for i in range(0, len(ids), 500):
-            self._req("POST", f"{GMAIL}/messages/batchModify",
-                      json={"ids": ids[i:i + 500], "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"]})
+        self.relabel(ids, ["TRASH"], ["INBOX"])
         return len(ids)
 
     def mail_trash(self, handle: str) -> None:
@@ -488,7 +543,9 @@ class Google:
                 return f"{h}: {exc}"
         failed = [x for x in self._each(one, handles) if x]
         bad = {x.split(":")[0] for x in failed}
-        return [h for h in handles if h not in bad], failed
+        done = [h for h in handles if h not in bad]
+        self._labelled(done, ["TRASH"], ["INBOX"])
+        return done, failed
 
     def _walk(self, part: dict, texts: dict, atts: list) -> None:
         mime = part.get("mimeType", "")
@@ -604,7 +661,26 @@ class Google:
         info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle,
                 "files": file_ids or [], "anhänge": [n for n, _ in files or []]}
         info["handle"] = self.ref("draft", d["id"], info)
+        undo.note("entwurf", griff=info["handle"], vorher=None, nachher=True, info={})
         return info
+
+    def draft_restore(self, handle: str, old: dict, info: dict) -> None:
+        """Einen Entwurf so zurückholen, wie er war, auch einen gelöschten. Er behält seine Kennung."""
+        if self.app.db.one("SELECT 1 FROM ext_refs WHERE handle=?", (handle,)):
+            did, was = self.resolve(handle, "draft")
+            now = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
+            self._req("PUT", f"{GMAIL}/drafts/{did}", json={"message": old})
+            undo.note("entwurf", griff=handle, vorher=_content(now), nachher=True, info=was)
+        else:
+            did = self._req("POST", f"{GMAIL}/drafts", json={"message": old})["id"]
+            undo.note("entwurf", griff=handle, vorher=None, nachher=True, info={})
+        self._bind(handle, "draft", did, info)
+
+    def _bind(self, handle: str, kind: str, ext_id: str, data: dict) -> None:
+        """Eine bekannte Kennung zeigt ab jetzt hierhin."""
+        with self.app.db.tx() as c:
+            c.execute("DELETE FROM ext_refs WHERE handle=? OR kind=? AND ext_id=?", (handle, kind, ext_id))
+            c.execute("INSERT INTO ext_refs(handle, kind, ext_id, data, created_at) VALUES (?,?,?,?,?)", (handle, kind, ext_id, json.dumps(data, ensure_ascii=False), iso()))
 
     @staticmethod
     def _check_draft(to: str, cc: str | None, size: int) -> None:
@@ -644,6 +720,7 @@ class Google:
         now = [p.get_filename() for p in atts]
         info = {"to": head.get("To", ""), "cc": head.get("Cc", ""), "subject": head.get("Subject", ""), "reply_to": reply_handle or old.get("reply_to"),
                 "files": file_ids if files is not None else old.get("files") or [], "anhänge": [n for n, _ in files] if files is not None else old.get("anhänge") or []}
+        undo.note("entwurf", griff=handle.upper(), vorher=_content(m), nachher=True, info=old)
         self.ref("draft", did, info)
         return {**info, "handle": handle.upper(), "alle_anhänge": now, "entfernt": [n for n in before if n not in now]}
 
@@ -698,8 +775,10 @@ class Google:
             c.execute("DELETE FROM ext_refs WHERE handle=?", (handle.upper(),))
 
     def draft_delete(self, handle: str) -> None:
-        did, _ = self.resolve(handle, "draft")
+        did, info = self.resolve(handle, "draft")
+        old = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
         self._req("DELETE", f"{GMAIL}/drafts/{did}")
+        undo.note("entwurf", griff=handle.upper(), vorher=_content(old), nachher=None, info=info)
         self._drop(handle)
 
     def draft_send(self, handle: str) -> dict:
@@ -787,8 +866,10 @@ class Google:
         return sorted(out, key=lambda x: datetime.fromisoformat(x["start"]))[:max_results]
 
     def event_get(self, handle: str) -> dict:
-        url, cal = self._event_url(handle)
-        return self._event_info(self._req("GET", url), cal)
+        return self._event_info(self._event(handle), self._event_url(handle)[1])
+
+    def _event(self, handle: str) -> dict:
+        return self._req("GET", self._event_url(handle)[0])
 
     def series(self, info: dict) -> dict:
         """Der Grundtermin einer Serie: Änderungen daran gelten für alle Termine."""
@@ -798,14 +879,35 @@ class Google:
         return self._event_info(self._req("GET", f"{url.rsplit('/', 1)[0]}/{urllib.parse.quote(info['series'])}"), cal)
 
     def event_create(self, body: dict) -> dict:
-        return self._event_info(self._req("POST", f"{CAL}/calendars/{urllib.parse.quote(self.cfg.calendar_id)}/events", json=body))
+        info = self._event_info(self._req("POST", f"{CAL}/calendars/{urllib.parse.quote(self.cfg.calendar_id)}/events", json=body))
+        undo.note("termin", griff=info["handle"], vorher=None, nachher={})
+        return info
 
     def event_patch(self, handle: str, body: dict) -> dict:
         url, cal = self._event_url(handle)
-        return self._event_info(self._req("PATCH", url, json=body), cal)
+        old = self._event(handle) if undo.STEPS.get() is not None else {}
+        new = self._req("PATCH", url, json=body)
+        undo.note("termin", griff=handle, vorher=_fields(old, body), nachher=_fields(new, body))
+        return self._event_info(new, cal)
 
     def event_delete(self, handle: str) -> None:
+        old = self._event(handle) if undo.STEPS.get() is not None else {}
         self._req("DELETE", self._event_url(handle)[0])
+        undo.note("termin", griff=handle, vorher=_fields(old, EVENT_FIELDS), nachher=None)
+
+    def event_differs(self, handle: str, fields: dict) -> bool:
+        """Steht im Kalender etwas anderes als hier angegeben?"""
+        return _fields(self._event(handle), fields) != fields
+
+    def event_restore(self, handle: str, old: dict) -> None:
+        """Einen gelöschten Termin zurückholen: Google hebt ihn eine Weile auf, danach wird er neu eingetragen. Die Kennung bleibt."""
+        url, cal = self._event_url(handle)
+        try:
+            self._req("PATCH", url, json={"status": "confirmed"})
+        except GoogleError:
+            new = self._req("POST", url.rsplit("/", 1)[0], json={k: v for k, v in old.items() if v is not None})
+            self._bind(handle, "event", new["id"], self.resolve(handle, "event")[1])
+        undo.note("termin", griff=handle, vorher=None, nachher={})
 
     def today_and_tomorrow(self) -> list[dict]:
         now = datetime.now(TZ)
