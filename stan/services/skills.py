@@ -154,6 +154,9 @@ PROGRAM_SCHEMA = {"type": "object", "additionalProperties": False, "required": [
     "input": {"type": "string", "maxLength": 300}, "text": {"type": "string", "minLength": 3, "maxLength": 20000}}}
 
 
+KIND_NAMES = {"anleitung": "Anleitung", "programm": "Programm"}  # alles andere ist ein Ablauf aus Schritten
+
+
 class SkillStore:
     def __init__(self, app):
         self.app = app
@@ -390,7 +393,7 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
               conv=None, heartbeat=None, state: dict | None = None, save=None) -> dict:
     """Skill Schritt für Schritt ausführen. Liefert Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern.
     state + save: Stand nach jedem Schritt festhalten. Mit demselben state geht es nach einem Neustart oder belegtem Modell dort weiter."""
-    from ..agent.loop import not_there, proves
+    from ..agent.steps import not_there, proves
     from ..agent.tools import TOOLS, TurnContext, run_tool
 
     cfg = app.cfg.skills
@@ -609,7 +612,7 @@ def report(res: dict) -> str:
     if res.get("short"):
         parts.append("Zu lang für einen Schritt, nur der Anfang wurde berücksichtigt: " + ", ".join(res["short"]))
     if res["approvals"]:
-        from ..agent.loop import ALL_AT_ONCE, approval_text
+        from ..ops.approvals import ALL_AT_ONCE, approval_text
         parts += map(approval_text, res["approvals"])
         if len(res["approvals"]) > 1:
             parts.append(f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(res['approvals'])}, einzeln geht es mit dem Code.")

@@ -4,7 +4,7 @@ import json
 
 from conftest import BUDGET, NOTEN, ingest, make_xlsx
 
-from stan.agent.loop import MIN_STEPS
+from stan.agent.turn import MIN_STEPS
 
 
 def owner_conv(app, channel="whatsapp", peer="491700000001"):
@@ -210,7 +210,7 @@ def test_prefix_stable_between_turns(app):
 def test_history_compaction_is_blockwise(app):
     conv = owner_conv(app)
     app.cfg.agent.history_tokens, app.cfg.llm.context_tokens = 200, 9000
-    app.agent._history_budget = lambda: 200
+    app.agent.history_budget = lambda: 200
     for i in range(12):
         app.llm.answers = ["x" * 120]
         app.agent.handle(conv, f"Hallo {i} " + "y" * 100)

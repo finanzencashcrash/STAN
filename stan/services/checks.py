@@ -7,7 +7,7 @@ Gemeldet wird nur, wenn es etwas zu berichten gibt (notify=changes) oder auf Wun
 Grenzen eines unbeaufsichtigten Laufs:
 - Senden geht nur über eine Freigabefrage, die mit der Meldung kommt. Umkehrbares (Termine, Kontakte, Projekte, Mails in den Papierkorb) läuft, denn der Owner
   hat die Aufgabe selbst angelegt; wie viel davon je Lauf, ist begrenzt (LIMITS), und die Meldung nennt es
-- nach dem Lesen von Privatem werden im Web nur Adressen geöffnet, die in einem Ergebnis standen (job.may_open)
+- nach dem Lesen von Privatem werden im Web nur Adressen geöffnet, die in einem Ergebnis standen (round.may_open)
 - ein Lauf legt nie selbst Prüfaufgaben an; er kann eine vorschlagen, angelegt wird erst nach „ja“
 """
 
@@ -20,13 +20,12 @@ import re
 import time
 from datetime import date, datetime, timedelta
 
-import jsonschema
 
-from ..schemas import fits
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, clip, iso, sha256_bytes
-from .job import RULES, Kind, files_of, new_state, open_approvals, round_
+from .job import files_of, new_state, open_approvals, round_
+from .round import RULES, Kind
 
 log = logging.getLogger("stan.checks")
 
@@ -297,8 +296,8 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
     """Kurz nachsehen, höchstens max_steps Schritte, nur lesend. Jeder Schluss braucht wörtliche Fundstellen.
     Ergebnis: {relevant, text, quotes, seen, error}. Modellfehler werden durchgereicht."""
     from ..agent.broker import facts_block, open_items_block, tools_block
-    from ..agent.loop import as_call, explain_invalid
     from ..agent.numbers import formal
+    from ..agent.steps import checked
     from ..agent.tools import TOOLS, TurnContext, run_tool, tools_for
 
     cfg = app.cfg.checks
@@ -319,11 +318,9 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
         tools_text = tools_block([TOOLS[n] for n in usable], ctx) or "(keine – jetzt berichten)"
         d = app.llm.json(messages + [{"role": "user", "content": f"Werkzeuge:\n{tools_text}\n\nNächster Schritt als JSON."}], schema,
                          slot=max(0, app.cfg.llm.slots - 1), max_tokens=900, priority="background", wait_s=900)
-        d = as_call(d, schema)
-        try:
-            fits(d, schema)
-        except jsonschema.ValidationError:
-            messages.append({"role": "user", "content": f"Ungültiger Schritt: {explain_invalid(d, schema)}"})
+        d, wrong = checked(d, schema)
+        if wrong:
+            messages.append({"role": "user", "content": f"Ungültiger Schritt: {wrong}"})
             continue
         if d["action"] == "report":
             if step < cfg.max_steps and formal(d["text"]) and "sie" not in asked:

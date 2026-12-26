@@ -273,7 +273,7 @@ class Run:
 
     def _believe(self, name: str, args: dict, text: str) -> None:
         """Adressen aus Gelesenem gelten als belegt, auch wenn sie nur im Programm vorkamen."""
-        from .loop import proves
+        from .steps import proves
         if proves(name, text) and (found := "\n".join(addresses(text))):
             self.ctx.read = f"{self.ctx.read}\n{found}"[-100_000:]
             self.ctx.proof, self.ctx.seen = f"{self.ctx.proof}\n{found}", f"{self.ctx.seen}\n{found}"
@@ -355,8 +355,8 @@ def think(llm, messages: list[dict], budget: int = THINK_TOKENS, **how) -> str:
 
 def ponder(llm, messages: list[dict], question: str, n_ctx: int, **how) -> str:
     """Im laufenden Gespräch nachdenken: Alles, was dasteht, ist schon gelesen und muss nicht abgeschrieben werden."""
-    from .loop import CHARS_PER_TOKEN
-    room = int(n_ctx - 1000 - sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN)
+    from .steps import size
+    room = int(n_ctx - 1000 - size(messages))
     if room < 400:
         return "Dafür ist hier kein Platz mehr, antworte direkt."
     return think(llm, [*messages, {"role": "user", "content": f"Denk jetzt in Ruhe darüber nach: {question}\nPrüf Annahmen und Zahlen, such den Haken und Alternativen. Schreib danach nur, was dabei "

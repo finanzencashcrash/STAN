@@ -760,7 +760,7 @@ def t_web_open(ctx, a):
     import httpx
     from ..connectors.web import WebError, WebGone
     from ..services.checks import PRIVATE
-    from ..services.job import may_open, urls_in
+    from ..services.round import may_open, urls_in
     if ctx.conv is not None and any(x["op"] in PRIVATE for x in ctx.actions or []) and not may_open(ctx.message, a["url"], urls_in(ctx.seen)):
         # sonst könnte eine präparierte Mail oder Datei STAN dazu bringen, Gelesenes in einer Adresse nach draußen zu tragen
         return _fmt({"fehler": "Diese Adresse stand nirgends. Nachdem Privates gelesen wurde, sind nur Links aus Ergebnissen erlaubt: erst mit web_search suchen."})
@@ -789,7 +789,7 @@ def t_web_open(ctx, a):
 def _may_go(ctx, urls: list[str]) -> bool:
     """Wie bei web_open: Nach dem Lesen von Privatem nur Adressen, die irgendwo standen, sonst ließe sich Gelesenes in einer Adresse nach draußen tragen."""
     from ..services.checks import PRIVATE
-    from ..services.job import may_open, urls_in
+    from ..services.round import may_open, urls_in
     return ctx.conv is None or not any(x["op"] in PRIVATE for x in ctx.actions or []) or all(may_open(ctx.message, u, urls_in(ctx.seen)) for u in urls)
 
 
@@ -1685,7 +1685,8 @@ def _lernkurs_schema(c) -> dict:
 def t_research(ctx, a):
     if terms := _not_his_words(ctx, a["thema"]):
         return _fmt({"fehler": f"Die Recherche geht an Suchmaschinen, der Owner hat das hier nicht genannt: {', '.join(terms)}. Ohne diese Wörter formulieren oder ihn fragen."})
-    said = ctx.app.agent._research(ctx.conv, a["thema"])
+    from .commands import research
+    said = research(ctx.app, ctx.conv, a["thema"])
     started = said.startswith("Recherche zu")
     ctx.record("research", "gestartet" if started else "fehler", text=a["thema"])
     return _fmt({"status": "gestartet", "hinweis": said} if started else {"fehler": said})

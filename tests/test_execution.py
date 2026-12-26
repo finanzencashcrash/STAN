@@ -4,7 +4,7 @@ Verlauf, strukturierte Komprimierung und Kontextbudget in der Schrittschleife.""
 import json
 
 from stan.agent import broker
-from stan.agent.loop import fit_messages
+from stan.agent.steps import fit_messages
 
 
 def owner_conv(app):

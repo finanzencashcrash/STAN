@@ -768,11 +768,12 @@ def test_cancelling_everything_stops_running_and_waiting_jobs(e):
 
 # ---------------- Grenzen: nichts wird still gekürzt, nichts endet in einer Sackgasse ----------------
 def test_limits_are_told_not_silently_applied(e):
-    from stan.agent.loop import as_call, explain_invalid
+    from stan.agent.steps import as_call, explain_invalid
+    from stan.agent.turn import step_schema
     from stan.llm.client import grammar_schema
     c = ctx(e)
     e.app.google.recent_handles = lambda kind, limit=0: [f"M{i}" for i in range(1, 300)]
-    sch = {"oneOf": [e.app.agent._step_schema(c, [TOOLS[n]], False)["oneOf"][-1] for n in ("mail_trash", "remember", "weather", "work_list")]}
+    sch = {"oneOf": [step_schema(c, [TOOLS[n]], False)["oneOf"][-1] for n in ("mail_trash", "remember", "weather", "work_list")]}
     g = [v["properties"]["args"]["properties"] for v in grammar_schema(sch)["oneOf"]]
     assert g[0]["mails"]["maxItems"] > 100 and g[1]["text"]["maxLength"] > 400 and "maximum" not in g[2]["days"] and g[2]["days"]["minimum"] == 1  # über die Grenze hinaus schreibbar …
     say = lambda a, **k: explain_invalid({"action": a, "args": k}, sch)  # noqa: E731
@@ -906,7 +907,7 @@ def test_trash_can_be_undone(e):
 
 
 def test_long_answers_are_finished_or_say_so(e):
-    from stan.agent.loop import UNFINISHED
+    from stan.agent.turn import UNFINISHED
     limit = e.app.cfg.llm.max_answer_tokens * 3
     cut = ("Satz für Satz " * 400)[:limit]
     e.app.llm.steps, e.app.llm.answers = [{"action": "answer", "text": cut, "stand": "auskunft"}], ["Die ganze Antwort."]

@@ -23,7 +23,7 @@ from stan.documents import ocr
 from stan.documents.make import make
 from stan.ops.trust import DIRECT, LEVEL
 from stan.sandbox import add_document
-from stan.services import job, own, skills
+from stan.services import own, round as round_, skills
 from stan.services.briefing import build_briefing
 from stan.util import BERLIN
 
@@ -136,7 +136,7 @@ def test_what_he_does_to_himself_exists(e):
 
 
 def test_managing_himself_also_works_in_the_background():
-    assert "selbstkontrolle" not in job.NOT_HERE
+    assert "selbstkontrolle" not in round_.NOT_HERE
 
 
 # ---------------- Freigaben ----------------

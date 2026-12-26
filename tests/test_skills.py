@@ -242,7 +242,7 @@ def test_github_tools_offered_when_asked(app):
 
 def test_application_automation_is_installed_and_runs_from_an_ad(app):
     from conftest import ingest
-    from stan.agent.loop import unwrap_answer
+    from stan.agent.steps import unwrap_answer
     from stan.services.application import install
     ingest(app, "Lebenslauf.md", b"# Lebenslauf\nBWL-Student, Excel.")
     ingest(app, "Bewerbungsautomatisierung.md", b"# Regeln\nNichts erfinden.")

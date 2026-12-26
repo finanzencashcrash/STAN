@@ -16,7 +16,7 @@ from stan.agent.tools import TOOLS, run_tool, tools_for
 from stan.documents import look, office
 from stan.documents.make import make
 from stan.llm.client import LLMUnavailable
-from stan.services import checks, job, worklist
+from stan.services import checks, job, round as round_, worklist
 from stan.services.skills import NOT_A_STEP, SKILL_TOOLS, run_skill
 
 LETTER = ("Max Beispiel\nMusterweg 1\n24000 Kiel\n\nFirma X GmbH\nPersonal\n\nKiel, 24. Dezember 2026\n\n**Bewerbung als Projektleiter**\n\n"
@@ -70,10 +70,10 @@ def letters(e, *names):
 def test_every_tool_is_available_everywhere_or_has_a_reason(e):
     chat = {t.name for t in tools_for(e.app, "owner")}
     assert not chat - set(SKILL_TOOLS) - set(NOT_A_STEP), "In Abläufen fehlt etwas ohne Grund"
-    assert not (set(SKILL_TOOLS) | set(NOT_A_STEP) | set(job.NOT_HERE) | set(job.CORE)) - set(TOOLS)
+    assert not (set(SKILL_TOOLS) | set(NOT_A_STEP) | set(round_.NOT_HERE) | set(round_.CORE)) - set(TOOLS)
     assert not set(SKILL_TOOLS) & set(NOT_A_STEP)
-    assert set(job.NOT_HERE) == {"keep_working", "work_list", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks"}  # nur, was sich selbst starten oder den Owner brauchen würde
-    assert checks.CHECK.only is None and worklist.ENTRY.only is None and job.Kind().only is None
+    assert set(round_.NOT_HERE) == {"keep_working", "work_list", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks"}  # nur, was sich selbst starten oder den Owner brauchen würde
+    assert checks.CHECK.only is None and worklist.ENTRY.only is None and round_.Kind().only is None
 
 
 def test_background_work_knows_what_the_chat_knows(e):

@@ -14,7 +14,8 @@ from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import clip
 from .checks import WEB, report_schema
-from .job import RULES, Kind, files_of, new_state, open_approvals, round_, run
+from .job import files_of, new_state, open_approvals, round_, run
+from .round import RULES, Kind
 
 log = logging.getLogger("stan.worklist")
 

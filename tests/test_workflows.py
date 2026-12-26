@@ -1342,8 +1342,8 @@ def test_whatsapp_shows_no_markdown_and_no_made_up_log():
 
 
 def test_long_job_keeps_room_to_work_and_old_notes_stay_readable(e):
-    from stan.agent.loop import CHARS_PER_TOKEN
-    from stan.services import job
+    from stan.agent.steps import CHARS_PER_TOKEN
+    from stan.services import job, round as round_
     c = e.conv()
     for i in range(8):
         e.app.sessions.add(c.conv_id, "user" if i % 2 == 0 else "assistant", "Langer Text zur Stelle. " * 40)
@@ -1353,7 +1353,7 @@ def test_long_job_keeps_room_to_work_and_old_notes_stay_readable(e):
              log=[{"k": str(i), "n": "web_open", "ok": True, "z": "web_open " + "u" * 150} for i in range(200)])
     seen = []
     e.app.llm.steps = [{"notizen": "z" * 4600}, lambda m: seen.append(m) or _done("ok")]
-    job._round(e.app, p, [], False, lambda: None, lambda: None, job.Kind())
+    round_.Round(e.app, p, [], False, lambda: None, lambda: None, round_.Kind()).work()
     assert sum(len(m["content"]) for m in seen[0][:2]) / CHARS_PER_TOKEN < e.app.cfg.llm.context_tokens * 0.55
     ctx = TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], kept=set(p["kept"]))
     assert "Stelle Nr. 1 ist gut" in run_tool(ctx, "read_more", {"ergebnis": p["kept"][-1]})
@@ -1361,10 +1361,10 @@ def test_long_job_keeps_room_to_work_and_old_notes_stay_readable(e):
 
 def test_reopened_mail_counts_as_private(e):
     from stan.agent.tools import _keep
-    from stan.services import job
+    from stan.services import job, round as round_
     ctx = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[])
     mail, page = _keep(ctx, "mail_read", "Kontostand"), _keep(ctx, "web_open", "Siehe https://firma.example/a")
-    assert job._was_private(ctx, mail) and not job._was_private(ctx, page)
+    assert round_.was_private(ctx, mail) and not round_.was_private(ctx, page)
     job.start(e.app, "Lies weiter", e.conv(), kept=[mail, page], private=True)
     p = next(t for t in e.app.ledger.unfinished().values() if t.kind == "job").payload
     assert p["urls"] == ["https://firma.example/a"]

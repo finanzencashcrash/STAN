@@ -22,6 +22,7 @@ OWNER_CHANNELS = {"web_session", "whatsapp_owner", "cli_local"}
 DEFAULT_TTL_MIN = 24 * 60
 UNATTENDED_TTL_MIN = 48 * 60
 UNATTENDED: ContextVar[bool] = ContextVar("stan_unattended", default=False)
+ALL_AT_ONCE = "gilt für alle"
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -57,6 +58,13 @@ class Approval:
         return cls(r["approval_id"], r["action_id"], r["revision"], r["operation"], r["summary"], r["preview"],
                    json.loads(r["payload"]), r["payload_sha256"], r["target_state_sha256"], r["scope"],
                    r["short_code"], r["decision"], r["expires_at"], r["consumed_by_execution_id"])
+
+
+def approval_text(a: Approval) -> str:
+    """Die Freigabefrage, wie der Owner sie sieht."""
+    from ..util import clip
+    detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{clip(a.preview, 6000, 'Vorschau gekürzt, ausgeführt wird alles')}"
+    return f"Noch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
 
 
 def action_payload(operation: str, args: dict, scope: str) -> dict:

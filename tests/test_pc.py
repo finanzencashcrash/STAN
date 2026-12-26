@@ -10,7 +10,7 @@ import pytest
 from conftest import FakeLLM
 from stan import evaluate
 from stan.agent.tools import ALL_TOOLS, TOOLS, TurnContext, run_tool, tools_for
-from stan.services import job
+from stan.services import job, round as round_
 
 needs_bwrap = pytest.mark.skipif(not shutil.which("bwrap"), reason="bubblewrap fehlt")
 
@@ -151,7 +151,7 @@ def test_background_job_has_every_tool_and_asks_at_the_end(e):
     _drain(e)
     assert (e.home / "Dokumente" / "liste.md").exists() and "rm Dokumente/liste.md" in e.wa.texts[-1] and "Freigabe nötig" in e.wa.texts[-1]
     offered = {v["properties"]["action"]["const"] for v in seen[0][1]["oneOf"]}
-    assert {t.name for t in tools_for(e.app, "owner")} - set(job.NOT_HERE) <= offered
+    assert {t.name for t in tools_for(e.app, "owner")} - set(round_.NOT_HERE) <= offered
     assert sum(len(m["content"]) for m in seen[0][0]) / 3 < 6500
     e.app.llm.steps = [step("answer", text="Gelöscht, damit ist alles fertig.")]
     assert "alles fertig" in e.say("ja") and not (e.home / "Dokumente" / "liste.md").exists()

@@ -11,10 +11,8 @@ import copy
 import json
 import logging
 
-import jsonschema
 
 from . import engine as E
-from ..schemas import fits
 from ..llm.client import LLMError
 from . import intake as I
 from .fmt import eur, eur_m, pct
@@ -508,7 +506,7 @@ class Advisor:
                                                 "fruehesterRentenbeginn")}, ensure_ascii=False)])
 
     def _llm(self, text: str) -> str:
-        from ..agent.loop import as_call, explain_invalid
+        from ..agent.steps import checked
         app = self.app
         hist = "\n".join(f"F: {t['q']}\nA: {t['a']}" for t in self.st.get("qa", [])[-4:])
         tools = "\n".join(f"- {n}: {d}" for n, (d, _) in self.TOOLS.items())
@@ -521,11 +519,8 @@ class Advisor:
         schema = self._schema()
         used, results, last = set(), 0, ""
         for _ in range(ROUNDS):
-            d = as_call(app.llm.json(msgs, schema, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=900), schema)
-            try:
-                fits(d, schema)
-            except jsonschema.ValidationError:
-                last = explain_invalid(d, schema)
+            d, last = checked(app.llm.json(msgs, schema, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=900), schema)
+            if last:
                 msgs += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": f"Ungültig: {last}"}]
                 continue
             if d["action"] == "answer":

@@ -96,7 +96,7 @@ def test_too_many_updates_are_folded_into_a_fresh_start(e, monkeypatch):
 
 
 def test_compaction_starts_a_new_standing_and_loses_nothing(e):
-    e.app.agent._history_budget = lambda: 400
+    e.app.agent.history_budget = lambda: 400
     for i in range(10):
         talk(e, f"Frage {i} " + "x" * 150)
     msgs = sent(e)
