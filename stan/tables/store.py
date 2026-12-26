@@ -58,6 +58,11 @@ def sql_ident(label: str, used: set[str]) -> str:
     return s
 
 
+def named(sql: str, dataset_id: str, table: str) -> str:
+    """Die Kennung (T3) gilt in einer Abfrage auch als Tabellenname, nur nicht innerhalb von Texten."""
+    return "".join(x if x.startswith("'") else re.sub(rf"(?i)(?<![\w\"`]){dataset_id}(?![\w\"`])", table, x) for x in re.split(r"('(?:[^']|'')*')", sql))
+
+
 def _infer_type(values: list) -> str:
     vals = [v for v in values if v not in (None, "")]
     if not vals:
@@ -140,7 +145,7 @@ class TableStore:
                         if c["type"] in ("INTEGER", "REAL") and isinstance(v, str):
                             v = v.strip() or None
                         vals.append(v if not isinstance(v, (list, dict)) else json.dumps(v))
-                    conn.execute(f'INSERT INTO "{sql_table}" VALUES ({ph})', [start_row + i] + vals)
+                    conn.execute(f'INSERT INTO "{sql_table}" VALUES ({ph})', [table.lines[i] if table.lines else start_row + i] + vals)
                 conn.execute("INSERT INTO datasets(dataset_id, document_id, name, sql_table, columns, row_count, origin, "
                              "header_row, formulas, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                              (ds_id, document_id, table.name, sql_table, json.dumps(cols, ensure_ascii=False),
@@ -175,6 +180,16 @@ class TableStore:
         finally:
             conn.close()
 
+    def latest(self, scope: str, dataset_id: str) -> Dataset | None:
+        """Dieselbe Tabelle in der neuesten Fassung ihres Dokuments: Nach jeder Änderung bekommt sie eine neue Kennung."""
+        ds = self.get(scope, dataset_id)
+        m = self.app.documents.manifest(scope, ds.document_id) if ds else None
+        while m and m.get("superseded_by"):
+            m = self.app.documents.manifest(scope, m["superseded_by"])
+        if not m or m["document_id"] == ds.document_id:
+            return ds
+        return next((x for x in self.list(scope, m["document_id"]) if x.name == ds.name), None)
+
     def set_document_status(self, scope: str, document_id: str, status: str) -> None:
         conn = self._conn(scope)
         with conn:
@@ -185,7 +200,7 @@ class TableStore:
         res = self.query(scope, [ds.dataset_id], f'SELECT * FROM "{ds.sql_table}" LIMIT {int(n)}')
         return res["rows"]
 
-    def query(self, scope: str, dataset_ids: list[str], sql: str) -> dict:
+    def query(self, scope: str, dataset_ids: list[str], sql: str, most: int = MAX_RESULT_ROWS) -> dict:
         """Read-only SELECT nur auf freigegebene Datensätze, mit Zeit- und Zeilenlimit."""
         sql = sql.strip().rstrip(";")
         if ";" in sql:
@@ -198,8 +213,7 @@ class TableStore:
             if not ds:
                 raise TableQueryError(f"Datensatz {did} existiert nicht")
             allowed.add(ds.sql_table)
-            # Die Kennung (T3) gilt in der Abfrage auch als Tabellenname, nur nicht innerhalb von Texten
-            sql = "".join(x if x.startswith("'") else re.sub(rf"(?i)(?<![\w\"`]){did}(?![\w\"`])", ds.sql_table, x) for x in re.split(r"('(?:[^']|'')*')", sql))
+            sql = named(sql, did, ds.sql_table)
         conn = self._conn(scope, readonly=True)
 
         def authorizer(action, arg1, arg2, dbname, source):
@@ -220,7 +234,7 @@ class TableStore:
         try:
             cur = conn.execute(sql)
             cols = [d[0] for d in cur.description or []]
-            rows = cur.fetchmany(MAX_RESULT_ROWS + 1)
+            rows = cur.fetchmany(most + 1)
         except sqlite3.DatabaseError as exc:
             msg = str(exc)
             if "not authorized" in msg:
@@ -230,6 +244,6 @@ class TableStore:
             raise TableQueryError(msg) from exc
         finally:
             conn.close()
-        truncated = len(rows) > MAX_RESULT_ROWS
-        out = [dict(zip(cols, r)) for r in rows[:MAX_RESULT_ROWS]]
+        truncated = len(rows) > most
+        out = [dict(zip(cols, r)) for r in rows[:most]]
         return {"columns": cols, "rows": out, "row_count": len(out), "truncated": truncated}

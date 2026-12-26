@@ -9,9 +9,10 @@ import calendar
 import re
 from datetime import date
 
+from ..util import printable
+
 FIRST, LAST = 1900, 2200
 MONTHS = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember")
-_HIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
 _DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?")
 
 
@@ -21,7 +22,7 @@ class InputError(Exception):
 
 def clean(value):
     if isinstance(value, str):
-        return _HIDDEN.sub("", value)
+        return printable(value)
     if isinstance(value, dict):
         return {k: clean(v) for k, v in value.items()}
     return [clean(v) for v in value] if isinstance(value, list) else value

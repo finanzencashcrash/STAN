@@ -1,4 +1,4 @@
-"""Weitere Dateiformate: Mail (.eml), Kalender (.ics), Kontakte (.vcf), E-Book (.epub) und Archive (.zip, .tar, .gz). Nur Standardbibliothek und lxml."""
+"""Weitere Dateiformate: Mail (.eml, .mbox), Kalender (.ics), Kontakte (.vcf), E-Book (.epub) und Archive (.zip, .tar, .gz, .7z, .rar …). Dazu das Verzeichnis aller Leser."""
 
 from __future__ import annotations
 
@@ -7,15 +7,24 @@ import gzip
 import io
 import posixpath
 import re
+import subprocess
+import sys
 import tarfile
+import tempfile
+import zipfile
+import zlib
 from datetime import datetime
 from email import policy
 from pathlib import Path
 from urllib.parse import unquote
 
+from . import store
+from .outlook import parse_msg, parse_onenote
 from .parsers import MAX_ZIP_EXPANSION, Parsed, ParseError, Segment, _safe_zip, parse, parse_html, sniff_kind
+from .word import parse_docx
 
 MAX_MEMBERS = 300
+MAX_MAILS = 20_000
 NOT_INSIDE = ("image", "audio", "archive", "ole", "binary")  # in einem Archiv nur nennen: Schrifterkennung und Abschrift dauern je Datei Minuten
 
 
@@ -51,6 +60,23 @@ def parse_mail(data: bytes, filename: str) -> Parsed:
         lines.append("Anhänge: " + ", ".join(n for n, _ in attached))
     p.segments.append(Segment("section:Mail#1", "\n".join(lines) + "\n\n" + text.strip(), p.title_hint or "Mail"))
     _inside(p, attached)
+    return p
+
+
+def parse_mbox(data: bytes, filename: str) -> Parsed:
+    """Ein ganzes Postfach in einer Datei, etwa aus dem Export von Google oder Thunderbird."""
+    mails = [m for m in re.split(rb"(?:\A|\r?\n\r?\n)From [^\n]*\n", data) if m.strip()]
+    if not data.startswith(b"From ") or not mails:
+        raise ParseError("Kein lesbares Postfach")
+    p = Parsed("mbox", "stan-mbox", "1")
+    for i, raw in enumerate(mails[:MAX_MAILS], 1):
+        one = parse_mail(raw, filename)
+        for s in one.segments:
+            p.segments.append(Segment(f"mail:{i}|{s.locator}", s.text, s.heading))
+        p.tables += one.tables
+        p.warnings += one.warnings
+    if len(mails) > MAX_MAILS:
+        p.warnings.append(f"Nur die ersten {MAX_MAILS} von {len(mails)} Mails gelesen")
     return p
 
 
@@ -144,11 +170,24 @@ def parse_epub(data: bytes, filename: str) -> Parsed:
 # ---------------- Archive ----------------
 def _members(data: bytes, filename: str) -> list[tuple[str, bytes]]:
     if data[:2] == b"PK":
-        z = _safe_zip(data)
+        try:
+            z = _safe_zip(data)
+        except zipfile.BadZipFile:  # abgeschnitten: was sich vorne noch findet
+            from .rescue import parts
+            if got := parts(data):
+                return list(got.items())[:MAX_MEMBERS]
+            raise
         infos = [i for i in z.infolist() if not i.is_dir()]
         if any(i.flag_bits & 1 for i in infos):
             raise ParseError("Das Archiv ist mit einem Passwort geschützt")
-        return [(i.filename, z.read(i)) for i in infos[:MAX_MEMBERS]]
+        try:
+            files = [(i.filename, _entry(z, i)) for i in infos[:MAX_MEMBERS]]
+        except NotImplementedError:  # eine Packart, die Python nicht kennt
+            return _unpacked(data, filename)
+        try:  # libarchive nimmt es mit den Prüfsummen weniger genau
+            return files if all(raw != LOST for _, raw in files) else _unpacked(data, filename)
+        except ParseError:
+            return files
     room = MAX_ZIP_EXPANSION
     try:
         out = []
@@ -162,6 +201,8 @@ def _members(data: bytes, filename: str) -> list[tuple[str, bytes]]:
         return out
     except tarfile.TarError:
         pass
+    if data[:2] != b"\x1f\x8b":
+        return _unpacked(data, filename)
     with gzip.open(io.BytesIO(data)) as f:
         raw = f.read(room + 1)
     if len(raw) > room:
@@ -169,12 +210,45 @@ def _members(data: bytes, filename: str) -> list[tuple[str, bytes]]:
     return [(Path(filename).stem or "inhalt", raw)]
 
 
+LOST = b"(im Archiv besch\xc3\xa4digt)"
+
+
+def _entry(z: zipfile.ZipFile, i: zipfile.ZipInfo) -> bytes:
+    """Eine beschädigte Datei im Archiv kostet nicht die übrigen."""
+    try:
+        return z.read(i)
+    except (zipfile.BadZipFile, zlib.error, EOFError):
+        return LOST
+
+
+UNPACK = {"fehlt": "Dafür fehlt auf diesem PC libarchive (Paket libarchive13)", "passwort": "Das Archiv ist mit einem Passwort geschützt",
+          "zu groß": "Archiv expandiert zu stark (Zip-Bomb-Schutz)", "leer": "Das Archiv ist leer"}
+
+
+def _unpacked(data: bytes, filename: str) -> list[tuple[str, bytes]]:
+    """.7z, .rar, .zst und alles andere, was libarchive kennt. Läuft abgeschirmt in einem eigenen Prozess, siehe unpack.py."""
+    from . import office
+    with tempfile.TemporaryDirectory(prefix="stan-archiv-") as d:
+        Path(d, "datei").write_bytes(data)
+        Path(d, "unpack.py").write_bytes(Path(__file__).with_name("unpack.py").read_bytes())
+        try:
+            # das ursprüngliche Python: Das aus der eigenen Umgebung liegt im Benutzerordner, und der ist im abgeschirmten Prozess leer
+            r = subprocess.run([*office.boxed(d, sys.base_prefix), getattr(sys, "_base_executable", "") or sys.executable, "-I", f"{d}/unpack.py", f"{d}/datei", Path(filename).stem or "inhalt", str(MAX_ZIP_EXPANSION), str(MAX_MEMBERS)],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise ParseError("Das Auspacken dauert zu lange") from None
+    if r.returncode:
+        raise ParseError(UNPACK.get(r.stderr.decode("utf-8", "replace").strip(), "Das Archiv ist beschädigt oder in einem unbekannten Format"))
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+        return [(i.name, t.extractfile(i).read()) for i in t]
+
+
 def _inside(p: Parsed, files: list[tuple[str, bytes]]) -> None:
     """Jede lesbare Datei im Inneren wie eine einzelne lesen. Was sich nicht lesen lässt, steht nur im Verzeichnis."""
     for name, raw in files:
         try:
             kind = sniff_kind(raw, name)
-            if not raw or kind in NOT_INSIDE:
+            if raw in (b"", LOST) or kind in NOT_INSIDE:
                 continue
             part = parse(raw, name, kind)
         except ParseError as exc:
@@ -190,10 +264,13 @@ def _inside(p: Parsed, files: list[tuple[str, bytes]]) -> None:
 def parse_archive(data: bytes, filename: str) -> Parsed:
     files = _members(data, filename)
     p = Parsed("archive", "stan-archiv", "1")
-    listing = "\n".join(f"- {n} ({len(raw):,} Byte)".replace(",", ".") for n, raw in files)
+    if files and all(raw == LOST for _, raw in files):
+        raise ParseError("Das Archiv ist beschädigt: Keine einzige Datei darin lässt sich auspacken")
+    listing = "\n".join(f"- {n} (beschädigt)" if raw == LOST else f"- {n} ({len(raw):,} Byte)".replace(",", ".") for n, raw in files)
     p.segments.append(Segment("section:Inhalt#1", f"Archiv mit {len(files)} Dateien:\n{listing}" if files else "Das Archiv ist leer.", "Inhalt"))
     _inside(p, files)
     return p
 
 
-MORE = {"mail": parse_mail, "calendar": parse_calendar, "contacts": parse_contacts, "epub": parse_epub, "archive": parse_archive}
+MORE = {"docx": parse_docx, "mail": parse_mail, "mbox": parse_mbox, "msg": parse_msg, "onenote": parse_onenote, "calendar": parse_calendar, "contacts": parse_contacts, "epub": parse_epub,
+        "kindle": store.parse_kindle, "fb2": store.parse_fb2, "xps": store.parse_xps, "sqlite": store.parse_sqlite, "dbf": store.parse_dbf, "archive": parse_archive}

@@ -21,7 +21,7 @@ from .. import PIPELINE_VERSION, schemas
 from ..ops import undo
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
 from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
-from . import parsers
+from . import more, parsers
 from .catalog import Catalog
 from .parsers import ParseError, parse, sniff_kind
 
@@ -31,7 +31,7 @@ OWN_CHANNELS = {"skill", "erstellt", "bearbeitet"}
 OWNER_CHANNELS = {"whatsapp", "web", "cli", "inbox", "pc"}  # vom Owner selbst geschickt oder abgelegt
 UNREADABLE = ("needs_review", "failed")
 PICTURE = "image:beschreibung"  # was auf einem Bild zu sehen ist, steht als Abschnitt beim Bild
-ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio", "mail", "calendar", "contacts", "epub", "archive"}
+ALLOWED_KINDS = {"office", *parsers.PARSERS, *more.MORE}
 
 
 def safe_filename(name: str) -> str:

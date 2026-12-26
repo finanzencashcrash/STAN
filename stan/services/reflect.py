@@ -86,59 +86,71 @@ def _schema(names) -> dict:
                         "eintraege": {"type": "array", "maxItems": 2, "items": entry}}) for n in names})
 
 
+def _talk(app, rows: list[dict]) -> tuple[dict[str, str], str]:
+    """Das Gespräch zum Lesen, mit etwas Vorlauf. Eigene Nachrichten des Owners bekommen einen Namen (n1, n2 …), nur daraus wird gelernt."""
+    owner, first = app.cfg.owner_name, rows[0]["id"]
+    before = [r for r in app.sessions.since(max(0, first - 3 * BEFORE), scope="owner", role="owner", limit=3 * BEFORE, days=FIRST_DAYS) if r["id"] < first]
+    said: dict[str, str] = {}
+    talk = []
+    for r in before[-BEFORE:] + rows:
+        text, mine, most = r["content"].strip(), r["role"] == "user", _limit(r) if r["role"] == "user" else 300
+        name = ""
+        if r["id"] >= first and _own(r) and len(text) <= most:
+            name = f"[n{len(said) + 1}] "
+            said[f"n{len(said) + 1}"] = text
+        talk.append(f"{name}{owner if mine else 'STAN'}: {text[:most]}" + (" […eingefügter langer Text]" if mine and len(text) > most else ""))
+    return said, "\n".join(talk)
+
+
+def _entries(app, said: dict[str, str], talk: str) -> list[dict]:
+    """Was das Modell daraus behalten will. Es zählt nur, was wörtlich belegt ist."""
+    from .checks import _words, literal
+    known = "\n".join(f"{f['id']}: {f['text']}" for f in app.memory.facts()) or "(leer)"
+    messages = [{"role": "system", "content": SYSTEM.format(owner=app.cfg.owner_name)},
+                {"role": "user", "content": f"<merkliste>\n{known}\n</merkliste>\n<gespraech>\n{talk}\n</gespraech>"}]
+    for last_try in (False, True):
+        d = app.llm.json(messages, _schema(said), max_tokens=2000, priority="background", wait_s=900)
+        found = [(n, x) for n in said if (d.get(n) or {}).get("bleibt", "nichts") != "nichts" for x in d[n].get("eintraege") or []]
+        bad = [x["beleg"] for n, x in found if not literal(x["beleg"], _words(said[n]))]
+        if not bad or last_try:
+            break
+        # falsch abgeschrieben ist nicht falsch verstanden: einmal nachbessern statt für immer vergessen
+        messages += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)},
+                     {"role": "user", "content": "Diese Belege stehen so nicht in der jeweiligen Nachricht: " + " | ".join(bad)
+                      + ". Schreib sie wörtlich ab. Sagt die Nachricht das gar nicht, streich den Eintrag. Alles andere unverändert."}]
+    for q in bad:
+        log.info("Nicht gelernt, kein wörtlicher Beleg: %s", q[:100])
+    return [x for _, x in found if x["beleg"] not in bad]
+
+
+def _keep(app, x: dict, done: set[str]) -> dict | None:
+    """Einen Eintrag merken, wenn er neu ist und Platz hat."""
+    from ..agent.tools import _same_text
+    from ..memory.ops import MAX_FACTS
+    from ..ops.trust import DIRECT, level
+    facts = app.memory.facts()
+    # Ein Eintrag wird je Durchgang nur einmal ersetzt: Ein zweiter Satz zum selben Eintrag ist ein eigener, sonst löschte er den ersten
+    old = next((f for f in facts if f["id"] == x["ersetzt"] and f["id"] not in done), None)
+    if not old and (len(facts) >= MAX_FACTS - KEEP_FREE or any(_same_text(f["text"], x["text"]) for f in facts)):
+        return None
+    with level(DIRECT):  # belegt mit den eigenen Worten des Owners
+        res = app.executor.run("fact.add", {"text": x["text"], **({"replace": old["id"]} if old else {})}, role="runtime")
+    if not res.ok or not res.data.get("id"):
+        return None
+    saved = next((f["text"] for f in app.memory.facts() if f["id"] == res.data["id"]), x["text"])
+    return {"id": res.data["id"], "text": saved, "vorher": old["text"] if old else ""}
+
+
 def learn(app) -> list[dict]:
     """Ein Durchgang. Gibt die neu gemerkten Einträge zurück."""
-    from ..agent.tools import _same_text
-    from ..ops.trust import DIRECT, level
-    from ..memory.ops import MAX_FACTS
-    from .checks import _words, literal
     rows = new_messages(app)
     if not any(_own(r) for r in rows):
         return []
-    owner = app.cfg.owner_name
-    first = rows[0]["id"]
-    before = [r for r in app.sessions.since(max(0, first - 3 * BEFORE), scope="owner", role="owner", limit=3 * BEFORE, days=FIRST_DAYS)
-              if r["id"] < first][-BEFORE:]
-    said: dict[str, str] = {}
-    talk = []
-    for r in before + rows:
-        text, mine = r["content"].strip(), r["role"] == "user"
-        name = ""
-        if r["id"] >= first and _own(r) and len(text) <= _limit(r):
-            name = f"n{len(said) + 1}"
-            said[name] = text
-        talk.append((f"[{name}] " if name else "") + f"{owner if mine else 'STAN'}: {text[:_limit(r) if mine else 300]}"
-                    + (" […eingefügter langer Text]" if mine and len(text) > _limit(r) else ""))
-    entries = []
-    if said:
-        known = "\n".join(f"{f['id']}: {f['text']}" for f in app.memory.facts()) or "(leer)"
-        messages = [{"role": "system", "content": SYSTEM.format(owner=owner)},
-                    {"role": "user", "content": f"<merkliste>\n{known}\n</merkliste>\n<gespraech>\n" + "\n".join(talk) + "\n</gespraech>"}]
-        for last_try in (False, True):
-            d = app.llm.json(messages, _schema(said), max_tokens=2000, priority="background", wait_s=900)
-            found = [(n, x) for n in said if (d.get(n) or {}).get("bleibt", "nichts") != "nichts" for x in d[n].get("eintraege") or []]
-            bad = [x["beleg"] for n, x in found if not literal(x["beleg"], _words(said[n]))]
-            entries = [x for _, x in found if x["beleg"] not in bad]
-            if not bad or last_try:
-                break
-            # falsch abgeschrieben ist nicht falsch verstanden: einmal nachbessern statt für immer vergessen
-            messages += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)},
-                         {"role": "user", "content": "Diese Belege stehen so nicht in der jeweiligen Nachricht: " + " | ".join(bad)
-                          + ". Schreib sie wörtlich ab. Sagt die Nachricht das gar nicht, streich den Eintrag. Alles andere unverändert."}]
-        for q in bad:
-            log.info("Nicht gelernt, kein wörtlicher Beleg: %s", q[:100])
+    said, talk = _talk(app, rows)
     out: list[dict] = []
-    for x in entries:
-        facts = app.memory.facts()
-        # Ein Eintrag wird je Durchgang nur einmal ersetzt: Ein zweiter Satz zum selben Eintrag ist ein eigener, sonst löschte er den ersten
-        old = next((f for f in facts if f["id"] == x["ersetzt"] and f["id"] not in {o["id"] for o in out}), None)
-        if not old and (len(facts) >= MAX_FACTS - KEEP_FREE or any(_same_text(f["text"], x["text"]) for f in facts)):
-            continue
-        with level(DIRECT):  # belegt mit den eigenen Worten des Owners
-            res = app.executor.run("fact.add", {"text": x["text"], **({"replace": old["id"]} if old else {})}, role="runtime")
-        if res.ok and res.data.get("id"):
-            saved = next((f["text"] for f in app.memory.facts() if f["id"] == res.data["id"]), x["text"])
-            out.append({"id": res.data["id"], "text": saved, "vorher": old["text"] if old else ""})
+    for x in _entries(app, said, talk) if said else []:
+        if new := _keep(app, x, {o["id"] for o in out}):
+            out.append(new)
     _mark(app, "learned_upto", str(rows[-1]["id"]))
     if out:
         _mark(app, "learned_news", json.dumps(json.loads(_mark(app, "learned_news") or "[]") + out, ensure_ascii=False))

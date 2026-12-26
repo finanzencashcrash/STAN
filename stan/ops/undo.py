@@ -38,7 +38,7 @@ WHAT = {
     "mail.draft": "Entwurf geschrieben", "mail.draft_delete": "Entwurf gelöscht", "mail.mark": "Mails markiert", "mail.trash": "Mails in den Papierkorb",
     "mail.trash_senders": "Werbung in den Papierkorb", "mail.import_attachment": "Anhang übernommen",
     "document.create": "Datei erstellt", "document.edit": "Dokument geändert", "document.hide": "Dokument entfernt oder zurückgeholt", "document.ingest": "Dokument aufgenommen",
-    "document.set_meta": "Dokument benannt", "table.edit": "Tabelle geändert", "pc.write": "Datei auf dem PC geschrieben",
+    "document.set_meta": "Dokument benannt", "document.chart": "Diagramm gezeichnet", "table.edit": "Tabelle geändert", "pc.write": "Datei auf dem PC geschrieben",
     "reminder.create": "Erinnerung gestellt", "reminder.change": "Erinnerung geändert", "reminder.cancel": "Erinnerung gelöscht",
     "fact.add": "Gemerkt", "fact.remove": "Vergessen", "active.add": "Aufgabe notiert", "active.change": "Aufgabe geändert oder abgehakt", "active.replace": "Aufgabenliste ersetzt",
     "project.note": "Projektnotiz", "project.write": "Projekt geschrieben", "contact.upsert": "Kontakt geändert", "event.append": "Ereignis notiert", "event.amend": "Ereignis geändert",
@@ -50,7 +50,7 @@ WHAT = {
     "learning.review": "Karte beantwortet", "learning.remove": "Lernkarten gelöscht", "learning.flag": "Lernkarte markiert", "change.undo": "Zurückgedreht",
 }
 NEVER = {  # Aktion -> warum es dafür kein Zurück gibt
-    "mail.send": "verschickt ist verschickt", "message.send": "verschickt ist verschickt", "browser.send": "abgeschickt ist abgeschickt",
+    "mail.send": "verschickt ist verschickt", "calendar.invite": "die Einladung ist verschickt, ausladen geht", "calendar.answer": "noch einmal anders antworten", "message.send": "verschickt ist verschickt", "browser.send": "abgeschickt ist abgeschickt",
     "pc.shell": "was ein Befehl tut, weiß nur der Befehl", "extension.use": "liegt beim fremden Dienst",
     "extension.connect": "extension.disconnect", "extension.disconnect": "extension.connect", "extension.trust": "derselbe Schalter",
     "approval.withdraw": "noch einmal fragen", "self.restart": "schon geschehen", "self.reindex": "abgeleitet", "self.backup": "nur eine Kopie", "self.tempo": "die alte Einstellung liegt daneben",

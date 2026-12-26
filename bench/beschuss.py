@@ -1,10 +1,11 @@
 """Dauerbeschuss: Wo bricht das Programm unter Eingaben, an die niemand gedacht hat?
 
-    python bench/beschuss.py [--sekunden 50] [--saat 1] [--teil werkzeuge|dateien|rechnen] [--tree andere/fassung] [--json datei] [--zeigen]
+    python bench/beschuss.py [--sekunden 50] [--saat 1] [--teil werkzeuge|dateien|schreiben|rechnen] [--tree andere/fassung] [--json datei] [--zeigen]
 
 - werkzeuge: jedes Werkzeug mit zufälligen Eingaben, die zu seiner Beschreibung passen. Ausfall ist jeder Programmfehler (statt einer Antwort, mit der das
   Modell weiterarbeiten kann) und jeder Aufruf über 20 s.
 - dateien: echte Dateien aller Formate, zufällig beschädigt. Ausfall ist alles außer „gelesen“ und einer verständlichen Ablehnung.
+- schreiben: Diagramme, Dokumente, Folien und Tabellen aus Unsinn erzeugen, Tabellen per Bedingung ändern und mit derselben Änderung an einer einfachen Liste vergleichen.
 - rechnen: Ausdrücke, deren Ergebnis unabhängig nachgerechnet wird. Ausfall ist jedes falsche Ergebnis.
 Gleiche Saat, gleiche Eingaben: So lassen sich zwei Fassungen vergleichen. Alles läuft in Wegwerfordnern mit nachgestellter Außenwelt.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import io
 import json
 import logging
@@ -190,6 +192,9 @@ def originals() -> dict[str, bytes]:
     epub = packed({"mimetype": "application/epub+zip", "META-INF/container.xml": '<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>',
                    "c.opf": '<package><metadata/><manifest><item id="1" href="1.xhtml"/></manifest><spine><itemref idref="1"/></spine></package>',
                    "1.xhtml": "<html><body><h1>Kapitel 1</h1><p>Text</p></body></html>"})
+    sys.path.insert(0, str(HERE.parent / "tests"))
+    import samples
+    files |= {name: build() for name, build in samples.ALL.items()}
     return files | {"a.eml": mail.encode(), "a.ics": ics.encode(), "a.vcf": vcf.encode(), "a.epub": epub, "a.zip": packed({"brief.txt": "Hallo", "t.csv": "a;b\n1;2\n"})}
 
 
@@ -254,6 +259,103 @@ def files(seed: int, seconds: float, out) -> None:
     out.put(("dateien", n, bad))
 
 
+# ---------------- Schreiben ----------------
+def _markdown(r: random.Random) -> str:
+    bits = ["# {}", "## {}", "- {}", "1. {}", "{}", "**{}**", "| {} | {} |", "|---|---|", "Notiz: {}", "![{}](D1)", "> {}", "```", "", "  - {}", "| {} |"]
+    return "\n".join(re.sub(r"\{\}", lambda _: r.choice(WORDS), r.choice(bits)) for _ in range(r.randint(0, 40)))
+
+
+def _chart(r: random.Random) -> str:
+    from stan.documents.chart import KINDS, annotate, annotation, draw
+    cell = lambda: r.choice([*WORDS, *DATES, None, 0, -5, 1e9, 1e-9, 3, 7.5, "1.234,56", "12 %"] if r.random() < 0.3 else [r.randint(-50, 5000), r.uniform(0, 1)])  # noqa: E731
+    wide = r.randint(1, 6)
+    rows = [[r.choice([f"P{i}", DATES[i % 9], i]) if j == 0 else cell() for j in range(wide)] for i in range(r.randint(0, 40))]
+    try:
+        png = draw([f"s{j}" for j in range(wide)], rows, r.choice(["", *KINDS]), r.choice(WORDS), r.choice(["", "€", "%", "kg", "x" * 50]))
+    except ValueError:
+        return "abgelehnt"
+    assert png[:4] == b"\x89PNG" and annotation(annotate(png, "Zahlen")) == "Zahlen"
+    return "bild"
+
+
+def _table(r: random.Random) -> str:
+    """Eine Änderung per Bedingung, verglichen mit derselben Änderung an einer einfachen Python-Liste."""
+    import openpyxl
+    from types import SimpleNamespace
+    from stan.tables import change
+    names = ["name", "wert", "ort"]
+    odd = ["", ";", "'", "\n", "ü"]
+    rows = [[f"n{i % 7}{r.choice(odd)}", r.randint(-99, 999), r.choice(["Kiel", "Köln, Süd", "a\"b", "007"])] for i in range(r.randint(1, 30))]
+    kind = r.choice(["csv", "xlsx"])
+    if kind == "csv":
+        out = io.StringIO()
+        csv.writer(out, delimiter=r.choice(";,")).writerows([names, *rows])
+        data = out.getvalue().encode(r.choice(["utf-8", "cp1252", "utf-8-sig"]))
+    else:
+        wb, out = openpyxl.Workbook(), io.BytesIO()
+        for row in [names, *rows]:
+            wb.active.append(row)
+        wb.save(out)
+        data = out.getvalue()
+    table = change.table_of(data, f"t.{kind}", kind, "Sheet")
+    ds = SimpleNamespace(dataset_id="T1", sql_table="t", columns=[{"sql": n, "type": "REAL" if n == "wert" else "TEXT"} for n in names])
+    n, how = r.randint(-99, 999), r.choice(["weg", "neu", "setzen"])
+    sql = {"weg": f"DELETE FROM T1 WHERE wert > {n}", "neu": f"INSERT INTO T1 (name, wert) VALUES ('Neu', {n}), ('O''Neil', 1)", "setzen": f"UPDATE T1 SET wert = {n}, ort = 'Bonn' WHERE ort = 'Kiel'"}[how]
+    want = {"weg": [x for x in rows if x[1] <= n], "neu": [*rows, ["Neu", n, ""], ["O'Neil", 1, ""]], "setzen": [[x[0], n, "Bonn"] if x[2] == "Kiel" else x for x in rows]}[how]
+    ch = change.run(sql, ds, table, {})
+    if ch:
+        data = change.in_csv(data, table, ch) if kind == "csv" else change.in_xlsx(data, table, ch)[0]
+    if kind == "csv":
+        text = data.decode("utf-8-sig") if data[:3] == b"\xef\xbb\xbf" or _is_utf8(data) else data.decode("cp1252")
+        got = list(csv.reader(io.StringIO(text), delimiter=text[text.index("name") + 4]))
+    else:
+        got = [["" if v is None else v for v in x] for x in openpyxl.load_workbook(io.BytesIO(data)).active.iter_rows(values_only=True)]
+    assert [[str(v) for v in x] for x in got] == [[str(v) for v in x] for x in [names, *want]], f"{kind} {how}: Inhalt stimmt nicht"
+    return how
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        return bool(data.decode("utf-8")) or True
+    except UnicodeDecodeError:
+        return False
+
+
+def _document(r: random.Random) -> str:
+    from stan.documents.make import FORMATS, make
+    from stan.documents.parsers import parse
+    fmt = r.choice([f for f in FORMATS if f in ("pdf", "docx", "pptx", "xlsx", "csv")])
+    try:
+        data = make(fmt, _markdown(r), "", load=lambda ref: PNG)
+    except ValueError:
+        return "abgelehnt"
+    parse(data, f"a.{fmt}")  # was STAN schreibt, muss er auch wieder lesen können
+    return fmt
+
+
+PNG = b""
+
+
+def writes(seed: int, seconds: float, out) -> None:
+    """Diagramme, Dokumente und Folien aus Unsinn, Tabellen per Bedingung ändern."""
+    global PNG
+    from stan.documents.chart import draw
+    logging.disable(logging.CRITICAL)
+    PNG = draw(["a", "b"], [["x", 1], ["y", 2]])
+    r, end, n, bad = random.Random(seed), time.monotonic() + seconds, 0, []
+    watch()
+    while time.monotonic() < end:
+        what, state = r.choice([_chart, _table, _table, _document]), r.getstate()
+        signal.alarm(SLOW)
+        try:
+            what(r)
+        except (Exception, Hangs) as exc:  # noqa: BLE001
+            bad.append((what.__name__[1:], where(exc), f"Saat {seed}, Nr. {n}, {hash(state) % 10**6}"))
+        signal.alarm(0)
+        n += 1
+    out.put(("schreiben", n, bad))
+
+
 # ---------------- Rechnen ----------------
 def term(r: random.Random, depth: int = 0) -> tuple[str, Fraction]:
     """Ein Ausdruck und sein genauer Wert, gerechnet in Brüchen."""
@@ -293,7 +395,7 @@ def bound(k: int, n: int) -> float:
 
 
 def main() -> None:
-    parts = {"werkzeuge": (tools, 2), "dateien": (files, 1), "rechnen": (maths, 1)}
+    parts = {"werkzeuge": (tools, 2), "dateien": (files, 1), "schreiben": (writes, 1), "rechnen": (maths, 1)}
     q, jobs = mp.Queue(), []
     for i, (name, (fn, copies)) in enumerate(parts.items()):
         if args.teil in (None, name):

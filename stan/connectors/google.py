@@ -64,6 +64,7 @@ REFS_SCHEMA = [
 PREFIX = {"mail": "M", "draft": "ENT", "event": "K"}
 
 
+ANSWERS = {"needsAction": "offen", "accepted": "ja", "declined": "nein", "tentative": "vielleicht"}
 EVENT_FIELDS = ("summary", "start", "end", "location", "description", "recurrence", "reminders", "attendees", "colorId", "transparency", "visibility")
 MAX_RAW = 10_000_000
 
@@ -89,6 +90,22 @@ def _taken_apart(mail) -> tuple[list, list]:
     for k in {k for k in text.keys() if not k.lower().startswith("content-")}:
         del text[k]
     return [text], []
+
+
+def _pieces(part):
+    """Alle Teile einer Mail. Eine angehängte Mail bleibt ein Stück."""
+    if part.is_multipart() and part.get_content_type() != "message/rfc822":
+        for p in part.iter_parts():
+            yield from _pieces(p)
+    else:
+        yield part
+
+
+def _readable(part) -> str:
+    try:
+        return part.get_content()
+    except (LookupError, UnicodeError):  # unbekannter Zeichensatz
+        return (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
 
 
 def _attached(name: str, data: bytes) -> EmailMessage:
@@ -195,6 +212,7 @@ class Google:
         self._lock = threading.Lock()
         self._client_for: tuple | None = None  # eine Verbindung für alles: Sonst kostet jede Mail einen neuen Verbindungsaufbau
         self._calendars: tuple[float, list[dict]] | None = None
+        self._fetched: dict[str, tuple[float, dict]] = {}  # schon geholt, gleich gelesen (mail_ahead)
         self.expired = False  # Anmeldung abgelaufen: worker.watch sagt dem Owner Bescheid
         with app.db.tx() as c:
             for stmt in REFS_SCHEMA:
@@ -575,9 +593,20 @@ class Google:
         # manche Programme legen als reinen Text nur einen Stummel bei („Bitte im Browser ansehen“)
         return rich if len(rich) > 400 and len(plain) < len(rich) * 0.4 else plain or rich
 
+    def mail_ahead(self, handles: list[str]) -> None:
+        """Gleich gebrauchte Mails nebeneinander holen: Einzeln nacheinander wartet man bei jeder auf die Leitung. Was nicht klappt, meldet mail_get."""
+        def fetch(mid):
+            try:
+                return mid, (time.monotonic(), self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "full"}))
+            except GoogleError:
+                return mid, None
+        self._fetched = {k: v for k, v in self._each(fetch, [self.resolve(h, "mail")[0] for h in handles]) if v}
+
     def mail_get(self, handle: str) -> dict:
         mid, _ = self.resolve(handle, "mail")
-        m = self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "full"})
+        at, m = self._fetched.pop(mid, (0, None))
+        if m is None or time.monotonic() - at > 300:
+            m = self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "full"})
         info = self._summary(m)
         texts: dict = {}
         atts: list = []
@@ -643,24 +672,54 @@ class Google:
             msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
         return msg
 
+    def _forward(self, msg: EmailMessage, handle: str) -> tuple[str, list[str]]:
+        """Eine ganze Mail an diesen Entwurf hängen, wie es Mailprogramme beim Weiterleiten tun: Kopf, Text samt Gestaltung und alle Anhänge.
+        Zurück kommen der Text und die Namen der Anhänge."""
+        mid, _ = self.resolve(handle, "mail")
+        old = message_from_bytes(_unb64url(self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "raw"})["raw"]), policy=policy.default)
+        plain, rich = old.get_body(("plain",)), old.get_body(("html",))
+        head = [f"{label}: {old[k]}" for label, k in (("Von", "From"), ("Datum", "Date"), ("Betreff", "Subject"), ("An", "To"), ("Cc", "Cc")) if old[k]]
+        own, line = msg.get_content().strip(), "---------- Weitergeleitete Nachricht ----------"
+        said = _readable(plain) if plain else _html_to_text(_readable(rich)) if rich else ""
+        text = "\n".join([*([own, ""] if own else []), line, *head, "", said])
+        msg.set_content(text)
+        if rich:
+            top = "".join(f"{html.escape(x)}<br>" for x in [*([*own.splitlines(), ""] if own else []), line, *head, ""])
+            msg.add_alternative(f"<div>{top}</div>\n{_readable(rich)}", subtype="html")
+        files = [p for p in _pieces(old) if p is not plain and p is not rich and (p.get_filename() or p["Content-ID"] or p.is_multipart())]
+        if files:
+            msg.make_mixed()
+        for p in files:
+            msg.attach(p)
+        return text, [n for p in files if (n := p.get_filename())]
+
     def draft_create(self, to: str, subject: str, body: str, reply_handle: str | None = None, cc: str | None = None,
-                     files: list[tuple[str, bytes]] | None = None, file_ids: list[str] | None = None) -> dict:
-        """Entwurf anlegen. Ohne Empfänger erlaubt: den trägt der Owner nach."""
+                     files: list[tuple[str, bytes]] | None = None, file_ids: list[str] | None = None, forward: str | None = None) -> dict:
+        """Entwurf anlegen. Ohne Empfänger erlaubt: den trägt der Owner nach. forward: diese Mail unter den Text setzen."""
         reply = None
         thread_id = None
         if reply_handle:
             reply = self.mail_get(reply_handle)
             thread_id = reply["thread_id"]
             to = to or self.reply_address(reply)
-        self._check_draft(to, cc, sum(len(d) for _, d in files or []))
-        mime = self.build_mime(to, subject, body, reply, cc, files)
+        if forward and not subject:
+            subject = f"Fwd: {self.resolve(forward, 'mail')[1].get('subject', '')}"
+        mime, more = self.build_mime(to, subject, body, reply, cc, None if forward else files), []
+        if forward:
+            body, more = self._forward(mime, forward)
+            if files and mime.get_content_type() != "multipart/mixed":
+                mime.make_mixed()
+            for name, data in files or []:
+                mime.attach(_attached(name, data))
+        self._check_draft(to, cc, len(mime.as_bytes()) * 3 // 4 if forward else sum(len(d) for _, d in files or []))
         payload = {"message": {"raw": _b64url(mime.as_bytes())}}
         if thread_id:
             payload["message"]["threadId"] = thread_id
         d = self._req("POST", f"{GMAIL}/drafts", json=payload)
-        info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle,
+        info = {"to": to, "cc": cc or "", "subject": str(mime["Subject"]), "body": body, "reply_to": reply_handle, **({"forward": forward} if forward else {}),
                 "files": file_ids or [], "anhänge": [n for n, _ in files or []]}
         info["handle"] = self.ref("draft", d["id"], info)
+        info["alle_anhänge"] = [*more, *info["anhänge"]]
         undo.note("entwurf", griff=info["handle"], vorher=None, nachher=True, info={})
         return info
 
@@ -700,8 +759,11 @@ class Google:
         text, atts = _taken_apart(cur)
         before = [p.get_filename() for p in atts]
         if body is not None:
-            text = [EmailMessage(policy=policy.default)]
-            text[0].set_content(body)
+            new = EmailMessage(policy=policy.default)
+            new.set_content(body)
+            if old.get("forward"):  # nur die eigenen Worte ändern sich, die weitergeleitete Mail bleibt darunter
+                self._forward(new, old["forward"])
+            text = _taken_apart(new)[0]
         if files is not None:
             mine = {*(old.get("anhänge") or []), *(n for n, _ in files)}
             atts = [*(p for p in atts if files and p.get_filename() not in mine), *(_attached(n, d) for n, d in files)]
@@ -718,7 +780,7 @@ class Google:
                 out[k] = v
         self._req("PUT", f"{GMAIL}/drafts/{did}", json={"id": did, "message": {"raw": _b64url(out.as_bytes()), **({"threadId": thread_id} if thread_id else {})}})
         now = [p.get_filename() for p in atts]
-        info = {"to": head.get("To", ""), "cc": head.get("Cc", ""), "subject": head.get("Subject", ""), "reply_to": reply_handle or old.get("reply_to"),
+        info = {"to": head.get("To", ""), "cc": head.get("Cc", ""), "subject": head.get("Subject", ""), "reply_to": reply_handle or old.get("reply_to"), **({"forward": old["forward"]} if old.get("forward") else {}),
                 "files": file_ids if files is not None else old.get("files") or [], "anhänge": [n for n, _ in files] if files is not None else old.get("anhänge") or []}
         undo.note("entwurf", griff=handle.upper(), vorher=_content(m), nachher=True, info=old)
         self.ref("draft", did, info)
@@ -828,6 +890,9 @@ class Google:
             when = fmt_when(s) + (f" – {e_dt.astimezone(TZ).strftime('%H:%M')}" if e_dt else "")
         info = {"id": e["id"], "title": e.get("summary", "(ohne Titel)"), "when": when, "start": s.isoformat(),
                 "end": (e_dt or s + timedelta(hours=1)).isoformat(), "all_day": all_day, "location": e.get("location", ""), "description": (e.get("description") or "")[:500],
+                "guests": [{"mail": p.get("email", ""), "name": p.get("displayName") or p.get("email", ""), "answer": ANSWERS.get(p.get("responseStatus"), "offen")}
+                           for p in e.get("attendees") or [] if not p.get("self") and not p.get("resource")],
+                "mine": next((ANSWERS.get(p.get("responseStatus"), "offen") for p in e.get("attendees") or [] if p.get("self") and not p.get("organizer")), ""),
                 "etag": e.get("etag", ""), "series": e.get("recurringEventId"), "recurrence": e.get("recurrence") or [], "calendar": "" if not cal or cal["main"] else cal["name"]}
         info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"], **({"calendar": cal} if cal and not cal["main"] else {})})
         return info
@@ -889,6 +954,18 @@ class Google:
         new = self._req("PATCH", url, json=body)
         undo.note("termin", griff=handle, vorher=_fields(old, body), nachher=_fields(new, body))
         return self._event_info(new, cal)
+
+    def event_guests(self, handle: str, invite: list[str] = (), drop: list[str] = (), answer: str = "") -> dict:
+        """Gäste einladen oder ausladen, oder selbst auf eine Einladung antworten. Google schreibt den anderen eine Mail."""
+        url, cal = self._event_url(handle)
+        people = self._req("GET", url).get("attendees") or []
+        if answer:
+            if not any(p.get("self") for p in people):
+                raise GoogleError("Zu diesem Termin gibt es keine Einladung an dich")
+            people = [{**p, "responseStatus": next(k for k, v in ANSWERS.items() if v == answer)} if p.get("self") else p for p in people]
+        gone, there = {x.lower() for x in drop}, {p.get("email", "").lower() for p in people}
+        people = [p for p in people if p.get("email", "").lower() not in gone] + [{"email": x} for x in dict.fromkeys(invite) if x.lower() not in there]
+        return self._event_info(self._req("PATCH", url, params={"sendUpdates": "all"}, json={"attendees": people}), cal)
 
     def event_delete(self, handle: str) -> None:
         old = self._event(handle) if undo.STEPS.get() is not None else {}

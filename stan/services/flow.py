@@ -125,7 +125,7 @@ class Flow:
         from ..agent.steps import not_there
         from ..agent.tools import TOOLS
         name, bind, schema = step["tool"], step.get("bind") or {}, json.loads(json.dumps(TOOLS[step["tool"]].schema(self.ctx)))
-        fixed = {*bind, *(("reply_to", "draft") if name == "mail_draft" and "subject" in bind else ()), *(("aus", "vorlage", "aussehen") if name == "create_file" else ())}
+        fixed = {*bind, *(("reply_to", "forward", "draft") if name == "mail_draft" and "subject" in bind else ()), *(("aus", "vorlage", "aussehen") if name == "create_file" else ())}
         schema["properties"] = {k: v for k, v in schema.get("properties", {}).items() if k not in fixed}
         schema["required"] = [k for k in schema.get("required", []) if k not in fixed]
         args = {}
@@ -271,7 +271,7 @@ def resolve_input(app, scope: str, text: str, documents: list[str], limit: int) 
     return "\n\n".join(parts) or "(keine Eingabe)"
 
 
-FILE_TOOLS = ("create_file", "edit_document", "edit_table")
+FILE_TOOLS = ("create_file", "diagramm", "edit_document", "edit_table")
 
 
 def _made(app, scope: str, outputs: list[dict], files: list) -> list:

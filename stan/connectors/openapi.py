@@ -145,6 +145,13 @@ def words(op) -> str:
     return str(op.get("summary") or op.get("description") or "") if isinstance(op, dict) else ""
 
 
+def _field(p: dict) -> dict:
+    """Eine Angabe, so wie der Rest des Programms sie braucht."""
+    where = p["in"]
+    return {"name": "inhalt" if where == "body" else p["name"], "key": p["name"], "in": where, "need": bool(p.get("required")) or where == "path", "about": p.get("description"),
+            "schema": p["schema"] if isinstance(p.get("schema"), dict) else {} if where == "body" else p, "style": p.get("style"), "explode": p.get("explode"), "csv": p.get("collectionFormat")}
+
+
 class Action:
     """Eine Funktion des Dienstes, mit denselben Merkmalen wie das Werkzeug eines Fremdprogramms."""
     closed = False
@@ -158,28 +165,44 @@ class Action:
     def fields(self) -> list[dict]:
         """Wo welche Angabe hingehört: Pfad, Abfrage, Kopfzeile, Formular oder Inhalt."""
         out = {}
-        for p in [*(self.op.get("parameters") or []), *self.shared]:
-            p = self.service.at(p)
-            if isinstance(p, dict) and p.get("name") and p.get("in") in ("path", "query", "header", "formData", "body") and (p["in"], p["name"]) not in out:
-                out[p["in"], p["name"]] = {"name": "inhalt" if p["in"] == "body" else p["name"], "key": p["name"], "in": p["in"], "need": bool(p.get("required")) or p["in"] == "path",
-                                           "about": p.get("description"), "schema": p.get("schema") or p, "style": p.get("style"), "explode": p.get("explode"), "csv": p.get("collectionFormat")}
-        body = self.service.at(self.op.get("requestBody") or {})
-        kinds = body.get("content") or {}
-        if kinds:
-            kind = next((k for k in kinds if "json" in k), next(iter(kinds)))
-            out["body", ""] = {"name": "inhalt", "key": "", "in": "body", "need": bool(body.get("required")), "about": body.get("description"), "schema": (kinds[kind] or {}).get("schema") or {}, "kind": kind}
+        for p in map(self.service.at, [*(self.op.get("parameters") or []), *self.shared]):
+            if isinstance(p, dict) and p.get("name") and p.get("in") in ("path", "query", "header", "formData", "body"):
+                out.setdefault((p["in"], p["name"]), _field(p))
+        if body := self._body():
+            out["body", ""] = body
         for key in re.findall(r"\{([^{}]+)\}", self.path):  # steht im Pfad, wurde aber nirgends beschrieben
-            out.setdefault(("path", key), {"name": key, "key": key, "in": "path", "need": True, "about": None, "schema": {"type": "string"}})
+            out.setdefault(("path", key), _field({"name": key, "in": "path", "schema": {"type": "string"}}))
         names = [f["name"] for f in out.values()]
         for f in out.values():  # derselbe Name an zwei Stellen
             if names.count(f["name"]) > 1 and f["in"] != "query":
                 f["name"] = f"{f['name']}_{f['in']}"
         return list(out.values())
 
+    def _body(self) -> dict | None:
+        body = self.service.at(self.op.get("requestBody") or {})
+        kinds = body.get("content") or {}
+        if not kinds:
+            return None
+        kind = next((k for k in kinds if "json" in k), next(iter(kinds)))
+        return {**_field({**body, "name": "", "in": "body", "schema": (kinds[kind] or {}).get("schema") or {}}), "kind": kind}
+
     @cached_property
     def schema(self) -> dict:
         props = {f["name"]: {**self.service.shape(f["schema"]), **({"description": str(f["about"])[:300]} if f["about"] else {})} for f in self.fields}
         return {"type": "object", "additionalProperties": False, "properties": props, "required": [f["name"] for f in self.fields if f["need"]]}
+
+
+def _simple(node: dict, deep: int) -> dict:
+    """Art, Grenzen, Auswahl und Beschreibung einer Angabe."""
+    out = {k: node[k] for k in ("enum", "default") if node.get(k) is not None}
+    if isinstance(node.get("type"), (str, list)) and node["type"] != "file" and "enum" not in out:  # die Aufzählung sagt es genauer, und oft passt der Typ nicht dazu
+        out["type"] = node["type"]
+    if deep and node.get("description"):
+        out["description"] = str(node["description"])[:160]
+    out |= {k: node[k] for k in ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems") if isinstance(node.get(k), (int, float)) and not isinstance(node[k], bool)}
+    if node.get("format") in ("date", "date-time"):
+        out["format"] = node["format"]
+    return out
 
 
 class Service:
@@ -212,33 +235,30 @@ class Service:
         node = self.at(node)
         if not isinstance(node, dict) or deep > DEEP:
             return {}
-        out = {k: node[k] for k in ("enum", "default") if node.get(k) is not None}
-        if isinstance(node.get("type"), (str, list)) and node["type"] != "file" and "enum" not in out:  # die Aufzählung sagt es genauer, und oft passt der Typ nicht dazu
-            out["type"] = node["type"]
-        if deep and node.get("description"):
-            out["description"] = str(node["description"])[:160]
-        for k in ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"):
-            if isinstance(node.get(k), (int, float)) and not isinstance(node[k], bool):
-                out[k] = node[k]
-        if node.get("format") in ("date", "date-time"):
-            out["format"] = node["format"]
+        out = _simple(node, deep)
+        need = node.get("required")
         if isinstance(node.get("properties"), dict) and out.get("type") != "array":
             out["properties"] = {k: self.shape(v, deep + 1) for k, v in node["properties"].items() if not (isinstance(v, dict) and v.get("readOnly"))}
-            out["required"] = [k for k in node.get("required") or [] if k in out["properties"]] if isinstance(node.get("required"), list) else []
+            out["required"] = [k for k in need if k in out["properties"]] if isinstance(need, list) else []
         if out.get("type") == "array":
             out["items"] = self.shape(node.get("items") or {}, deep + 1)
-        for part in node.get("allOf") or []:
-            more = self.shape(part, deep + 1)
-            out = {**out, **more, "properties": {**out.get("properties", {}), **more.get("properties", {})}, "required": [*out.get("required", []), *more.get("required", [])]}
-        for k in ("oneOf", "anyOf"):  # „eins davon“ prüft der Dienst genauer, hier zählt nur, dass eines passt
-            if isinstance(node.get(k), list) and node[k] and all(ways := [self.shape(x, deep + 1) for x in node[k][:12]]):
-                out["anyOf"] = ways
+        out = self._joined(out, node, deep + 1)
         if node.get("nullable") or node.get("x-nullable"):
             if "enum" in out:
                 out["enum"] = [*out["enum"], None]
             elif isinstance(out.get("type"), str):
                 out["type"] = [out["type"], "null"]
         return {k: v for k, v in out.items() if v not in ([], {}) or k == "items"}
+
+    def _joined(self, out: dict, node: dict, deep: int) -> dict:
+        """Aus mehreren Teilen zusammengesetzt (allOf) oder eine von mehreren Möglichkeiten."""
+        for part in node.get("allOf") or []:
+            more = self.shape(part, deep)
+            out = {**out, **more, "properties": {**out.get("properties", {}), **more.get("properties", {})}, "required": [*out.get("required", []), *more.get("required", [])]}
+        for k in ("oneOf", "anyOf"):  # „eins davon“ prüft der Dienst genauer, hier zählt nur, dass eines passt
+            if isinstance(node.get(k), list) and node[k] and all(ways := [self.shape(x, deep) for x in node[k][:12]]):
+                out["anyOf"] = ways
+        return out
 
     def _base(self) -> str:
         s = self.spec
@@ -355,10 +375,9 @@ class Service:
                     return got.status_code, dict(got.headers), read(got, MAX_BODY)
         raise ServiceError("Zu viele Weiterleitungen")
 
-    def call(self, tool: str, args: dict) -> tuple[str, list[tuple[str, bytes, str]]]:
+    def _answer(self, a: Action, r: dict) -> tuple[int, dict, bytes]:
+        """Abschicken. Was nichts verändert, darf nach einer Störung noch einmal hin."""
         import httpx
-        a = self.tools[tool]
-        r = self._request(a, args)
         for last in (False, True):
             try:
                 status, headers, body = self._send(a.verb, r)
@@ -374,11 +393,16 @@ class Service:
             if last or not (status == 429 or a.reads and status in (502, 503, 504)) or not wait.isdigit() or int(wait) > WAIT_S:
                 break
             time.sleep(int(wait))
-        kind = headers.get("content-type", "").split(";")[0].strip().lower()
-        if status < 400 and body and not (kind.startswith("text/") or re.search(r"json|xml|yaml|javascript|x-www-form", kind)) and b"\0" in body[:4096]:
-            end = {"image/jpeg": "jpg", "audio/mpeg": "mp3"}.get(kind) or re.sub(r"[^a-z0-9]", "", kind.split("/")[-1].split("+")[0])[:8] or "bin"
-            return "", [(f"{tool[:40]}.{end}", body, kind or "application/octet-stream")]
-        text = body.decode(m[1] if (m := re.search(r"charset=[\"']?([\w-]+)", headers.get("content-type", ""))) and known(m[1]) else "utf-8", "replace")
+        return status, headers, body
+
+    def call(self, tool: str, args: dict) -> tuple[str, list[tuple[str, bytes, str]]]:
+        a = self.tools[tool]
+        status, headers, body = self._answer(a, self._request(a, args))
+        kind = headers.get("content-type", "")
+        if status < 400 and (end := _file_kind(kind, body)):
+            return "", [(f"{tool[:40]}.{end}", body, _mime(kind) or "application/octet-stream")]
+        charset = re.search(r"charset=[\"']?([\w-]+)", kind)
+        text = body.decode(charset[1] if charset and known(charset[1]) else "utf-8", "replace")
         if status >= 400:
             for k in self.keys:
                 text = text.replace(k, "…")
@@ -389,6 +413,18 @@ class Service:
         except ValueError:
             pass
         return text or f"Erledigt (HTTP {status}, ohne Inhalt)", []
+
+
+def _mime(content_type: str) -> str:
+    return content_type.split(";")[0].strip().lower()
+
+
+def _file_kind(content_type: str, body: bytes) -> str:
+    """Endung, wenn die Antwort eine Datei ist und kein Text. Sonst leer."""
+    kind = _mime(content_type)
+    if not body or kind.startswith("text/") or re.search(r"json|xml|yaml|javascript|x-www-form", kind) or b"\0" not in body[:4096]:
+        return ""
+    return {"image/jpeg": "jpg", "audio/mpeg": "mp3"}.get(kind) or re.sub(r"[^a-z0-9]", "", kind.split("/")[-1].split("+")[0])[:8] or "bin"
 
 
 def known(charset: str) -> bool:

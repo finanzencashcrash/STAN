@@ -8,8 +8,8 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from datetime import date
-from pathlib import Path
 
+from ..documents.pen import Pen
 from . import engine as E
 from .fmt import eur, eur_m, pct, short
 from .intake import FORM, art, effective, kauf_index, schwankung, sichere_entnahme, spanne
@@ -231,39 +231,6 @@ def _annahmen(s: dict) -> Iterator[str]:
 # ---------------- Grafik / PDF (PyMuPDF) ----------------
 COL = {"bank": (0.18, 0.77, 0.71), "depot": (0.23, 0.53, 1.0), "immo": (0.91, 0.77, 0.42), "red": (0.9, 0.3, 0.3),
        "arbeit": (0.62, 0.62, 0.66), "rente": (0.67, 0.47, 0.95), "mieten": (0.91, 0.77, 0.42)}
-FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"]
-
-
-def _font():
-    return next((f for f in FONTS if Path(f).exists()), None)
-
-
-class _Pen:
-    def __init__(self, page):
-        self.page = page
-        self.ff = _font()
-        if self.ff:
-            page.insert_font(fontname="stan", fontfile=self.ff)
-
-    def text(self, xy, s, size=10, color=(0, 0, 0)):
-        if not self.ff:
-            s = s.replace("€", "EUR").replace("–", "-").replace("•", "-")
-        self.page.insert_text(xy, s, fontsize=size, fontname="stan" if self.ff else "helv", color=color)
-
-
-    def wrap(self, s, size, width) -> list[str]:
-        """Umbruch zwischen Wörtern nach echter Breite."""
-        import pymupdf
-        font = pymupdf.Font(fontfile=self.ff) if self.ff else pymupdf.Font("helv")
-        out, line = [], ""
-        for w in s.replace(" €", "\u00a0€").replace(" %", "\u00a0%").split(" "):
-            if line and font.text_length(f"{line} {w}", size) > width:
-                out.append(line)
-                line = w
-            else:
-                line = f"{line} {w}".strip()
-        return [*out, line] if line else out
 
 
 class Diagramm:
@@ -374,7 +341,7 @@ def chart_png(s: dict) -> bytes:
     doc = pymupdf.open()
     page = doc.new_page(width=900, height=900)
     page.draw_rect(page.rect, color=None, fill=(0, 0, 0))
-    pen = _Pen(page)
+    pen = Pen(page)
     pen.text((30, 34), "Dein Vermögen über das Leben (heutiges Geld)", 16, (1, 1, 1))
     end = "Geld reicht bis " + str(s["endalter"]) if s["finanziert"] else f"Lücke ab {s['lueckeAlter']}"
     pen.text((30, 54), f"Mit {s['rentenalter']}: {eur(s['vermoegenBeiRente'])}   ·   {end}", 11, (0.8, 0.8, 0.8))
@@ -392,7 +359,7 @@ def report_pdf(s: dict, name: str) -> bytes:
     import pymupdf
     doc = pymupdf.open()
     page = doc.new_page(width=595, height=842)
-    pen = _Pen(page)
+    pen = Pen(page)
     pen.text((40, 52), name or "Lebensplan", 18)
     pen.text((40, 70), f"Stand {date.today().strftime('%d.%m.%Y')} · STAN · {DISCLAIMER}", 7, (0.4, 0.4, 0.4))
     kv = [("Vermögen mit " + str(s["rentenalter"]), eur(s["vermoegenBeiRente"])),
@@ -445,7 +412,7 @@ def report_pdf(s: dict, name: str) -> bytes:
     for ln in lines:
         for part in pen.wrap(ln, 7, 515):
             if yy > 815:  # viele Immobilien oder lange Erklärung: weiter auf der nächsten Seite statt unten herausfallen
-                pen = _Pen(doc.new_page(width=595, height=842))
+                pen = Pen(doc.new_page(width=595, height=842))
                 yy = 50
             pen.text((40, yy), part, 7, (0.3, 0.3, 0.3))
             yy += 11

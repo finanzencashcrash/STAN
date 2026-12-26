@@ -589,69 +589,86 @@ def kauf_index(plan: dict) -> int | None:
 
 def derive(plan: dict) -> None:
     """Abgeleitete Größen neu berechnen: Einkommensverlauf, Rente, Entnahme im Ruhestand. Idempotent."""
-    from . import engine as E
-    from .rente import anteil, rentenbezug, schaetzung
     pr = prof(plan)
-    a = pr.get("art", "angestellt")
-    infl = plan["inflation"]
+    if pr.get("anlage") == "konto" and not pr.get("rendite_fix"):
+        plan["depotRendite"] = (1 + plan["bankzins"]) / (1 + plan["inflation"]) - 1
+    _kaeufe(plan)
+    plan["gehaltswachstum"] = (1 + plan["inflation"]) * (1 + pr.get("karriere", 0.01)) - 1
+    plan["bezugsalter"] = plan["rentenalter"]
+    _einkommen(plan, pr)
+    _rente(plan, pr)
+    # Entnahme: Erspartes im Ruhestand nach und nach ausgeben (mit 10 % Puffer)
+    plan["entnahmeMonat"] = 0
+    if pr.get("ruhestand") == "ausgeben":
+        plan["entnahmeMonat"] = sichere_entnahme(plan)
+
+
+def _kaeufe(plan: dict) -> None:
+    from . import engine as E
     for o in plan["objekte"]:
         if o["aktiv"] and not o.get("bestand") and o["kaufjahr"] < plan["startjahr"]:
             o["bestand"] = True  # Kauf liegt zurück: gehört jetzt dazu (sonst stünde das Haus ohne Kredit im Plan)
-    if pr.get("anlage") == "konto" and not pr.get("rendite_fix"):
-        plan["depotRendite"] = (1 + plan["bankzins"]) / (1 + infl) - 1
     if (ki := kauf_index(plan)) is not None:
         last, kj = plan["startjahr"] + E.n_years(plan) - 1, plan["objekte"][ki]["kaufjahr"]
         for sz in plan["szenarien"]:
             if sz["name"] in ("Kauf spät", "Kauf früh"):
                 sz["kaufjahr"] = min(kj + 10, last) if sz["name"] == "Kauf spät" else plan["startjahr"]
-    real = pr.get("karriere", 0.01)
-    plan["gehaltswachstum"] = (1 + infl) * (1 + real) - 1
-    n = E.n_years(plan)
-    plan["ovEinkommen"] = []
-    plan["ovLebenskosten"] = []
-    plan["bezugsalter"] = plan["rentenalter"]
+
+
+def _bis_einstieg(plan: dict, pr: dict) -> int | None:
+    """Jahre bis zum Ende des Studiums. None: studiert nicht oder das Ende steht nicht fest."""
+    return max(0, pr["studium_ende"] - plan["startjahr"]) if pr.get("art") == "studium" and pr.get("studium_ende") else None
+
+
+def _einkommen(plan: dict, pr: dict) -> None:
+    from . import engine as E
+    plan["ovEinkommen"], plan["ovLebenskosten"] = [], []
+    tj = _bis_einstieg(plan, pr)
+    if tj is not None:
+        jahre = min(E.n_years(plan), tj)
+        plan["netto"] = (pr.get("studium_netto") or 2300) / (1 + pr.get("karriere", 0.01)) ** tj  # damit beim Einstieg real genau das Einstiegsgehalt ankommt
+        plan["ovEinkommen"] = [(pr.get("netto") or 0) * 12] * jahre
+        if pr.get("kosten_spaeter") is not None:  # heute wie angegeben, danach das Leben mit Gehalt
+            plan["fixkosten"], plan["variableKosten"] = max(0, pr["kosten_spaeter"] - plan["miete"]), 0
+            plan["ovLebenskosten"] = [(pr.get("kosten_jetzt") or 0) * 12] * jahre
+    elif pr.get("art") != "rente":
+        plan["netto"] = pr.get("netto", plan["netto"])
+
+
+def _rente(plan: dict, pr: dict) -> None:
+    a = pr.get("art", "angestellt")
     beginn = pr.get("arbeitsbeginn")
     if beginn is None:
         beginn = min(plan["startalter"], 27 if a == "beamter" else 20)
-    if a == "studium" and pr.get("studium_ende"):
-        tj = max(0, pr["studium_ende"] - plan["startjahr"])
-        jetzt = pr.get("netto") or 0
-        ziel = pr.get("studium_netto") or 2300
-        plan["netto"] = ziel / (1 + real) ** tj  # damit beim Einstieg real genau das Einstiegsgehalt ankommt
-        plan["ovEinkommen"] = [jetzt * 12 if t < tj else None for t in range(min(n, tj))]
-        if pr.get("kosten_spaeter") is not None:  # heute wie angegeben, danach das Leben mit Gehalt
-            plan["fixkosten"], plan["variableKosten"] = max(0, pr["kosten_spaeter"] - plan["miete"]), 0
-            plan["ovLebenskosten"] = [(pr.get("kosten_jetzt") or 0) * 12] * min(n, tj)
-    elif a != "rente":
-        plan["netto"] = pr.get("netto", plan["netto"])
     if a == "rente":
-        plan["rentenalter"] = plan["startalter"]
-        plan["nettorente"] = pr.get("rente_fix", plan["nettorente"])
+        plan["rentenalter"], plan["nettorente"] = plan["startalter"], pr.get("rente_fix", plan["nettorente"])
         pr["rente_erklaerung"] = "Rente wie angegeben."
     elif pr.get("rente_fix") is not None:
-        basis, ra = pr.setdefault("rente_fix_alter", plan["rentenalter"]), plan["rentenalter"]  # der Betrag galt für dieses Rentenalter
-        voll = anteil(basis, beginn, a)
-        plan["nettorente"] = round(pr["rente_fix"] * (anteil(ra, beginn, a) / voll if voll and ra != basis else 1))
-        plan["bezugsalter"] = rentenbezug(ra, beginn, a)
-        pr["rente_erklaerung"] = ("Rente wie angegeben" + (f", umgerechnet von {basis} auf {ra} (Beitragsjahre und Abschläge)." if ra != basis else ".")
-                                  + (f" Gezahlt wird sie erst ab {plan['bezugsalter']}, bis dahin rechne ich die Krankenversicherung "
-                                     f"(mindestens etwa {eur(A.KV_SELBST_MONAT)} im Monat) mit ein." if plan["bezugsalter"] > ra else ""))
+        _rente_angegeben(plan, pr, a, beginn)
     else:
-        if a == "studium" and pr.get("studium_ende"):
-            beginn = plan["startalter"] + max(0, pr["studium_ende"] - plan["startjahr"])
-        basis = pr.get("studium_netto") if a == "studium" else (pr.get("netto") or plan["netto"])
-        alter_basis = beginn if a == "studium" else plan["startalter"]
-        jahr_basis = plan["startjahr"] + (alter_basis - plan["startalter"])
-        s = schaetzung(art="selbststaendig" if a == "selbststaendig" else ("beamter" if a == "beamter" else "angestellt"),
-                       netto_monat=basis or 0, alter=alter_basis, startjahr=jahr_basis, rentenalter=plan["rentenalter"],
-                       arbeitsbeginn=beginn, gehaltswachstum=plan["gehaltswachstum"], inflation=infl,
-                       renteninfo_brutto=pr.get("renteninfo") or None)
-        plan["nettorente"], plan["bezugsalter"] = round(s["monat"]), s["bezug"]
-        pr["rente_erklaerung"] = s["erklaerung"]
-    # Entnahme: Erspartes im Ruhestand nach und nach ausgeben (mit 10 % Puffer)
-    plan["entnahmeMonat"] = 0
-    if pr.get("ruhestand") == "ausgeben":
-        plan["entnahmeMonat"] = sichere_entnahme(plan)
+        _rente_geschaetzt(plan, pr, a, beginn)
+
+
+def _rente_angegeben(plan: dict, pr: dict, a: str, beginn: int) -> None:
+    from .rente import anteil, rentenbezug
+    basis, ra = pr.setdefault("rente_fix_alter", plan["rentenalter"]), plan["rentenalter"]  # der Betrag galt für dieses Rentenalter
+    voll = anteil(basis, beginn, a)
+    plan["nettorente"] = round(pr["rente_fix"] * (anteil(ra, beginn, a) / voll if voll and ra != basis else 1))
+    plan["bezugsalter"] = rentenbezug(ra, beginn, a)
+    pr["rente_erklaerung"] = ("Rente wie angegeben" + (f", umgerechnet von {basis} auf {ra} (Beitragsjahre und Abschläge)." if ra != basis else ".")
+                              + (f" Gezahlt wird sie erst ab {plan['bezugsalter']}, bis dahin rechne ich die Krankenversicherung "
+                                 f"(mindestens etwa {eur(A.KV_SELBST_MONAT)} im Monat) mit ein." if plan["bezugsalter"] > ra else ""))
+
+
+def _rente_geschaetzt(plan: dict, pr: dict, a: str, beginn: int) -> None:
+    from .rente import schaetzung
+    beginn = plan["startalter"] + tj if (tj := _bis_einstieg(plan, pr)) is not None else beginn
+    alter = beginn if a == "studium" else plan["startalter"]
+    s = schaetzung(art=a if a == "beamter" else "selbststaendig" if a == "selbststaendig" else "angestellt",
+                   netto_monat=(pr.get("studium_netto") if a == "studium" else pr.get("netto") or plan["netto"]) or 0, alter=alter,
+                   startjahr=plan["startjahr"] + (alter - plan["startalter"]), rentenalter=plan["rentenalter"], arbeitsbeginn=beginn,
+                   gehaltswachstum=plan["gehaltswachstum"], inflation=plan["inflation"], renteninfo_brutto=pr.get("renteninfo") or None)
+    plan["nettorente"], plan["bezugsalter"], pr["rente_erklaerung"] = round(s["monat"]), s["bezug"], s["erklaerung"]
 
 
 def spanne(P: dict, vol: float, pfade: int) -> dict:

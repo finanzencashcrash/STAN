@@ -31,9 +31,9 @@ log = logging.getLogger("stan.skills")
 NAME_RE = r"^[a-z][a-z0-9_-]{1,39}$"
 # Werkzeuge, die ein Skill-Schritt nutzen darf (nur über den Executor bzw. lesend)
 SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search", "mail_read", "mail_draft",
-               "mail_send", "calendar_list", "calendar_add", "add_task", "set_reminder", "calc", "github_search",
+               "mail_send", "calendar_list", "calendar_add", "calendar_guests", "add_task", "set_reminder", "calc", "github_search",
                "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
-               "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
+               "job_search", "diagramm", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
                "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news",
                "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards", "bewerbungen", "vertraege", "erweiterung", "programm"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt

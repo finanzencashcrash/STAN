@@ -63,7 +63,7 @@ def draft_problem(body: str) -> str | None:
 # ---------------- Mail ----------------
 def _draft(app, a, scope):
     _need(app, "drafts")
-    if not a.get("draft") and not a.get("body"):
+    if not a.get("draft") and not a.get("body") and not a.get("forward"):
         raise OperationError("Es fehlt der Text (body)")
     bad = draft_problem(a["body"]) if a.get("body") else ""
     if bad:
@@ -79,7 +79,7 @@ def _draft(app, a, scope):
         info = _call(app.google.draft_update, a["draft"], to=a.get("to") or None, cc=a.get("cc"), subject=a.get("subject") or None, body=a.get("body") or None,
                      files=files if "attachments" in a else None, file_ids=ids, reply_handle=a.get("reply_to"))
     else:
-        info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a["body"], a.get("reply_to"), a.get("cc"), files, ids)
+        info = _call(app.google.draft_create, a.get("to", ""), a.get("subject", ""), a.get("body", ""), a.get("reply_to"), a.get("cc"), files, ids, a.get("forward"))
     names = info.get("alle_anhänge", [n for n, _ in files])
     return OpResult({"entwurf": info["handle"], "an": info["to"] or "(noch leer – Adresse in Gmail eintragen oder mir nennen)",
                      **({"cc": info["cc"]} if info.get("cc") else {}), "betreff": info["subject"], **({"anhänge": names} if names else {}),
@@ -91,7 +91,7 @@ def _draft_there(app, a, scope, since):
     if a.get("draft"):  # Ändern: zweimal dasselbe ist wie einmal
         return None
     for d in app.google.drafts(5)[0]:
-        if _same(d["body"], a["body"]) and (not a.get("to") or a["to"] in d["to"]):
+        if (_same(d["body"], a["body"]) if not a.get("forward") else f"Betreff: {app.google.resolve(a['forward'], 'mail')[1].get('subject', '')}" in d["body"]) and (not a.get("to") or a["to"] in d["to"]):
             return {"entwurf": d["handle"], "an": d["to"] or "(noch leer)", "betreff": d["subject"], **({"anhänge": d["attachments"]} if d["attachments"] else {})}
     return None
 
@@ -101,6 +101,8 @@ def _same(a: str, b: str) -> bool:
 
 
 def _draft_describe(app, a, scope):
+    if a.get("forward"):
+        return f"Gmail-Entwurf an {a.get('to') or '?'}", f"An: {a.get('to') or '?'}\nWeiterleitung von {a['forward']}\n\n{a.get('body', '')}"
     tgt = a.get("to") or (f"Antwort auf {a['reply_to']}" if a.get("reply_to") else "?")
     return f"Gmail-Entwurf an {tgt}", f"An: {tgt}\nBetreff: {a.get('subject', '')}\n\n{a.get('body') or '(Text bleibt)'}"
 
@@ -395,7 +397,7 @@ def _update(app, a, scope):
         raise OperationError("Keine Änderung angegeben")
     info = _call(app.google.event_patch, cur["handle"], body)
     beside = _beside(_call(app.google.events, when["_from"], when["_to"]), when, info) if times else {}
-    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"], **beside}, target_ref=f"gcal:{a['event']}")
+    return OpResult({"termin": info["handle"], "wann": info["when"], "titel": info["title"], **beside, **_untold(info)}, target_ref=f"gcal:{a['event']}")
 
 
 def _delete_describe(app, a, scope):
@@ -411,7 +413,42 @@ def _delete(app, a, scope):
     gone = _call(app.google.series, cur) if a.get("serie") else cur
     _call(app.google.event_delete, gone["handle"])
     return OpResult({"gelöscht": a["event"], "titel": cur["title"], "wann": cur["when"], **({"umfang": "ganze Serie"} if gone is not cur else
-                                                                                            {"umfang": "nur dieser eine Termin der Serie"} if cur["series"] else {})}, target_ref=f"gcal:{a['event']}")
+                                                                                            {"umfang": "nur dieser eine Termin der Serie"} if cur["series"] else {}), **_untold(cur)}, target_ref=f"gcal:{a['event']}")
+
+
+# ---------------- Gäste ----------------
+def _guests(info: dict) -> str:
+    return ", ".join(f"{g['name']} ({g['answer']})" for g in info["guests"])
+
+
+def _untold(info: dict) -> dict:
+    """Google sagt Gästen von einer Änderung nichts, solange man es nicht will. Wer davon wissen muss, entscheidet der Owner."""
+    return {"gäste": _guests(info), "hinweis": "Die Gäste wissen davon noch nichts. Bescheid geben ginge mit mail_draft"} if info["guests"] else {}
+
+
+def _invite_describe(app, a, scope):
+    cur = _call(app.google.event_get, a["event"])
+    who = [f"{word}: {', '.join(a[k])}" for k, word in (("einladen", "Einladen"), ("ausladen", "Ausladen")) if a.get(k)]
+    if not who:
+        raise OperationError("Wen einladen oder ausladen?")
+    return f"{'; '.join(who)} zu {cur['title']} ({cur['when']})", "\n".join([f"Termin: {cur['title']}", f"Wann: {cur['when']}", *([f"Ort: {cur['location']}"] if cur["location"] else []), *who, "Google schreibt ihnen eine Mail."])
+
+
+def _invite(app, a, scope):
+    _need(app, "confirmed_writes")
+    info = _call(app.google.event_guests, a["event"], a.get("einladen") or [], a.get("ausladen") or [])
+    return OpResult({"termin": info["handle"], "titel": info["title"], "wann": info["when"], "gäste": _guests(info)}, target_ref=f"gcal:{a['event']}")
+
+
+def _answer_describe(app, a, scope):
+    cur = _call(app.google.event_get, a["event"])
+    return f"Einladung mit „{a['antwort']}“ beantworten: {cur['title']} ({cur['when']})", f"Termin: {cur['title']}\nWann: {cur['when']}\nAntwort: {a['antwort']}"
+
+
+def _answer(app, a, scope):
+    _need(app, "confirmed_writes")
+    info = _call(app.google.event_guests, a["event"], answer=a["antwort"])
+    return OpResult({"termin": info["handle"], "titel": info["title"], "wann": info["when"], "deine_antwort": info["mine"]}, target_ref=f"gcal:{a['event']}")
 
 
 # ---------------- Websuche ----------------
@@ -459,7 +496,7 @@ def register(ex) -> None:
         "type": "object", "additionalProperties": False,
         "properties": {"to": {"type": "string", "maxLength": 500}, "cc": {"type": "string", "maxLength": 500},
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
-                       "reply_to": HANDLE, "draft": HANDLE,
+                       "reply_to": HANDLE, "forward": HANDLE, "draft": HANDLE,
                        "attachments": {"type": "array", "maxItems": 15, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
         _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
@@ -510,6 +547,14 @@ def register(ex) -> None:
                                               "properties": {"event": HANDLE, "serie": {"type": "boolean"}}},
                           _delete, roles={"owner", "runtime"}, approval=_event_approval, external=True,
                           describe=_delete_describe, target_state=_event_state, side_effects=["Google-Kalender löschen"]))
+    ex.register(Operation("calendar.invite", {"type": "object", "additionalProperties": False, "required": ["event"],
+                                              "properties": {"event": HANDLE, **{k: {"type": "array", "minItems": 1, "maxItems": 50, "items": ADDR} for k in ("einladen", "ausladen")}}},
+                          _invite, roles={"owner", "runtime"}, approval="always", external=True, describe=_invite_describe, target_state=_event_state,
+                          side_effects=["Google schreibt den Gästen"]))
+    ex.register(Operation("calendar.answer", {"type": "object", "additionalProperties": False, "required": ["event", "antwort"],
+                                              "properties": {"event": HANDLE, "antwort": {"enum": ["ja", "nein", "vielleicht"]}}},
+                          _answer, roles={"owner", "runtime"}, approval=below(DIRECT), external=True, describe=_answer_describe,
+                          side_effects=["Google sagt dem Einladenden Bescheid"]))
     ex.register(Operation("web.search", {"type": "object", "additionalProperties": False, "required": ["query"],
                                          "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 300},
                                                         "max": {"type": "integer", "minimum": 1, "maximum": 20},

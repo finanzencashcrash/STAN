@@ -87,50 +87,66 @@ def _minutes(a: dict, r: dict) -> int | None:
     return max(5, int((bis - von).total_seconds() // 60 // max(1, a["fragen_am_tag"] / (a.get("fragen") or r["fragen"]) - 1 or 1)))
 
 
+def _course_new(app, a, scope):
+    cs, doc = app.courses, (a.get("document_id") or "").upper() or None
+    if not a.get("titel"):
+        raise OperationError("titel fehlt")
+    _future(a.get("pruefung"))
+    if doc and not app.documents.manifest(scope, doc):
+        raise OperationError(f"Dokument {doc} gibt es nicht")
+    if same := next((c for c in cs.list(scope) if c["title"].lower() == a["titel"].lower() or doc and c["document_id"] == doc), None):
+        raise OperationError(f"Den Kurs gibt es schon: {same['kurs']} {same['title']}. Mit was=aendern anpassen.")
+    try:
+        c = cs.create(scope, a["titel"], doc, a.get("ziel", ""), a.get("pruefung", ""))
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    if a.get("gewicht") or a.get("kapitel"):
+        c = cs.change(c, weight=a.get("gewicht"), focus=a.get("kapitel"))
+    if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen")):
+        _set_rhythm(cs, a)
+    return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet, danach kommen die Fragen von selbst. „frag mich ab“ geht jederzeit."}, target_ref=c["kurs"])
+
+
+def _course_edit(app, a, scope):
+    cs, c = app.courses, _course(app, a, scope)
+    _future(a.get("pruefung"))
+    if a.get("kapitel") and not any(cs.in_focus({**c, "focus": a["kapitel"]}, u) for u in cs.units(c)):
+        raise OperationError(f"Kapitel nicht gefunden. Es gibt: {', '.join(dict.fromkeys(u['chapter'] or u['title'] for u in cs.units(c)))[:1500]}")
+    c = cs.change(c, title=a.get("titel"), goal=a.get("ziel"), exam=a.get("pruefung"), weight=a.get("gewicht"), focus=a.get("kapitel"), status=a.get("status"))
+    cs.prepare_ahead()
+    return OpResult(cs.overview(c), target_ref=c["kurs"])
+
+
+def _course_only(app, a, scope):
+    """Nur diese Kurse laufen, die anderen pausieren (oder wieder alle)."""
+    cs, all_ = app.courses, a["was"] == "alle"
+    refs, known = ["alle"] if all_ else a.get("kurse") or [], {c["kurs"] for c in app.courses.list(scope)}
+    if not refs or not all_ and not {r.upper() for r in refs} <= known:
+        raise OperationError(f"kurse fehlt oder unbekannt. Vorhanden: {', '.join(sorted(known)) or 'keine'}")
+    cs.only(scope, refs)
+    cs.prepare_ahead()
+    return OpResult({"laufen_abwechselnd": [c["title"] for c in cs.list(scope, "aktiv")], "pausieren": [c["title"] for c in cs.list(scope, "pausiert")]})
+
+
+def _course_rhythm(app, a, scope):
+    cs = app.courses
+    return OpResult({"takt": rhythm_text(_set_rhythm(cs, a)), "tempo": {c["title"]: p for c in cs.list(scope, "aktiv") if (p := cs.pace(c))}})
+
+
+def _course_was_right(app, a, scope):
+    k = app.learning.last_was_right(scope)
+    if not k:
+        raise OperationError("Es gibt keine bewertete Antwort")
+    return OpResult({"korrigiert": app.learning.get(k)["question"]})
+
+
+COURSE = {"anlegen": _course_new, "aendern": _course_edit, "nur": _course_only, "alle": _course_only, "takt": _course_rhythm, "war_richtig": _course_was_right}
+
+
 def _course_change(app, a, scope):
-    cs, was = app.courses, a["was"]
-    if was == "anlegen":
-        if not a.get("titel"):
-            raise OperationError("titel fehlt")
-        _future(a.get("pruefung"))
-        doc = (a.get("document_id") or "").upper() or None
-        if doc and not app.documents.manifest(scope, doc):
-            raise OperationError(f"Dokument {doc} gibt es nicht")
-        if same := next((c for c in cs.list(scope) if c["title"].lower() == a["titel"].lower() or doc and c["document_id"] == doc), None):
-            raise OperationError(f"Den Kurs gibt es schon: {same['kurs']} {same['title']}. Mit was=aendern anpassen.")
-        try:
-            c = cs.create(scope, a["titel"], doc, a.get("ziel", ""), a.get("pruefung", ""))
-        except ValueError as exc:
-            raise OperationError(str(exc)) from exc
-        if a.get("gewicht") or a.get("kapitel"):
-            c = cs.change(c, weight=a.get("gewicht"), focus=a.get("kapitel"))
-        if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen")):
-            _set_rhythm(cs, a)
-        return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet, danach kommen die Fragen von selbst. „frag mich ab“ geht jederzeit."}, target_ref=c["kurs"])
-    if was == "aendern":
-        c = _course(app, a, scope)
-        _future(a.get("pruefung"))
-        if a.get("kapitel") and not any(cs.in_focus({**c, "focus": a["kapitel"]}, u) for u in cs.units(c)):
-            raise OperationError(f"Kapitel nicht gefunden. Es gibt: {', '.join(dict.fromkeys(u['chapter'] or u['title'] for u in cs.units(c)))[:1500]}")
-        c = cs.change(c, title=a.get("titel"), goal=a.get("ziel"), exam=a.get("pruefung"), weight=a.get("gewicht"), focus=a.get("kapitel"), status=a.get("status"))
-        cs.prepare_ahead()
-        return OpResult(cs.overview(c), target_ref=c["kurs"])
-    if was in ("nur", "alle"):
-        refs = ["alle"] if was == "alle" else a.get("kurse") or []
-        known = {c["kurs"] for c in cs.list(scope)}
-        if not refs or was == "nur" and not {r.upper() for r in refs} <= known:
-            raise OperationError(f"kurse fehlt oder unbekannt. Vorhanden: {', '.join(sorted(known)) or 'keine'}")
-        cs.only(scope, refs)
-        cs.prepare_ahead()
-        return OpResult({"laufen_abwechselnd": [c["title"] for c in cs.list(scope, "aktiv")], "pausieren": [c["title"] for c in cs.list(scope, "pausiert")]})
-    if was == "takt":
-        return OpResult({"takt": rhythm_text(_set_rhythm(cs, a)), "tempo": {c["title"]: p for c in cs.list(scope, "aktiv") if (p := cs.pace(c))}})
-    if was == "war_richtig":
-        k = app.learning.last_was_right(scope)
-        if not k:
-            raise OperationError("Es gibt keine bewertete Antwort")
-        return OpResult({"korrigiert": app.learning.get(k)["question"]})
-    raise OperationError(f"{was} geht so nicht")
+    if a["was"] not in COURSE:
+        raise OperationError(f"{a['was']} geht so nicht")
+    return COURSE[a["was"]](app, a, scope)
 
 
 def _set_rhythm(cs, a: dict) -> dict:

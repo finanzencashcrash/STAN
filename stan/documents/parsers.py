@@ -7,6 +7,7 @@ Keine erfundenen Seitenzahlen: Formate ohne Seiten bekommen Abschnitts-/Absatzan
 
 from __future__ import annotations
 
+import codecs
 import csv
 import datetime as _dt
 import html
@@ -14,6 +15,7 @@ import io
 import logging
 import re
 import struct
+import time
 import zipfile
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -25,6 +27,7 @@ from . import ocr, office
 log = logging.getLogger("stan.documents")
 MAX_PDF_PAGES = 2000
 MAX_SHEET_ROWS = 200_000
+TABLE_SECONDS = 20  # so lange je Datei gründlich nach Tabellen suchen, danach nur noch schnell
 MAX_ZIP_EXPANSION = 300 * 1024 * 1024
 
 
@@ -47,6 +50,7 @@ class Table:
     origin: str          # z. B. "sheet:Noten!A1:F25"
     header_row: int = 1
     formulas: dict[str, str] = field(default_factory=dict)  # Zelle -> Formel
+    lines: list[int] = field(default_factory=list)  # in welcher Zeile der Datei jede Datenzeile steht (leere dazwischen zählen dort mit)
 
 
 @dataclass
@@ -62,59 +66,89 @@ class Parsed:
 
 
 # ---------------- Typerkennung über Inhalt ----------------
-BY_NAME = {".eml": "mail", ".ics": "calendar", ".vcf": "contacts"}
+BY_NAME = {".eml": "mail", ".emlx": "mail", ".mht": "mail", ".mhtml": "mail", ".mbox": "mbox", ".ics": "calendar", ".vcs": "calendar", ".vcf": "contacts", ".csv": "csv", ".tsv": "csv",
+           ".html": "html", ".htm": "html", ".xhtml": "html", ".fb2": "fb2"}
+SOUND = (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".amr", ".wma")
+# Die ersten Bytes verraten das Format zuverlässiger als der Name
+MAGIC = ((b"%PDF", "pdf"), (b"\x89PNG", "image"), (b"\xff\xd8\xff", "image"), (b"II*\0", "image"), (b"MM\0*", "image"), (b"GIF8", "image"), (b"OggS", "audio"), (b"fLaC", "audio"),
+         (b"\x1aE\xdf\xa3", "audio"), (b"ID3", "audio"), (b"#!AMR", "audio"), (b"\x30\x26\xb2\x75", "audio"), (b"SQLite format 3\0", "sqlite"), (b"MZ\x90\0", "binary"), (b"\x7fELF", "binary"),
+         (bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3"), "onenote"), (b"BEGIN:VCALENDAR", "calendar"), (b"BEGIN:VCARD", "contacts"),
+         *((m, "archive") for m in (b"\x1f\x8b", b"\x1f\x9d", b"BZh", b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18", b"MSCF\0", b"LZIP",
+                                    b"!<arch>\n", b"xar!")))
+PHOTO = (b"heic", b"heix", b"hevc", b"mif1", b"msf1", b"avif")
 
 
 def sniff_kind(data: bytes, filename: str) -> str:
     ext = Path(filename).suffix.lower()
-    head = data[:16]
-    if head.startswith(b"%PDF"):
-        return "pdf"
-    if head.startswith(b"PK\x03\x04"):
-        try:
-            names = zipfile.ZipFile(io.BytesIO(data)).namelist()
-        except (zipfile.BadZipFile, ValueError, NotImplementedError, struct.error):  # beschädigt: parse holt heraus, was geht
-            names = [m[1].decode("latin-1") for m in re.finditer(rb"PK\x03\x04.{26}([\w\[][ -~]{0,200})", data, re.S)]
-        for folder, kind in (("xl/", "xlsx"), ("word/", "docx"), ("ppt/", "pptx")):
-            if any(n.startswith(folder) for n in names):
-                return kind
-        return "office" if ext in office.TARGET else "epub" if ext == ".epub" or any(n.startswith("META-INF/container.xml") for n in names) else "archive"
-    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return "office" if office.old_kind(data) else "ole"
-    if head.startswith(b"{\\rtf"):
-        return "office"
-    if head.startswith(b"\x89PNG") or head[:3] == b"\xff\xd8\xff" or head[:4] in (b"II*\x00", b"MM\x00*") \
-            or head[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if data.startswith(b"PK\x03\x04"):
+        return _zipped(data, ext)
+    if kind := next((k for start, k in MAGIC if data.startswith(start)), None):
+        return kind
+    if old := office.old_kind(data):
+        return "msg" if old == ".msg" else "office"
+    if data[:8] == office.OLE:
+        return "ole"
+    if data[:4] == b"RIFF" or data[4:8] == b"ftyp":
+        return "image" if data[8:12] in (b"WEBP", *PHOTO) else "audio"
+    if data[:2] == b"BM" and len(data) > 30 and struct.unpack_from("<I", data, 14)[0] in (12, 40, 52, 56, 64, 108, 124):
         return "image"
-    if head[:2] == b"\x1f\x8b" or data[257:262] == b"ustar":
+    if data[60:68] in (b"BOOKMOBI", b"TEXtREAd"):
+        return "kindle"
+    if data[257:262] == b"ustar" or data[32769:32774] == b"CD001":
         return "archive"
-    if head[:4] in (b"OggS", b"fLaC", b"RIFF", b"\x1aE\xdf\xa3") or head[:3] == b"ID3" or head[4:8] == b"ftyp" \
-            or ext in (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac"):
+    if b"%PDF-" in data[:1024]:  # manche Programme schreiben etwas davor
+        return "pdf"
+    if ext in SOUND:
         return "audio"
-    if ext in (".csv", ".tsv"):
-        return "csv"
-    if ext in (".html", ".htm"):
-        return "html"
-    if ext in BY_NAME or head.startswith((b"BEGIN:VCALENDAR", b"BEGIN:VCARD")):
-        return BY_NAME.get(ext) or ("calendar" if head.startswith(b"BEGIN:VCAL") else "contacts")
+    if ext == ".dbf":
+        return "dbf"
+    if ext in BY_NAME:
+        return BY_NAME[ext]
+    if encoding(data[:65536]) is None:
+        return "binary"
+    return "office" if ext in office.TARGET else "text"
+
+
+def _zipped(data: bytes, ext: str) -> str:
     try:
-        data[:65536].decode("utf-8")
-        return "text"
-    except UnicodeDecodeError:
+        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+    except (zipfile.BadZipFile, ValueError, NotImplementedError, struct.error):  # beschädigt: parse holt heraus, was geht
+        names = [m[1].decode("latin-1") for m in re.finditer(rb"PK\x03\x04.{26}([\w\[][ -~]{0,200})", data, re.S)]
+    if "xl/workbook.bin" in names:
+        return "office"
+    for folder, kind in (("xl/", "xlsx"), ("word/", "docx"), ("ppt/", "pptx")):
+        if any(n.startswith(folder) for n in names):
+            return kind
+    if ext in office.TARGET:
+        return "office"
+    if ext in (".docx", ".xlsx", ".pptx") and "[Content_Types].xml" in names:  # abgeschnitten, bevor der Inhalt kam
+        return ext[1:]
+    if ext == ".epub" or any(n.startswith("META-INF/container.xml") for n in names):
+        return "epub"
+    return "xps" if any(n.startswith("FixedDocSeq") or n.endswith(".fdseq") for n in names) else "archive"
+
+
+def encoding(data: bytes) -> str | None:
+    """Womit sich diese Bytes als Text lesen lassen. None: Das ist kein Text."""
+    for mark, enc in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(mark):
+            return enc
+    if data.count(0) > len(data) // 50:  # viele Nullen: Windows-Text ohne Kennung am Anfang, sonst gar keiner
+        even, odd = data[0::2].count(0), data[1::2].count(0)
+        return "utf-16-le" if odd > 20 * even and odd > len(data) // 5 else "utf-16-be" if even > 20 * odd and even > len(data) // 5 else None
+    said = re.search(rb"""(?i)(?:charset|encoding)\s*=\s*["']?\s*([\w-]{3,20})""", data[:2048])
+    for enc in ("utf-8", said[1].decode() if said else None, "cp1252"):
         try:
-            data[:65536].decode("cp1252")
-            return "csv" if ext in (".csv", ".tsv") else "text"
-        except UnicodeDecodeError:
-            return "binary"
+            if enc:
+                codecs.getincrementaldecoder(enc)().decode(data)  # ein am Ende angeschnittenes Zeichen ist kein Fehler
+                return enc
+        except (UnicodeError, LookupError):
+            continue
+    return None
 
 
 def _decode(data: bytes) -> str:
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
+    return data.decode(encoding(data) or "latin-1", "replace")
 
 
 # ---------------- Text / Markdown / HTML ----------------
@@ -172,6 +206,7 @@ def parse_html(data: bytes, filename: str) -> Parsed:
 def parse_pdf(data: bytes, filename: str) -> Parsed:
     import pymupdf
 
+    pymupdf.TOOLS.mupdf_display_errors(False)  # was nicht zu lesen war, steht in den Hinweisen, nicht zu Tausenden im Protokoll
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -180,38 +215,40 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
         raise ParseError("PDF ist passwortgeschützt")
     if doc.page_count > MAX_PDF_PAGES:
         raise ParseError(f"PDF hat {doc.page_count} Seiten (Limit {MAX_PDF_PAGES})")
+    from . import beside
     p = Parsed("pdf", "pymupdf", pymupdf.VersionBind)
-    empty_pages = 0
+    without, spent = 0, 0.0
     for i, page in enumerate(doc, start=1):
-        text = page.get_text("text").strip()
+        text, heading = page.get_text("text").strip(), ""
         if len(text) < 20 or _is_scan(page, text):
-            seen = _ocr_page(page)
-            if len(text) < 20 or seen and len(seen) > len(text):
-                empty_pages += 1
-            if seen and len(seen) > len(text):
-                p.segments.append(Segment(f"page:{i}", seen, "OCR"))
-                p.needs_review = True
-                continue
-            if len(text) < 20:
-                continue
-        p.tables += _page_tables(page, i)
-        p.segments.append(Segment(f"page:{i}", text))
+            seen = _ocr_page(page) or ""
+            if len(seen) > len(text):
+                text, heading, p.needs_review = seen, "OCR", True
+            without += bool(heading or not text)
+        if not heading and text:
+            began = time.monotonic()
+            p.tables += _page_tables(page, i, quick=spent > TABLE_SECONDS)
+            spent += time.monotonic() - began
+        if text := "\n\n".join(filter(None, (text, beside.pdf_page(page)))):
+            p.segments.append(Segment(f"page:{i}", text, heading))
     p.title_hint = ((doc.metadata or {}).get("title") or "").strip() or None
-    if empty_pages and empty_pages == doc.page_count and not p.segments:
-        p.warnings.append("Scan-PDF ohne Textlayer und ohne verfügbare OCR")
+    beside.add_files(p, beside.pdf_files(doc))
+    if without and not p.segments:
+        p.warnings.append("Auf den Seiten ist kein Text zu erkennen" if ocr.engine() else "Scan-PDF ohne Textlayer und ohne verfügbare OCR")
         p.needs_review = True
-    elif empty_pages:
-        p.warnings.append(f"{empty_pages} Seite(n) ohne Textlayer")
+    elif without:
+        p.warnings.append(f"{without} Seite(n) ohne Textlayer")
     return p
 
 
-def _page_tables(page, no: int) -> list[Table]:
+def _page_tables(page, no: int, quick: bool = False) -> list[Table]:
     """Tabellen einer Seite, zusätzlich zum Text. Neuere Fassungen von PyMuPDF sehen dafür jede Seite mit einem eigenen Modell an, das dauert auf der CPU
-    Sekunden je Seite. Deshalb nur, wo überhaupt etwas nach Tabelle aussieht: Bei einem Buch sind das wenige Seiten."""
+    Sekunden je Seite. Deshalb nur, wo überhaupt etwas nach Tabelle aussieht: Bei einem Buch sind das wenige Seiten. quick lässt das Modell weg und findet
+    nur noch Tabellen mit gezogenen Linien, zehnmal so schnell."""
     if not _looks_tabular(page):
         return []
     try:
-        found = [t.extract() for t in page.find_tables().tables]
+        found = [t.extract() for t in page.find_tables(**({"use_layout": False} if quick else {})).tables]
     except Exception as exc:
         log.info("Tabellen auf Seite %d nicht gelesen: %s", no, exc)
         return []
@@ -268,8 +305,7 @@ def _ocr_page(page) -> str | None:
         return None
 
 
-# ---------------- DOCX / PPTX (ohne Zusatzpakete, ohne Makros) ----------------
-W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+# ---------------- PPTX (ohne Zusatzpakete, ohne Makros) ----------------
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
 
@@ -282,66 +318,6 @@ def _safe_zip(data: bytes) -> zipfile.ZipFile:
         if i.filename.startswith("/") or ".." in i.filename.split("/"):
             raise ParseError("Archiv enthält unzulässige Pfade")
     return z
-
-
-def parse_docx(data: bytes, filename: str) -> Parsed:
-    z = _safe_zip(data)
-    root = ET.fromstring(z.read("word/document.xml"))
-    md_lines: list[str] = []
-    p = Parsed("docx", "stan-docx", "1")
-    t_count = 0
-    body = root.find(f"{W}body")
-
-    def para(node) -> str:
-        """Text eines Absatzes mit Zeilenumbrüchen und Tabulatoren."""
-        return "".join("\n" if t.tag in (f"{W}br", f"{W}cr") else "\t" if t.tag == f"{W}tab" and not t.attrib else (t.text or "")
-                       for t in node.iter() if t.tag in (f"{W}t", f"{W}br", f"{W}cr", f"{W}tab")).strip()
-
-    def flat(nodes):  # Inhaltssteuerelemente (Vorlagen) auspacken
-        for n in nodes:
-            if n.tag == f"{W}sdt":
-                inner = n.find(f"{W}sdtContent")
-                yield from flat(inner if inner is not None else [])
-            else:
-                yield n
-
-    for el in flat(body if body is not None else []):
-        if el.tag == f"{W}p":
-            style = el.find(f"{W}pPr/{W}pStyle")
-            sval = style.get(f"{W}val", "") if style is not None else ""
-            text = para(el)
-            if not text:
-                md_lines.append("")
-                continue
-            m = re.match(r"(?i)(heading|überschrift|title)\s*(\d?)", sval)
-            if m:
-                lvl = int(m.group(2) or 1)
-                md_lines.append(f"{'#' * min(lvl, 6)} {text}")
-                if p.title_hint is None:
-                    p.title_hint = text
-            else:
-                md_lines.append(text)
-        elif el.tag == f"{W}tbl":
-            t_count += 1
-            rows = []
-            for tr in el.iter(f"{W}tr"):
-                rows.append(["\n".join(x for x in (para(q) for q in tc.iter(f"{W}p")) if x) for tc in tr.findall(f"{W}tc")])
-            if len(rows) > 1:
-                p.tables.append(Table(f"Tabelle {t_count}", rows[0], rows[1:], f"table:{t_count}"))
-            # Inhalt auch als Text: Lebensläufe und Briefe sind oft mit Tabellen gesetzt
-            for r in rows[:300]:
-                line = " | ".join(c.replace("\n", "; ") for c in r if c)
-                if line:
-                    md_lines.append(line)
-            if len(rows) > 300:
-                md_lines.append(f"(… und {len(rows) - 300} weitere Zeilen, vollständig in Tabelle {t_count})")
-            md_lines.append("")
-    for n in sorted(x for x in z.namelist() if re.match(r"word/header\d*\.xml$", x))[:3]:  # Kontaktdaten im Briefkopf
-        head = [t for t in (para(q) for q in ET.fromstring(z.read(n)).iter(f"{W}p")) if t]
-        if head:
-            md_lines[:0] = [*dict.fromkeys(head), ""]
-    p.segments = _split_markdown("\n".join(md_lines))
-    return p
 
 
 def parse_pptx(data: bytes, filename: str) -> Parsed:
@@ -371,6 +347,8 @@ def parse_pptx(data: bytes, filename: str) -> Parsed:
 
 # ---------------- XLSX / CSV ----------------
 def _cell_value(v):
+    if isinstance(v, _dt.datetime) and v.time() == _dt.time():  # Excel kennt keinen Tag ohne Uhrzeit. Ein Datum bleibt ein Datum, sonst findet es keine Abfrage
+        return v.date().isoformat()
     if isinstance(v, (_dt.datetime, _dt.date, _dt.time)):
         return v.isoformat()
     return v
@@ -386,11 +364,26 @@ def _detect_header(rows: list[list]) -> int:
     return 0
 
 
+def _usual(data: bytes) -> bytes:
+    """„Strict Open XML“, eine Speicheroption von Excel, benennt dieselben Dinge anders. Umbenannt liest sie jedes Programm."""
+    z = _safe_zip(data)
+    if b"purl.oclc.org/ooxml" not in z.read("xl/workbook.xml"):
+        return data
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as n:
+        for i in z.infolist():
+            part = z.read(i)
+            if i.filename.endswith((".xml", ".rels")):
+                part = re.sub(rb"http://purl\.oclc\.org/ooxml/(\w+)/", lambda m: b"http://schemas.openxmlformats.org/" + m[1] + b"/2006/", part)
+            n.writestr(i.filename, part)
+    return out.getvalue()
+
+
 def parse_xlsx(data: bytes, filename: str) -> Parsed:
     import openpyxl
     from openpyxl.utils import get_column_letter
 
-    _safe_zip(data)
+    data = _usual(data)
     try:
         wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
         wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
@@ -419,7 +412,8 @@ def parse_xlsx(data: bytes, filename: str) -> Parsed:
         width = max(len(r) for r in rows)
         cols = [str(header[j]).strip() if j < len(header) and header[j] not in (None, "") else f"spalte_{get_column_letter(j+1)}"
                 for j in range(width)]
-        body = [r + [None] * (width - len(r)) for r in rows[h + 1:] if any(v not in (None, "") for v in r)]
+        lines = [i for i, r in enumerate(rows[h + 1:], h + 2) if any(v not in (None, "") for v in r)]
+        body = [rows[i - 1] + [None] * (width - len(rows[i - 1])) for i in lines]
         formulas: dict[str, str] = {}
         ws_f = wb_f[ws.title]
         for i, r in enumerate(ws_f.iter_rows(values_only=True)):
@@ -429,7 +423,7 @@ def parse_xlsx(data: bytes, filename: str) -> Parsed:
                 if isinstance(v, str) and v.startswith("="):
                     formulas[f"{get_column_letter(j+1)}{i+1}"] = v
         origin = f"sheet:{ws.title}!A{h+1}:{get_column_letter(width)}{len(rows)}"
-        p.tables.append(Table(ws.title, cols, body, origin, header_row=h + 1, formulas=formulas))
+        p.tables.append(Table(ws.title, cols, body, origin, header_row=h + 1, formulas=formulas, lines=lines))
         if h > 0:
             pre = " | ".join(str(v) for r in rows[:h] for v in r if v not in (None, ""))
             if pre:
@@ -445,6 +439,8 @@ def _parse_number(s: str):
         return None
     if re.fullmatch(r"-?\d{1,3}(\.\d{3})+(,\d+)?", t) or re.fullmatch(r"-?\d+,\d+", t):
         t = t.replace(".", "").replace(",", ".")
+    if re.match(r"-?0\d", t) or not re.fullmatch(r"-?(\d+\.?\d*|\.\d+)", t):  # Postleitzahl, Telefon- oder Kundennummer: Die Null vorn gehört dazu
+        return s
     try:
         d = Decimal(t)
         return int(d) if d == d.to_integral_value() and "." not in t else float(d)
@@ -452,7 +448,8 @@ def _parse_number(s: str):
         return s
 
 
-def parse_csv(data: bytes, filename: str) -> Parsed:
+def csv_rows(data: bytes) -> tuple[list[list[str]], type[csv.Dialect]]:
+    """Alle nicht leeren Zeilen und wie die Datei geschrieben ist (Trennzeichen, Anführungszeichen)."""
     text = _decode(data)
     try:
         dialect = csv.Sniffer().sniff(text[:8192], delimiters=";,\t|")
@@ -460,8 +457,12 @@ def parse_csv(data: bytes, filename: str) -> Parsed:
         class dialect(csv.excel):  # noqa: N801 – lokale Variante, globales csv.excel bleibt unverändert
             delimiter = ";" if text.count(";") > text.count(",") else ","
     csv.field_size_limit(10**9)
-    rows = list(csv.reader(io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")), dialect))
-    rows = [r for r in rows if any(c.strip() for c in r)]
+    rows = csv.reader(io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")), dialect)
+    return [r for r in rows if any(c.strip() for c in r)], dialect
+
+
+def parse_csv(data: bytes, filename: str) -> Parsed:
+    rows, _ = csv_rows(data)
     if not rows:
         raise ParseError("leere CSV")
     width = max(len(r) for r in rows)
@@ -474,23 +475,23 @@ def parse_csv(data: bytes, filename: str) -> Parsed:
 
 # ---------------- Bild / Audio ----------------
 def parse_image(data: bytes, filename: str) -> Parsed:
+    from .chart import annotation
+    if said := annotation(data):  # selbst gezeichnet: Die Zahlen dahinter stehen drin
+        p = Parsed("image", "stan-chart", "1")
+        p.segments.append(Segment("image:data", said, "Diagramm"))
+        return p
     p = Parsed("image", "tesseract", "n/a", needs_review=True)
     if not ocr.engine():
         p.warnings.append("Keine OCR installiert (deploy/ocr.sh ausführen)")
         return p
     try:
-        from PIL import Image
-        img = Image.open(io.BytesIO(data))
-        img.load()
-        if img.width * img.height > 80_000_000:
-            raise ParseError("Bild zu groß")
-        text = ocr.read(img)
+        text = ocr.read(ocr.picture(data))
         if text:
             p.segments.append(Segment("image:ocr", text, "OCR"))
         p.warnings.append("OCR-Text: Zahlen vor Verwendung prüfen" if text else "Auf dem Bild steht kein Text")
         p.needs_review = False  # ein Foto ohne Schrift ist in Ordnung
-    except ParseError:
-        raise
+    except ImportError:
+        p.warnings.append("Für iPhone-Fotos (HEIC) fehlt ein Baustein: bash ~/stan/deploy/ocr.sh")
     except Exception as exc:
         p.warnings.append(f"OCR fehlgeschlagen: {exc}")
     return p
@@ -521,22 +522,49 @@ def parse_audio(data: bytes, filename: str, tmp_dir: Path | None = None) -> Pars
 
 
 PARSERS = {
-    "text": parse_text, "html": parse_html, "pdf": parse_pdf, "docx": parse_docx, "pptx": parse_pptx,
+    "text": parse_text, "html": parse_html, "pdf": parse_pdf, "pptx": parse_pptx,
     "xlsx": parse_xlsx, "csv": parse_csv, "image": parse_image, "audio": parse_audio,
 }
 
 
+def _converted(data: bytes, filename: str) -> Parsed:
+    """Über LibreOffice. Geht das nicht oder kommt nichts dabei heraus, gibt es bei manchen Formaten noch einen eigenen Weg."""
+    ext = office.old_kind(data) or (".xlsb" if data[:2] == b"PK" and b"xl/workbook.bin" in data else Path(filename).suffix.lower())
+    p, why = None, None
+    try:
+        new, to = office.convert(data, ext)
+        p = parse(new, f"{Path(filename).stem}.{to}", to)
+    except OSError as exc:
+        why = ParseError(f"{ext} ließ sich nicht öffnen: {exc}. Als .docx, .xlsx oder PDF geht es")
+    except ParseError as exc:
+        why = exc
+    if p is None or not (p.segments or p.tables):
+        p = _otherwise(data, ext) or p
+    if p is None:
+        raise why
+    p.warnings.append(f"aus {ext} umgewandelt")
+    return p
+
+
+def _otherwise(data: bytes, ext: str) -> Parsed | None:
+    if ext == ".rtf":
+        from .outlook import rtf_text
+        text = rtf_text(data)
+        return Parsed("docx", "stan-rtf", "1", _split_markdown(text)) if text else None
+    if data[:2] == b"PK":  # Pages, Numbers und Keynote legen oft eine Vorschau als PDF bei
+        try:
+            return parse_pdf(_safe_zip(data).read("QuickLook/Preview.pdf"), "vorschau.pdf")
+        except (KeyError, ParseError, zipfile.BadZipFile):
+            pass
+    return None
+
+
 def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
     kind = kind or sniff_kind(data, filename)
+    if kind in ("office", "ole") and office.encrypted(data):
+        raise ParseError("Die Datei ist mit einem Passwort geschützt")
     if kind == "office":
-        ext = ".rtf" if data[:5] == b"{\\rtf" else office.old_kind(data) or Path(filename).suffix.lower()
-        try:
-            data, to = office.convert(data, ext)
-        except OSError as exc:
-            raise ParseError(f"{ext} ließ sich nicht öffnen: {exc}. Als .docx, .xlsx oder PDF geht es") from exc
-        p = parse(data, f"{Path(filename).stem}.{to}", to)
-        p.warnings.append(f"aus {ext} umgewandelt")
-        return p
+        return _converted(data, filename)
     if kind == "ole":
         raise ParseError("Format nicht unterstützt oder Datei beschädigt: keine Word-, Excel- oder PowerPoint-Datei darin")
     from .more import MORE
@@ -544,7 +572,11 @@ def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")
     try:
-        return fn(data, filename)
+        p = fn(data, filename)
+        if kind in ("docx", "xlsx", "pptx"):
+            from .beside import Office
+            Office(data, p).read()
+        return p
     except ParseError as exc:
         why = exc
     except Exception as exc:  # Die Bibliotheken werfen bei kaputten Dateien alles Mögliche. Nach außen gibt es nur „gelesen“ oder einen verständlichen Grund

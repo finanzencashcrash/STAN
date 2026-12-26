@@ -56,6 +56,8 @@ class Vision:
             return {"kurz": raw[:300], "beschreibung": raw, "ordner": "", "titel": ""}
 
     def _ask(self, system: str, data: bytes, mime: str, q: str, extra: dict | None = None) -> str:
+        from ..documents.ocr import plain
+        data, mime = plain(data)
         body = {"messages": [{"role": "system", "content": system},
                              {"role": "user", "content": [
                                  {"type": "image_url",
@@ -81,4 +83,4 @@ class Vision:
 
 def image_mime(filename: str) -> str | None:
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    return {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}.get(ext)
+    return {"jpg": "image/jpeg", "tif": "image/tiff"}.get(ext) or (f"image/{ext}" if ext in ("jpeg", "png", "webp", "heic", "heif", "avif", "tiff", "bmp", "gif") else None)

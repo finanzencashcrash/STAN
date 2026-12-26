@@ -185,6 +185,10 @@ def cmd_extension(args) -> int:
 def cmd_eval(args) -> int:
     """Durchläufe mit dem echten Modell in einer Wegwerf-Umgebung; eigene Daten bleiben unberührt."""
     from .config import load_config
+    if args.denken:
+        from .puzzles import run
+        run(load_config(args.config, args.root), args.denken, args.verbose)
+        return 0
     from .evaluate import run
     return run(load_config(args.config, args.root), args.nr or None, args.verbose)
 
@@ -674,6 +678,7 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_worker)
     s = sub.add_parser("eval", help="Echte Aufträge mit deinem Modell durchspielen (simuliertes Postfach, eigene Daten unberührt)")
     s.add_argument("nr", nargs="*", type=int, help="nur diese Fälle, z. B. 8 9")
+    s.add_argument("--denken", nargs="?", type=int, const=2, help="stattdessen Rechen- und Knobelaufgaben, je zweimal: ohne und mit Programmen und Bedenkzeit (Zahl = Durchgänge zu je 10 Aufgaben)")
     s.add_argument("-v", "--verbose", action="store_true", help="Verlauf immer zeigen")
     s.set_defaults(fn=cmd_eval)
     s = sub.add_parser("kairos", help="Kairos-Verbindung: token | status")

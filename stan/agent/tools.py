@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..calc import finance
+from ..documents.chart import KINDS
 from ..ops import trust
 from ..services.learn import SOURCES as SKILL_SOURCES
 from ..services import own
@@ -157,7 +158,7 @@ def _exec(ctx, op: str, args: dict) -> str:
                      **({"schon_offen": older, "dazu": "Ist eine davon damit hinfällig: selbstkontrolle was=zurueckziehen"} if older and ctx.conv is not None else {}),
                      "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
-        ctx.record(op, "erledigt", text=brief(r.data) + (f" (nr {r.undo})" if r.undo else ""))
+        ctx.record(op, "erledigt", text=", ".join(x for x in (brief(r.data), r.undo and f"nr {r.undo}") if x))
         return _fmt({"status": "erledigt", "ergebnis": r.data, **({"nr": r.undo} if r.undo else {})})
     ctx.record(op, "fehler", text=r.message or r.status)
     return _fmt({"status": r.status, "fehler": r.message})
@@ -409,6 +410,16 @@ def t_create_file(ctx, a):
     return _fmt(r)
 
 
+def t_chart(ctx, a):
+    a = {k: v for k, v in a.items() if v not in (None, "", [], "T0")}
+    ids = [x for x in (a.pop("dataset_id", None), *a.pop("join_dataset_ids", [])) if x]
+    r = json.loads(_exec(ctx, "document.chart", {**a, **({"dataset_ids": ids} if ids else {})}))
+    if r.get("status") == "erledigt":
+        new = r["ergebnis"]["document_id"]
+        r["hinweis"] = f"{_attach(ctx, new)} geht automatisch mit deiner Antwort an den Owner. In einem Dokument steht es mit ![Titel]({new})."
+    return _fmt(r)
+
+
 def t_edit_document(ctx, a):
     out = _exec(ctx, "document.edit", {k: v for k, v in a.items() if v not in (None, "", [])})
     r = json.loads(out)
@@ -519,15 +530,20 @@ def t_send(ctx, a):
 
 
 def t_edit_table(ctx, a):
-    out = _exec(ctx, "table.edit", {k: v for k, v in a.items() if v not in (None, "")})
+    a = {k: v for k, v in a.items() if v not in (None, "", [], "D0", "T0")}
+    a = {k: v for k, v in a.items() if k not in (("document_id", "sheet", "edits") if a.get("sql") else ("dataset_id", "sql"))}
+    out = _exec(ctx, "table.edit", a)
     r = json.loads(out)
     if r.get("status") != "erledigt":
-        ctx.touch(a["document_id"])
+        if a.get("document_id"):
+            ctx.touch(a["document_id"])
         return out
-    new = r["ergebnis"]["document_id"]
+    if "ersetzt" not in r["ergebnis"]:
+        return out
+    new, old = r["ergebnis"]["document_id"], r["ergebnis"]["ersetzt"]
     name = _attach(ctx, new)
     ctx.files = [f for f in ctx.files[:-1] if f[0] != name] + ctx.files[-1:]
-    r["hinweis"] = f"Geändert, die neue Fassung hat die Kennung {new} (vorher {a['document_id']}) und geht automatisch an den Owner." + _old_copies(ctx, r)
+    r["hinweis"] = f"Geändert, die neue Fassung hat die Kennung {new} (vorher {old}) und geht automatisch an den Owner." + _old_copies(ctx, r)
     return _fmt(r)
 
 
@@ -705,7 +721,8 @@ def t_cal_list(ctx, a):
     end = datetime.fromisoformat(a["to"]).replace(tzinfo=BERLIN) + timedelta(days=1) if a.get("to") else start + timedelta(days=7)
     evs = ctx.app.google.events(start, end, a.get("query"))
     return _fmt({"termine": [{"id": e["handle"], "titel": e["title"], "wann": e["when"], "ort": e["location"], **({"kalender": e["calendar"]} if e["calendar"] else {}),
-                              **({"serie": True} if e["series"] else {})}
+                              **({"serie": True} if e["series"] else {}), **({"gäste": [f"{g['name']} ({g['answer']})" for g in e["guests"][:20]]} if e["guests"] else {}),
+                              **({"deine_antwort": e["mine"]} if e["mine"] else {})}
                              for e in evs], "zeitraum": f"{start.date()} bis {(end - timedelta(days=1)).date()}",
                  **({"hinweis": "Nur die ersten 250 Termine. Für die späteren den Zeitraum ab dem letzten hier abfragen."} if len(evs) >= 250 else {})})
 
@@ -748,6 +765,15 @@ def t_cal_add(ctx, a):
 
 def t_cal_change(ctx, a):
     return _exec(ctx, "calendar.update", _on_weekday(a, ctx))
+
+
+def t_cal_guests(ctx, a):
+    a = {k: v for k, v in a.items() if v}
+    if a.get("antwort"):
+        return _exec(ctx, "calendar.answer", {k: a[k] for k in ("event", "antwort")})
+    if a.get("einladen") and (new := _unseen_addresses(ctx, ", ".join(a["einladen"]))):
+        return _fmt({"fehler": f"{masked(new)} steht nirgends. Adresse suchen (mail_search) oder den Owner fragen."})
+    return _exec(ctx, "calendar.invite", a)
 
 
 def t_cal_delete(ctx, a):
@@ -1219,17 +1245,22 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("forget", "Eintrag (N…) von der Merkliste streichen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": _fact_ids(c)}}}, t_forget, owner_only=True),
+    Tool("diagramm", "Diagramm zeichnen und dem Owner schicken: Werte per dataset_id + sql oder als daten (Zeilen „Monat;Ausgaben“, erste = Namen). Erste Spalte = Achse, jede weitere eine Reihe.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["titel"], "properties": {
+             "titel": {"type": "string", "minLength": 1, "maxLength": 160}, "art": {"enum": KINDS}, "daten": {"type": "string", "maxLength": 12000}, "einheit": {"type": "string", "maxLength": 20},
+             "dataset_id": {"enum": _ds_ids(c)}, "sql": {"type": "string", "maxLength": 2000}, "join_dataset_ids": {"type": "array", "items": {"enum": _ds_ids(c)}, "maxItems": 3}}},
+         t_chart, owner_only=True, arg_tokens=3000),
     Tool("create_file", "Datei erstellen und dem Owner schicken. content = Markdown "
-         "(# Überschrift, **fett**, Listen, | Tabelle |). format: pdf für alles, was jemand liest oder bekommt, docx zum Bearbeiten, xlsx/csv für Tabellen, md/txt nur auf Wunsch, jede andere Textart (html, ics, json, py …) mit ihrer Endung, content ist dann die Datei selbst. "
+         "(# Überschrift, **fett**, Listen, | Tabelle |, Bild ![Titel](D…)). format: pdf für alles, was jemand liest oder bekommt, docx zum Bearbeiten, pptx (jede Überschrift eine Folie), xlsx/csv für Tabellen, md/txt nur auf Wunsch, jede andere Textart (html, ics, json, py …) mit ihrer Endung, content ist dann die Datei selbst. "
          "aus = D… statt content: vorhandenes Dokument umwandeln. vorlage = D…, dessen Gestaltung gelten soll; aussehen = eigene Gestaltung als CSS "
-         "(@page margin, body, p, h1, .erster = Block ganz oben, .datum, .betreff). Summen und Schnitte vorher mit calc oder table_query rechnen.",
+         "(@page margin, body, p, h1, .erster = Block ganz oben, .datum, .betreff).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
              "content": {"type": "string", "minLength": 1, "maxLength": 12000}, "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
              "aussehen": {"type": "string", "maxLength": 1500}}}, t_create_file, owner_only=True, arg_tokens=4200),
-    Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, txt, csv, json, html, ics …) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
-         "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel des Owners: edit_table.",
+    Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, csv, html …) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
+         "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel: edit_table.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "anhaengen": {"type": "string", "maxLength": 12000},
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
@@ -1276,9 +1307,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("send_message", "WhatsApp an eine andere Person senden, mit dateien auch Dokumente (braucht Owner-Freigabe). Nie an den Owner: Deine Antwort oder der Bericht kommt von allein bei ihm an.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["to", "text"], "properties": {
              "to": {"type": "string", "pattern": r"^\d{6,16}$"}, "text": S, "dateien": {"type": "array", "maxItems": 5, "items": {"enum": _doc_ids(c)}}}}, t_send, owner_only=True),
-    Tool("edit_table", "Zellen einer Excel ändern (die alte Fassung bleibt erhalten).",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id", "sheet", "edits"],
-                    "properties": {"document_id": {"enum": _doc_ids(c)}, "sheet": S, "note": {"type": "string"},
+    Tool("edit_table", "Excel oder CSV ändern (alte Fassung bleibt). Zeilen: dataset_id + sql, ein UPDATE, DELETE oder INSERT auf T…, auch viele nach Bedingung; "
+         "Formeln und Summen wandern mit. Einzelne Zellen einer Excel: document_id + sheet + edits.",
+         lambda c: {"type": "object", "additionalProperties": False,
+                    "properties": {"dataset_id": {"enum": _ds_ids(c)}, "sql": {"type": "string", "maxLength": 4000}, "document_id": {"enum": _doc_ids(c)}, "sheet": S,
                                    "edits": {"type": "array", "minItems": 1, "maxItems": 50, "items": {
                                        "type": "object", "additionalProperties": False, "required": ["cell", "value"],
                                        "properties": {"cell": {"type": "string", "pattern": r"^[A-Z]{1,3}[1-9]\d*$"},
@@ -1291,11 +1323,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("mail_read", "Eine Mail samt Anhängen vollständig lesen (Kennung M…). Mit mit_verlauf auch die darunter zitierten älteren Mails, mit links auch die Links (z. B. Stellen aus Job-Mails).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "mit_verlauf": {"type": "boolean"}, "links": {"type": "boolean"}}}, t_mail_read, owner_only=True),
-    Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet). Antwort: reply_to=M…, neue Mail: to+subject. "
-         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen vorhandenen Entwurf: nur angeben, was sich ändert (body dann komplett, attachments ersetzt deine Anhänge; "
-         "was der Owner in Gmail selbst angehängt hat, bleibt). „keine“ entfernt cc bzw. alle Anhänge.",
+    Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet). Antwort: reply_to=M…, weiterleiten: forward=M… samt Anhängen, body dann nur eigene Worte, neue Mail: to+subject. "
+         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen Entwurf: nur angeben, was sich ändert (body dann komplett, attachments ersetzt deine Anhänge). "
+         "„keine“ entfernt cc bzw. alle Anhänge.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
-             "reply_to": {"enum": _handles(c, "mail")}, "to": {"type": "string"}, "cc": {"type": "string"},
+             "reply_to": {"enum": _handles(c, "mail")}, "forward": {"enum": _handles(c, "mail")}, "to": {"type": "string"}, "cc": {"type": "string"},
              "subject": {"type": "string"}, "body": {"type": "string", "minLength": 1}, "draft": {"enum": _handles(c, "draft")},
              "attachments": {"type": "array", "maxItems": 15, "items": {"enum": [*_doc_ids(c), NOTHING]}}}}, t_mail_draft, owner_only=True),
     Tool("mail_drafts", "Entwürfe in Gmail ansehen (ENT…), auch die der Owner selbst angefangen hat; mit draft einen ganz.",
@@ -1338,8 +1370,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("calendar_list", "Google-Kalender lesen (sonst: heute + 7 Tage).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
-    Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen. Ohne start = ganztägig, "
-         "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until (alle 3 Wochen: weekly, alle=3), date = erster Termin; nie einzeln eintragen. Nennt der Owner einen Wochentag, weekday mitgeben.",
+    Tool("calendar_add", "Termin eintragen. Ohne start = ganztägig, "
+         "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until (alle 3 Wochen: weekly, alle=3), date = erster Termin. Genannter Wochentag: weekday mitgeben.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
              "title": S, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
@@ -1354,6 +1386,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
              "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
              "description": {"type": "string"}, "reminder_min": {"type": "integer", "minimum": 0}, "serie": {"type": "boolean"}}}, t_cal_change, owner_only=True, like="calendar_add"),
+    Tool("calendar_guests", "Gäste eines Termins (K…) einladen oder ausladen (Mailadressen), oder mit antwort auf eine Einladung zu- oder absagen. Google schreibt ihnen.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
+             "event": {"enum": _handles(c, "event")}, "einladen": {"type": "array", "items": S}, "ausladen": {"type": "array", "items": S},
+             "antwort": {"enum": ["ja", "nein", "vielleicht"]}}}, t_cal_guests, owner_only=True),
     Tool("calendar_delete", "Termin löschen (K…). serie=true löscht die ganze Serie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
              "event": {"enum": _handles(c, "event")}, "serie": {"type": "boolean"}}}, t_cal_delete, owner_only=True),
@@ -1387,8 +1423,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
          t_make_cards),
-    Tool("set_reminder", "Erinnerung per WhatsApp planen. text nennt die Sache selbst (aus dem Gespräch), z. B. „Müll rausbringen“. Zeit: in_minutes ODER date+time (Europe/Berlin, "
-                         "Datumshilfe nutzen; genannter Wochentag: weekday mitgeben). Wiederholen: recur, dazu alle=N für jedes N-te Mal (alle 3 Monate: monthly, alle=3) und bis = letzter Tag.",
+    Tool("set_reminder", "Erinnerung per WhatsApp planen. text nennt die Sache selbst (aus dem Gespräch), z. B. „Müll rausbringen“. Zeit: in_minutes ODER date+time ("
+                         "genannter Wochentag: weekday mitgeben). Wiederholen: recur, dazu alle=N für jedes N-te Mal (alle 3 Monate: monthly, alle=3) und bis = letzter Tag.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE, "weekday": WEEKDAY, "time": HHMM,
              "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
@@ -1439,7 +1475,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,39}$"}, "title": {"type": "string", "minLength": 3, "maxLength": 120},
              "purpose": {"type": "string", "minLength": 5, "maxLength": 1200},
              "text": {"type": "string", "minLength": 20, "maxLength": 9000}}}, t_skill_write, owner_only=True, arg_tokens=2600),
-    Tool("skill_edit", "Vorhandenen Skill ändern, ohne ihn neu zu schreiben: Textstellen (ersetzen, anhaengen), Name, Titel, Zweck, Eingabe, Dokumente. version=N holt eine frühere Fassung zurück, "
+    Tool("skill_edit", "Skill ändern: Textstellen (ersetzen, anhaengen), Name, Titel, Zweck, Eingabe, Dokumente. version=N holt eine frühere Fassung zurück, "
          "auch von gelöschten. Einzelne Schritte eines Ablaufs: skill_edit_step.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,39}$"}, "neuer_name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,39}$"},
@@ -1453,10 +1489,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "name": _have(_skill_names(c))}}, t_skill_delete, owner_only=True),
     Tool("skill_save", "Festen Hintergrund-Ablauf anlegen oder ersetzen (immer gleiche Schrittkette auf eine Eingabe). Schritte: instruction + optional EIN tool; "
                        "uses = Daten des Schritts (eingabe, schrittN, Dokument-IDs); bind = Werkzeug-Argument fest aus "
-                       "eingabe/schrittN (z. B. body=schritt3, attachments=schritt6,D3). show=true: Ergebnis dem Owner zeigen. Lange Vorlagen (Workflow, Humanizer, Lebenslauf) NICHT "
+                       "eingabe/schrittN (z. B. body=schritt3, attachments=schritt6,D3). show=true: Ergebnis dem Owner zeigen. Lange Vorlagen NICHT "
                        "abschreiben, sondern als Dokument in documents + uses.",
          _skill_def_schema, t_skill_save, owner_only=True, arg_tokens=2600),
-    Tool("skill_edit_step", "Einen Schritt eines Ablaufs ändern, einfügen (action=insert) oder löschen (action=delete); vorher mit skill_show ansehen. uses/bind wie bei skill_save, "
+    Tool("skill_edit_step", "Einen Schritt eines Ablaufs ändern, einfügen oder löschen; vorher skill_show. uses/bind wie bei skill_save, "
          "bind auch fest (format \"=pdf\") oder auf ein Dokument (vorlage \"D9\"). Nicht Genanntes bleibt.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name", "step"], "properties": {
              "name": _have(_skill_names(c)), "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS},
@@ -1534,7 +1570,7 @@ TOOLS.update({t.name: t for t in [
          t_check_create, owner_only=True, arg_tokens=900),
     Tool("check_list", "Vorhandene Prüfaufgaben mit Nummer, Zeitplan und letztem Ergebnis.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_check_list, owner_only=True),
-    Tool("check_change", "Prüfaufgabe ändern (action=change), pausieren, fortsetzen oder löschen. instruction immer ganz (check_list zeigt die bisherige); skill=keine löst den Ablauf davon.",
+    Tool("check_change", "Prüfaufgabe ändern, pausieren, fortsetzen oder löschen. instruction immer ganz (check_list zeigt die bisherige); skill=keine löst den Ablauf davon.",
          _check_schema(["id", "action"], {"id": lambda c: _have(_check_ids(c)),
                                           "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}}),
          t_check_change, owner_only=True, arg_tokens=900, like="check_create"),
@@ -1545,25 +1581,32 @@ TOOLS.update({t.name: t for t in [
 
 
 # ---------------- Programme und Bedenkzeit ----------------
+def _saved_program(app, name: str) -> str | None:
+    sk = app.skills.get(name) if name else None
+    return sk["text"] if sk and sk.get("kind") == "programm" else None
+
+
+def _keep_program(ctx, a: dict) -> str:
+    """Als eigenes Werkzeug behalten. Ergebnis ist die Zeile dazu für das Modell."""
+    name = a["name"]
+    r = json.loads(_exec(ctx, "skill.save_program", {"program": {"name": name, "title": name, "goal": a["zweck"], "input": a.get("angaben") or "keine", "text": a["code"]}}))
+    return f"\n[Als „{name}“ behalten]" if r.get("status") == "erledigt" else f"\n[Nicht behalten: {r.get('fehler') or r.get('zusammenfassung')}]"
+
+
 def t_program(ctx, a):
     from . import program
-    name, code = a.get("name") or "", a.get("code") or ""
+    name = a.get("name") or ""
+    code = a.get("code") or _saved_program(ctx.app, name)
     if not code:
-        sk = ctx.app.skills.get(name) if name else None
-        if not sk or sk.get("kind") != "programm":
-            have = [s["name"] for s in ctx.app.skills.list() if s.get("kind") == "programm"]
-            return _fmt({"fehler": f"Ein Programm „{name}“ gibt es nicht. Vorhanden: {', '.join(have) or 'keines'}. Mit code ein neues schreiben."})
-        code = sk["text"]
+        have = [s["name"] for s in ctx.app.skills.list() if s.get("kind") == "programm"]
+        return _fmt({"fehler": f"Ein Programm „{name}“ gibt es nicht. Vorhanden: {', '.join(have) or 'keines'}. Mit code ein neues schreiben."})
     before = len(ctx.actions or [])
     out, why = program.run(ctx, code, a.get("args") or {})
     did = any(x["status"] == "erledigt" for x in (ctx.actions or [])[before:])
     if why:
         ctx.record("programm", "fehler", text=why)
         return _fmt({"fehler": why, "ausgabe": out[-4000:], "hinweis": ("Was bis dahin geändert wurde, bleibt: nur noch den Rest machen. " if did else "") + "Programm berichtigen und noch einmal."})
-    note = ""
-    if a.get("code") and name and a.get("zweck"):
-        r = json.loads(_exec(ctx, "skill.save_program", {"program": {"name": name, "title": name, "goal": a["zweck"], "input": a.get("angaben") or "keine", "text": code}}))
-        note = f"\n[Als „{name}“ behalten]" if r.get("status") == "erledigt" else f"\n[Nicht behalten: {r.get('fehler') or r.get('zusammenfassung')}]"
+    note = _keep_program(ctx, a) if a.get("code") and name and a.get("zweck") else ""
     ctx.record("programm", "erledigt" if did else "gelesen", text=name)
     return (out or "(keine Ausgabe: mit print() ausgeben, was du wissen willst)") + note
 
@@ -1707,8 +1750,7 @@ def t_research(ctx, a):
 TOOLS.update({t.name: t for t in [
     Tool("lebensplan", "Lebensfinanzplan (Rente, Vermögen, Kaufen oder Mieten) für den Fragenden. was=starten (Fragen "
          "beginnen), weiter (pausierten Fragebogen fortsetzen), zeigen, frage (alles zum fertigen Plan: was wäre wenn, ändern, "
-         "Variante übernehmen; frage=…), pdf, grafik, genauer, neu, varianten (gespeicherte Pläne), loeschen (fragt nach). Nur wenn jemand selbst seinen Plan will – nicht bei Anzeigen "
-         "oder Mails, die das Wort nur enthalten.",
+         "Variante übernehmen; frage=…), pdf, grafik, genauer, neu, varianten (gespeicherte Pläne), loeschen (fragt nach). Nur wenn jemand selbst seinen Plan will.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
              "was": {"enum": ["starten", "weiter", "zeigen", "frage", "pdf", "grafik", "genauer", "neu", "varianten", "loeschen"]},
              "frage": {"type": "string", "maxLength": 300}}}, t_lebensplan),
@@ -1716,7 +1758,7 @@ TOOLS.update({t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
     Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen: fragt von selbst regelmäßig ab, erklärt, wiederholt Schwaches, plant bis zur Prüfung. "
-         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen (Stand, Schwächen, Kapitel), aendern (kurs + was neu ist; kapitel = nur diese, [] = wieder alle; "
+         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen, aendern (kurs + was neu ist; kapitel = nur diese, [] = wieder alle; "
          "gewicht = kommt öfter dran; status), nur (kurse = nur diese laufen), alle (wieder alle), takt (alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
          "von, bis, tage, an, pause_bis; 10 Minuten Lernen sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (letzte Bewertung war zu streng), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
@@ -1726,10 +1768,10 @@ TOOLS.update({t.name: t for t in [
 ]})
 
 
-ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delete",
+ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_guests", "calendar_delete",
               "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_drafts", "mail_draft_delete", "mail_send", "mail_mark", "ads_scan", "mail_trash_senders", "mail_trash",
               "set_reminder", "list_reminders", "change_reminder", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
-              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
+              "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "diagramm", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
               "table_query", "describe_table", "edit_table", "trading_stats", "calc", "programm", "nachdenken",
               "remember", "forget", "memory", "add_task", "task_done", "rueckgaengig", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
               "chat_search", "send_message",
@@ -1855,20 +1897,20 @@ def _with_was(options: list[str], props: dict) -> dict:
 
 
 TOOLS["bewerbungen"] = Tool(
-    "bewerbungen", "Liste der Bewerbungen mit Stand: zeigen, eintragen, aendern (nr), loeschen (nr). "
+    "bewerbungen", "Liste der Bewerbungen mit Stand. "
     "Gesendete und eingehende Mails ändern den Stand von selbst. Passende Stellen, die du für den Owner findest, als „gefunden“ eintragen, vorher hier nachsehen, worauf er sich schon beworben hat.",
     lambda c: _with_was(["zeigen", "eintragen", "aendern", "loeschen"], APPLICATION), t_applications, owner_only=True)
 
 TOOLS["vertraege"] = Tool(
-    "vertraege", "Verträge, Abos und echte Ausgaben: auswerten (document_id = Kontoauszug als PDF, CSV oder Excel; findet Abos und feste Kosten), zeigen (alle mit Kosten und Kündigungsfrist), "
-    "ausgaben (Schnitt je Monat und Kategorie), eintragen, aendern (nr), loeschen (nr). Frist: kuendigen_bis, oder laeuft_bis mit frist_tage und verlaengert_monate; erinnert wird von selbst.",
+    "vertraege", "Verträge, Abos und echte Ausgaben: auswerten (document_id = Kontoauszug als PDF, CSV oder Excel; findet Abos und feste Kosten), zeigen, "
+    "ausgaben (Schnitt je Monat und Kategorie), eintragen, aendern, loeschen. Frist: kuendigen_bis, oder laeuft_bis mit frist_tage und verlaengert_monate; erinnert wird von selbst.",
     lambda c: _with_was(["zeigen", "ausgaben", "auswerten", "eintragen", "aendern", "loeschen"], CONTRACT), t_contracts, owner_only=True)
 
 TOOLS["selbstkontrolle"] = Tool(
     "selbstkontrolle", "Dich selbst verwalten: briefing, woche, rueckblick (fertige Texte); status (Dienste, Backup, Einrichtung, Antwortzeiten); zeigen (was klemmt, was du gelernt hast); "
     "freigaben (offene im Wortlaut), zurueckziehen (codes: hat sich erledigt); neustart (dienst); backup (pruefen=true: zur Probe zurückholen); suche_neu (neu aufbauen); "
     "tempo (Modell schneller einstellen, 10–20 Minuten Pause); anhalten (STOP, hebt nur der Owner auf); neues_gespraech; bericht (Fehlerbericht ohne private Inhalte; anlass); "
-    "lehre_loeschen (nr); update (neue Fassung holen, wenn der Owner es will).",
+    "lehre_loeschen (nr); update (neue Fassung holen).",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
         "was": {"enum": [*sorted(own.SHOW), "status", "zeigen", "freigaben", "neues_gespraech", "anhalten", "bericht", *OWN_OPS]}, "codes": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string"}},
         "dienst": {"enum": list(own.UNITS)}, "pruefen": {"type": "boolean"}, "anlass": {"type": "string", "maxLength": 200}, "nr": {"type": "integer", "minimum": 1}}}, t_self, owner_only=True)
@@ -2013,30 +2055,32 @@ TOOLS["read_more"] = Tool(
 
 
 # ---------------- Viele gleichartige Aufgaben ----------------
+def _picked(ctx, entry: str) -> list[str]:
+    """„L7:1-5,8“ in die Einträge auflösen, für die es steht. Alles andere ist selbst ein Eintrag. ValueError, wenn es die nicht gibt."""
+    m = re.fullmatch(r"\s*(L\d+)\s*(?::\s*([\d,\s-]+))?\s*", entry)
+    if not m:
+        return [entry.strip()]
+    kept = _kept(ctx, m[1])
+    rows = entries(kept["text"]) if kept else []
+    want = [n for part in (m[2] or f"1-{len(rows)}").split(",") if part.strip() for lo, _, hi in [part.partition("-")] for n in range(int(lo), int(hi or lo) + 1)]
+    if not rows or any(not 1 <= n <= len(rows) for n in want):
+        raise ValueError(f"{entry}: gibt es nicht. {m[1]} hat {len(rows)} Einträge.")
+    return ["\n".join(f"{k}: {v}" for k, v in rows[n - 1].items() if k != "nr" and v not in (None, "")) for n in want]
+
+
 def t_work_list(ctx, a):
     from ..services.worklist import MAX_ITEMS
-    app = ctx.app
-    items: list[str] = []
-    for e in a["eintraege"]:
-        m = re.fullmatch(r"\s*(L\d+)\s*(?::\s*([\d,\s-]+))?\s*", e)
-        if not m:
-            items.append(e.strip())
-            continue
-        kept = _kept(ctx, m.group(1))
-        rows = entries(kept["text"]) if kept else []
-        want = [n for part in (m.group(2) or f"1-{len(rows)}").split(",") if part.strip()
-                for lo, _, hi in [part.partition("-")] for n in range(int(lo), int(hi or lo) + 1)]
-        if not rows or any(not 1 <= n <= len(rows) for n in want):
-            return _fmt({"fehler": f"{e}: gibt es nicht. {m.group(1)} hat {len(rows)} Einträge."})
-        items += ["\n".join(f"{k}: {v}" for k, v in rows[n - 1].items() if k != "nr" and v not in (None, "")) for n in want]
-    items = list(dict.fromkeys(i for i in items if i))
-    if not items or len(items) > MAX_ITEMS:
-        return _fmt({"fehler": f"{len(items)} Einträge; möglich sind 1 bis {MAX_ITEMS} je Liste."})
-    skill = a.get("ablauf") if a.get("ablauf") not in (None, "", "keiner") else None
-    if not skill and len(a.get("auftrag") or "") < 10:
-        return _fmt({"fehler": "Es fehlt, was mit jedem Eintrag geschehen soll (auftrag oder ablauf)."})
-    if app.stop.active():
-        return _fmt({"fehler": "STOP aktiv – keine neue Liste"})
+    app, skill = ctx.app, a.get("ablauf") if a.get("ablauf") not in (None, "", "keiner") else None
+    try:
+        items = list(dict.fromkeys(i for e in a["eintraege"] for i in _picked(ctx, e) if i))
+        if not 0 < len(items) <= MAX_ITEMS:
+            raise ValueError(f"{len(items)} Einträge; möglich sind 1 bis {MAX_ITEMS} je Liste.")
+        if not skill and len(a.get("auftrag") or "") < 10:
+            raise ValueError("Es fehlt, was mit jedem Eintrag geschehen soll (auftrag oder ablauf).")
+        if app.stop.active():
+            raise ValueError("STOP aktiv – keine neue Liste")
+    except ValueError as exc:
+        return _fmt({"fehler": str(exc)})
     for t in app.ledger.list(None, 40):
         if t.kind == "work_list" and t.status in ("ready", "running", "retry_wait") and t.payload["items"] == items and t.payload.get("skill") == skill:
             return _fmt({"status": "läuft schon", "hinweis": "Genau diese Liste ist bereits in Arbeit."})
@@ -2051,7 +2095,7 @@ def _chains(ctx) -> list[str]:
 
 
 TOOLS["work_list"] = Tool(
-    "work_list", "Denselben Auftrag für viele Einträge im Hintergrund abarbeiten (z. B. zu jeder Anzeige ein Anschreiben, zu jeder Mail eine Antwort als Entwurf). "
+    "work_list", "Denselben Auftrag für viele Einträge im Hintergrund abarbeiten (z. B. zu jeder Mail ein Antwortentwurf). "
     "eintraege: Text oder Link je Eintrag, oder kurz aus einem früheren Ergebnis: „L7“ = alle, „L7:1-5,8“ = diese Nummern. Dazu ablauf (gespeicherter Ablauf je "
     "Eintrag) oder auftrag (vollständig beschrieben, samt nötiger Dokumente D…).",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["titel", "eintraege"], "properties": {

@@ -3,7 +3,7 @@
     python bench/tempo.py [--json datei] [--tree andere/fassung]
 
 Gespielt werden 30 Nachrichten mit den Pausen dazwischen: Plaudern, Kalender, Mails, Dokumente, Merken, Nachfragen, Meldungen von STAN zwischendurch.
-Was das Modell sagt, steht im Drehbuch; alles andere (Prompt bauen, Werkzeuge, Datenbank) läuft echt und wird mit der Uhr gemessen.
+Was das Modell sagt, steht im Drehbuch (bei einfachen Änderungen Tat und Antwort in einem Zug, wenn die Fassung das kann); alles andere (Prompt bauen, Werkzeuge, Datenbank) läuft echt und wird mit der Uhr gemessen.
 """
 
 from __future__ import annotations
@@ -74,6 +74,18 @@ DAY = [
     (30, "Stadtwerke ist bezahlt", [use("task_done", text="Stadtwerke"), say("Abgehakt.", "ausgefuehrt")]),
     (600, "Gute Nacht", [say("Gute Nacht.")]),
 ]
+try:  # Kann die Fassung Tat und Antwort in einem Zug, spielt das Modell es so
+    from stan.agent.steps import ONE_GO
+except ImportError:
+    ONE_GO = set()
+
+
+def at_once(script: list) -> list:
+    if len(script) == 2 and script[0].get("action") in ONE_GO and script[1].get("stand") == "ausgefuehrt":
+        return [{**script[0], "antwort": script[1]["text"]}]
+    return script
+
+
 FACTS = ["Studiert BWL in Kiel", "Trinkt keinen Kaffee", "Ist gegen Nüsse allergisch", "Fährt Fahrrad", "Arbeitet dienstags und donnerstags", "Mag kurze Antworten", "Will Projektleiter werden",
          "Hat eine Schwester", "Kocht gern asiatisch", "Trainiert dreimal die Woche", "Bevorzugt Termine nachmittags", "Lernt am besten morgens"]
 
@@ -98,7 +110,7 @@ def play(folder: Path) -> list[dict]:
         if text.startswith("!"):
             app.sessions.add(e.conv().conv_id, "assistant", text[1:], {"announce": False, "notice": True})
             continue
-        sim.script, n0 = list(script), len(sim.log)
+        sim.script, n0 = at_once(list(script)), len(sim.log)
         t0 = time.perf_counter()
         reply = app.agent.handle(e.conv(), text)
         py = (time.perf_counter() - t0) * 1000

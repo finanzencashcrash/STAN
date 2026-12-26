@@ -27,6 +27,7 @@ from ..util import addresses, clip
 
 CHAT_S, ORDER_S = 240, 3600  # im Gespräch wartet der Owner auf die Antwort, im Auftrag nicht
 MAX_OUT, MAX_CALLS, MAX_ASKED = 200_000, 5000, 1000
+AHEAD = 40  # so viele Mails holt eine Schleife auf einmal
 UNASKED = {"mail_search": 500}  # ohne max: so viele. Im Gespräch reichen die ersten zehn, in einer Schleife fehlte der Rest unbemerkt
 # Was ein Gespräch oder einen eigenen Lauf braucht, hat in einem Programm keinen Sinn
 OUTSIDE = {"programm", "nachdenken", "browser", "lebensplan", "quiz_start", "lernkurs", "selbstkontrolle", "background_tasks", "keep_working", "work_list", "skill_run", "research"}
@@ -143,6 +144,7 @@ class Run:
         self.tools = {t.name: t for t in tools_for(ctx.app, ctx.role) if t.name not in OUTSIDE}
         self.out: list[str] = []
         self.size = self.calls = self.asked = 0
+        self.mails: list[str] = []  # gefunden, noch nicht gelesen: die liest eine Schleife als Nächstes
 
     def go(self) -> tuple[str, str]:
         """Führt aus. Zurück kommen die Ausgabe und, wenn es nicht bis zum Ende lief, der Grund."""
@@ -251,6 +253,10 @@ class Run:
             raise ProgramError(f"stan.{name}: {clip(exc.message, 300)}{f' (bei {where})' if where else ''}. Angaben: {', '.join(self.tools[name].schema(ctx)['properties'])}") from exc
         if ctx.guard and (why := ctx.guard(name, args)):
             raise ProgramError(f"stan.{name}: {why}")
+        if name == "mail_read" and args.get("mail") in self.mails:
+            i = self.mails.index(args["mail"])
+            self.app.google.mail_ahead(self.mails[i:i + AHEAD])
+            self.mails = self.mails[:i] + self.mails[i + AHEAD:]
         room, more = ctx.tool_result_tokens, ctx.can_continue
         ctx.tool_result_tokens, ctx.can_continue = 10**9, False  # hier liest niemand mit, also nichts teilen und nichts einzeln aufheben
         try:
@@ -264,6 +270,8 @@ class Run:
             data = json.loads(text)
         except ValueError:
             return text
+        if name == "mail_search":
+            self.mails += [m["id"] for m in data.get("mails") or [] if m["id"] not in self.mails]
         if isinstance(data, dict):
             if "fehler" in data:
                 raise ProgramError(f"stan.{name}: {data['fehler']}")

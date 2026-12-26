@@ -264,3 +264,8 @@ def stem(word: str) -> str:
 def first_of(d: dict, *names: str):
     """Der erste dieser Einträge, der etwas enthält, sonst leer."""
     return next((d[n] for n in names if d.get(n)), "")
+
+
+def printable(text: str) -> str:
+    """Ohne Steuerzeichen: Die nehmen weder Word noch Excel noch XML an. Zeilenumbruch und Tabulator bleiben."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", text)

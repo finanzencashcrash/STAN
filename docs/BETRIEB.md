@@ -239,6 +239,11 @@ Einrichtung Schritt für Schritt: [GOOGLE.md](GOOGLE.md).
 
 Trägt STAN einen Termin ein oder verschiebt ihn, sieht er, was zur selben Zeit schon im Kalender steht. „Auf welche meiner Mails hat niemand geantwortet?“ geht auch, und im Wochenplan stehen sie von selbst.
 
+**Gäste** (`calendar_guests`): „Lade Nina zum Termin am Freitag ein“, „lade Tom wieder aus“, „sag für das Treffen am Montag zu“ (oder ab, oder vielleicht). Google verschickt die Einladung per Mail,
+deshalb fragt STAN vorher nach. Verschiebt oder löscht er einen Termin mit Gästen, sagt er dir, dass sie davon noch nichts wissen.
+
+**Weiterleiten**: „Leite die Mail von der Uni an Nina weiter“ nimmt den Text mit seiner Gestaltung und alle Anhänge mit. Davor steht nur, was du dazu sagen willst. Gesendet wird erst nach deinem „ja“.
+
 ## Lernkurse (lernkurs)
 
 „Mach mir aus D3 einen Lernkurs, Klausur am 20. Februar, 20 Minuten am Tag“ oder ohne Buch: „Bring mir Spanisch bei, Anfänger, für den Urlaub“.
@@ -351,11 +356,22 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
 - Gleicher Name und ähnlicher Inhalt heißt neue Fassung. Steht unter demselben Namen etwas ganz anderes („Rechnung.pdf“ von zwei Firmen), bleiben beide
   sichtbar. Hängt die alte Fassung noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen. „Nimm wieder die alte“ geht auch.
 
+**Präsentationen**: „Mach daraus eine Präsentation“ ergibt eine PowerPoint-Datei, die du weiterbearbeiten kannst. Jede Überschrift wird eine Folie, mit Stichpunkten, Tabellen und Bildern; zu volle Folien teilt
+STAN auf. „Mit Notizen für mich“ schreibt Sprechernotizen darunter.
+
+**Diagramme** (`diagramm`): „Zeig mir meine Ausgaben je Monat als Diagramm“. Die Zahlen kommen aus einer deiner Tabellen oder aus dem Gespräch. Es gibt Linie, Säulen, Balken, gestapelte Säulen, Anteile, Punkte und
+Verteilung; sagst du nichts, sucht er die passende Art aus. Das Bild kommt in den Chat und lässt sich in PDF, Word und Präsentationen einsetzen, genauso wie jedes andere Bild, das du geschickt hast.
+Die Zahlen stecken im Bild mit drin, STAN kann sie später noch nachlesen.
+
 **Dokumente ändern** (`edit_document`): Was STAN erstellt hat (md, txt, csv, pdf, docx, xlsx) und jede Textdatei (auch json, html, ics, log …) kann er ergänzen, stellenweise ändern oder
 neu schreiben. Es entsteht eine neue Fassung mit neuer Kennung, die alte bleibt im Archiv; die alte Kennung (z. B. D12) führt zur neuen.
-In **Word-Dateien von dir** ersetzt und ergänzt er einzelne Stellen, die Gestaltung bleibt. In **Excel-Dateien** (`edit_table`) ändert er nur die genannten
-Zellen; Formeln, Diagramme und Formate bleiben, und LibreOffice rechnet neu. PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
-Dateien, die er nicht selbst lesen kann (ZIP, Video, Programme), wirft er nicht weg: Sie liegen unter `~/Downloads/STAN`, und er arbeitet dort mit Befehlen weiter.
+In **Word-Dateien von dir** ersetzt und ergänzt er einzelne Stellen, die Gestaltung bleibt. PDF-Dateien von dir bleiben unverändert, davon legt er eine eigene Fassung an.
+
+**Tabellen ändern** (`edit_table`): einzelne Zellen, oder alles, worauf eine Bedingung zutrifft: „Lösch alle bezahlten Rechnungen aus der Liste“, „setz alles aus Kiel auf erledigt“, „häng die drei Neuen unten an“.
+Das geht mit Excel und CSV, auch bei tausend Zeilen in einem Schritt. Fallen Zeilen weg oder kommen welche dazu, wandern Formeln, Summen, Diagramme, Farben und Auswahllisten auf allen Blättern mit. Neue Zeilen rechnen
+wie die Zeile darüber, LibreOffice rechnet danach alles neu. Bei CSV bleiben Trennzeichen, Kommazahlen und führende Nullen (Postleitzahlen, Telefonnummern), wie sie waren. Zurückdrehen geht immer.
+
+Dateien, die er nicht selbst lesen kann (Video, Programme), wirft er nicht weg: Sie liegen unter `~/Downloads/STAN`, und er arbeitet dort mit Befehlen weiter.
 
 **Empfänger**: Mailadressen und Nummern übernimmt STAN nur, wenn du sie genannt hast, sie in den Kontakten stehen oder er sie wirklich gelesen hat (Mail,
 Anzeige, Webseite, Dokument). Eigene Notizen und Vermutungen zählen nicht; dann bleibt der Empfänger leer und er sagt es. Die Freigabefrage nennt den Kontakt
@@ -457,8 +473,7 @@ Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, M
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
 
-Zum Vergleichen von Fassungen gibt es Messungen, die kein Modell brauchen, vor allem: `python bench/tempo.py` (ein Tag mit STAN, gerechnet mit den Geschwindigkeiten dieses PCs),
-`python bench/programm.py` (nur STANs eigener Code) und `python bench/stoerung.py` (Störungen aller Art: Kommt jede Nachricht genau einmal an?). Mit `--tree ORDNER` messen sie eine andere Fassung.
+Zum Vergleichen von Fassungen gibt es Messungen, die kein Modell brauchen. Welche das sind und was sie ergeben haben, steht oben in jeder Datei unter `bench/`.
 
 ## Skills: eigene Abläufe
 
@@ -893,3 +908,6 @@ einem Termin noch fehlt. Ein zweiter, strenger Blick entscheidet, ob es eine Nac
 Anhang verstehen und beantworten, Termin verschieben, PDF erstellen, Skill von GitHub lernen, Bewerbung bis zum
 Entwurf …). Postfach, Kalender, Web und GitHub sind dabei simuliert, deine Daten bleiben unberührt. Bewertet wird das
 Ergebnis. Einzelne Fälle: `stan eval 8 9`, Verlauf ansehen: `-v`.
+
+**Wie gut denkt er?** `stan eval --denken` stellt deinem Modell 20 Aufgaben mit fester Lösung (Ausgaben zusammenrechnen, freie Zeit für vier Leute finden, kürzeste Runde durch die Stadt, billigster Tarif,
+Sitzordnung …), jede zweimal: einmal nur mit den Werkzeugen von früher, einmal mit Programmen und Bedenkzeit. Am Ende steht, wie viele jeweils richtig waren. `--denken 1` nimmt nur zehn.

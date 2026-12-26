@@ -10,6 +10,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from email import message_from_bytes, policy
+from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -29,6 +30,7 @@ class FakeGoogle:
         self.calendars: list[dict] = []  # weitere Kalender neben dem eigenen
         self.messages, self.drafts, self.events, self.deleted = {}, {}, {}, {}
         self.sent, self.trashed = [], []
+        self.told: list[tuple[str, list[str]]] = []  # Google hat die Gäste benachrichtigt
         self.files: dict[str, bytes] = {}
         self.threads: dict[str, str | None] = {}  # Entwurf -> Verlauf
         self.labels: list[dict] = [{"id": "INBOX", "name": "INBOX", "type": "system"}]
@@ -73,100 +75,156 @@ class FakeGoogle:
         return not words or (any if " or " in f" {q.lower()} " else all)(w in text for w in words)
 
     def handler(self, req: httpx.Request) -> httpx.Response:
-        path, ok = req.url.path, lambda d: httpx.Response(200, json=d)
         body = json.loads(req.content) if req.content[:1] == b"{" else {}
-        if path.endswith("/token"):
-            return ok({"access_token": "tok", "expires_in": 3600})
-        if path.endswith("/users/me/messages"):
-            q = req.url.params.get("q", "")
-            return ok({"messages": [{"id": k} for k, m in self.messages.items() if self._match(m, q)]})
-        if path.endswith("/messages/batchModify"):
-            if "TRASH" in body["addLabelIds"]:
-                self.trashed += body["ids"]
-            for i in body["ids"]:
-                have = self.messages[i]["labelIds"]
-                self.messages[i]["labelIds"] = [x for x in have if x not in body["removeLabelIds"]] + [x for x in body["addLabelIds"] if x not in have]
-            return ok({})
-        if m := re.search(r"/messages/(\w+)/trash$", path):
-            self.messages[m[1]]["labelIds"] = [x for x in self.messages[m[1]]["labelIds"] if x != "INBOX"] + ["TRASH"]
-            self.trashed.append(m[1])
-            return httpx.Response(200, json={"id": m[1]})
-        if m := re.search(r"/messages/(\w+)/untrash$", path):
-            msg = self.messages[m.group(1)]
-            msg["labelIds"] = [x for x in msg["labelIds"] if x != "TRASH"]
-            return ok(msg)
-        if path.endswith("/labels"):
-            if req.method == "POST":
-                self.labels.append({"id": f"L{len(self.labels)}", "type": "user", **body})
-                return ok(self.labels[-1])
-            return ok({"labels": self.labels})
-        if m := re.search(r"/threads/(\w+)$", path):
-            return ok({"messages": [{k: x[k] for k in ("id", "labelIds", "internalDate")} for x in self.messages.values() if x["threadId"] == m.group(1)]})
-        if m := re.search(r"/messages/(\w+)/attachments/(\w+)$", path):
-            return ok({"data": b64(self.files[m.group(2)])})
-        if m := re.search(r"/messages/(\w+)$", path):
-            return ok(self.messages[m.group(1)])
-        if path.endswith("/drafts") and req.method == "POST":
-            did = f"d{len(self.drafts) + len(self.sent) + 1}"
-            self.drafts[did], self.threads[did] = body["message"]["raw"], body["message"].get("threadId")
-            return ok({"id": did})
-        if path.endswith("/drafts"):
-            return ok({"drafts": [{"id": k} for k in reversed(self.drafts)]})
-        if path.endswith("/drafts/send"):
-            self.sent.append(self.mail(body["id"]))
-            self.drafts.pop(body["id"])
-            return ok({"id": "sent1", "threadId": "t1"})
-        if (m := re.search(r"/drafts/(\w+)$", path)) and req.method == "DELETE":
-            self.drafts.pop(m.group(1))
-            return httpx.Response(204)
-        if m := re.search(r"/drafts/(\w+)$", path):
-            if m.group(1) not in self.drafts:
-                return httpx.Response(404, json={"error": {"message": "Requested entity was not found."}})
-            if req.method == "PUT":
-                self.drafts[m.group(1)], self.threads[m.group(1)] = body["message"]["raw"], body["message"].get("threadId")
-                return ok({"id": m.group(1)})
-            if req.url.params.get("format") == "raw":
-                return ok({"id": m.group(1), "message": {"id": "x", "raw": self.drafts[m.group(1)], "threadId": self.threads.get(m.group(1))}})
-            msg = self.mail(m.group(1))
-            parts = [{"mimeType": "text/plain", "body": {"data": b64(msg.get_body(("plain",)).get_content())}}] + [
-                {"mimeType": a.get_content_type(), "filename": a.get_filename(), "body": {"attachmentId": "x", "size": 1}}
-                for a in msg.iter_attachments()]
-            return ok({"id": m.group(1), "message": {"payload": {"mimeType": "multipart/mixed", "parts": parts, "headers": [
-                {"name": k, "value": str(v)} for k, v in msg.items()]}}})
-        if path.endswith("/calendarList"):
-            return ok({"items": [{"id": "ich@example.org", "primary": True, "selected": True}, *self.calendars]})
-        if "/calendar/v3/" in path:
-            cal = path.split("/calendars/")[1].split("/")[0]
-            m = re.search(r"/events/(\w+)$", path)
-            if m and req.method == "PATCH" and body.get("status") == "confirmed" and m.group(1) in self.deleted:
-                self.events[m.group(1)] = self.deleted.pop(m.group(1))
-            if m and m.group(1) not in self.events:  # wie Google: gelöscht heißt 410
-                return httpx.Response(410, json={"error": {"code": 410, "message": "Resource has been deleted"}})
-            if req.method == "POST":
-                eid = f"neu{len(self.events) + 1}"
-                self.events[eid] = {**body, "id": eid, "etag": "1"}
-                return ok(self.events[eid])
-            if m and req.method == "PATCH":
-                self.events[m.group(1)].update({k: {a: b for a, b in v.items() if b is not None} if isinstance(v, dict) else v
-                                                for k, v in body.items()}, etag="2")
-            if m and req.method == "DELETE":
-                self.deleted[m.group(1)] = self.events.pop(m.group(1))
-                return httpx.Response(204)
-            if m:
-                return ok(self.events[m.group(1)])
-            lo, hi = (datetime.fromisoformat(req.url.params[k].replace("Z", "+00:00")) for k in ("timeMin", "timeMax"))
-            q = req.url.params.get("q", "").lower()
+        for method, pattern, run in ROUTES:
+            if req.method in method and (m := re.search(pattern, req.url.path)):
+                got = run(self, req, body, *m.groups())
+                return got if isinstance(got, httpx.Response) else httpx.Response(200, json=got)
+        return _failed(404, f"unbekannt {req.url.path}")
 
-            def at(e, edge="start"):
-                s = e[edge]
-                return datetime.fromisoformat(s["dateTime"]) if "dateTime" in s else \
-                    datetime.fromisoformat(s["date"]).replace(tzinfo=BERLIN)
-            return ok({"items": sorted((e for e in self.events.values() if e.get("_cal", "primary") == cal and lo < at(e, "end") and at(e) < hi and q in e["summary"].lower()), key=at)})
-        return httpx.Response(404, json={"error": {"message": f"unbekannt {path}"}})
+    # ---------------- Mail ----------------
+    def _messages(self, req, body):
+        return {"messages": [{"id": k} for k, m in self.messages.items() if self._match(m, req.url.params.get("q", ""))]}
+
+    def _modify(self, req, body):
+        if "TRASH" in body["addLabelIds"]:
+            self.trashed += body["ids"]
+        for i in body["ids"]:
+            self._label(i, body["addLabelIds"], body["removeLabelIds"])
+        return {}
+
+    def _label(self, mid, add=(), remove=()):
+        have = self.messages[mid]["labelIds"]
+        self.messages[mid]["labelIds"] = [x for x in have if x not in remove] + [x for x in add if x not in have]
+        return self.messages[mid]
+
+    def _trash(self, req, body, mid):
+        self.trashed.append(mid)
+        return {"id": self._label(mid, ["TRASH"], ["INBOX"])["id"]}
+
+    def _new_label(self, req, body):
+        self.labels.append({"id": f"L{len(self.labels)}", "type": "user", **body})
+        return self.labels[-1]
+
+    def _thread(self, req, body, tid):
+        return {"messages": [{k: x[k] for k in ("id", "labelIds", "internalDate")} for x in self.messages.values() if x["threadId"] == tid]}
+
+    def _message(self, req, body, mid):
+        return {"id": mid, "raw": b64(self.raw(mid))} if req.url.params.get("format") == "raw" else self.messages[mid]
+
+    # ---------------- Entwürfe ----------------
+    def _keep_draft(self, req, body, did=""):
+        if did and did not in self.drafts:
+            return _failed(404, "Requested entity was not found.")
+        did = did or f"d{len(self.drafts) + len(self.sent) + 1}"
+        self.drafts[did], self.threads[did] = body["message"]["raw"], body["message"].get("threadId")
+        return {"id": did}
+
+    def _send(self, req, body):
+        self.sent.append(self.mail(body["id"]))
+        self.drafts.pop(body["id"])
+        return {"id": "sent1", "threadId": "t1"}
+
+    def _drop_draft(self, req, body, did):
+        self.drafts.pop(did)
+        return httpx.Response(204)
+
+    def _draft(self, req, body, did):
+        if did not in self.drafts:
+            return _failed(404, "Requested entity was not found.")
+        if req.url.params.get("format") == "raw":
+            return {"id": did, "message": {"id": "x", "raw": self.drafts[did], "threadId": self.threads.get(did)}}
+        msg = self.mail(did)
+        parts = [{"mimeType": "text/plain", "body": {"data": b64(msg.get_body(("plain",)).get_content())}}] + [
+            {"mimeType": a.get_content_type(), "filename": a.get_filename(), "body": {"attachmentId": "x", "size": 1}} for a in msg.iter_attachments()]
+        return {"id": did, "message": {"payload": {"mimeType": "multipart/mixed", "parts": parts, "headers": [{"name": k, "value": str(v)} for k, v in msg.items()]}}}
+
+    # ---------------- Kalender ----------------
+    def _new_event(self, req, body, cal):
+        eid = f"neu{len(self.events) + 1}"
+        self.events[eid] = {**body, "id": eid, "etag": "1"}
+        return self.events[eid]
+
+    def _event(self, req, body, eid):
+        return self.events.get(eid) or _failed(410, "Resource has been deleted", code=410)  # wie Google: gelöscht heißt 410
+
+    def _change_event(self, req, body, eid):
+        if body.get("status") == "confirmed" and eid in self.deleted:
+            self.events[eid] = self.deleted.pop(eid)
+        if eid in self.events:
+            if req.url.params.get("sendUpdates") == "all":
+                self.told.append((eid, [p["email"] for p in body.get("attendees") or []]))
+            self.events[eid].update({k: {a: b for a, b in v.items() if b is not None} if isinstance(v, dict) else v for k, v in body.items()}, etag="2")
+        return self._event(req, body, eid)
+
+    def _drop_event(self, req, body, eid):
+        if eid not in self.events:
+            return self._event(req, body, eid)
+        self.deleted[eid] = self.events.pop(eid)
+        return httpx.Response(204)
+
+    def _events(self, req, body, cal):
+        lo, hi = (datetime.fromisoformat(req.url.params[k].replace("Z", "+00:00")) for k in ("timeMin", "timeMax"))
+        q = req.url.params.get("q", "").lower()
+
+        def at(e, edge="start"):
+            s = e[edge]
+            return datetime.fromisoformat(s["dateTime"]) if "dateTime" in s else datetime.fromisoformat(s["date"]).replace(tzinfo=BERLIN)
+
+        def words(e):
+            return " ".join([e["summary"], *(f"{p.get('displayName', '')} {p['email']}" for p in e.get("attendees") or [])]).lower()
+        return {"items": sorted((e for e in self.events.values() if e.get("_cal", "primary") == cal and lo < at(e, "end") and at(e) < hi and q in words(e)), key=at)}
+
+    def raw(self, mid: str) -> bytes:
+        """Eine Mail so, wie sie über die Leitung kam."""
+        msg, by = EmailMessage(policy=policy.default), {"text/plain": None, "text/html": None}
+        p = self.messages[mid]["payload"]
+        for h in p["headers"]:
+            msg[h["name"]] = h["value"]
+        texts = {x["mimeType"]: base64.urlsafe_b64decode(x["body"]["data"] + "==").decode() for x in p["parts"] if x["mimeType"] in by and not x.get("filename")}
+        msg.set_content(texts.get("text/plain", ""))
+        if "text/html" in texts:
+            msg.add_alternative(texts["text/html"], subtype="html")
+        for x in p["parts"]:
+            if x.get("filename"):
+                msg.add_attachment(self.files[x["body"]["attachmentId"]], maintype="application", subtype="octet-stream", filename=x["filename"])
+        return msg.as_bytes()
 
     def mail(self, draft_id: str):
         raw = self.drafts[draft_id]
         return message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=policy.default)
+
+
+def _failed(status: int, message: str, **more) -> httpx.Response:
+    return httpx.Response(status, json={"error": {**more, "message": message}})
+
+
+G = FakeGoogle
+# (Methoden, Adresse, wer antwortet): Die erste passende Zeile gilt
+ROUTES = [
+    ("POST", r"/token$", lambda g, req, body: {"access_token": "tok", "expires_in": 3600}),
+    ("GET", r"/users/me/messages$", G._messages),
+    ("POST", r"/messages/batchModify$", G._modify),
+    ("POST", r"/messages/(\w+)/trash$", G._trash),
+    ("POST", r"/messages/(\w+)/untrash$", lambda g, req, body, mid: g._label(mid, remove=["TRASH"])),
+    ("POST", r"/labels$", G._new_label),
+    ("GET", r"/labels$", lambda g, req, body: {"labels": g.labels}),
+    ("GET", r"/threads/(\w+)$", G._thread),
+    ("GET", r"/attachments/(\w+)$", lambda g, req, body, aid: {"data": b64(g.files[aid])}),
+    ("GET", r"/messages/(\w+)$", G._message),
+    ("POST", r"/drafts$", G._keep_draft),
+    ("GET", r"/drafts$", lambda g, req, body: {"drafts": [{"id": k} for k in reversed(g.drafts)]}),
+    ("POST", r"/drafts/send$", G._send),
+    ("DELETE", r"/drafts/(\w+)$", G._drop_draft),
+    ("PUT", r"/drafts/(\w+)$", G._keep_draft),
+    ("GET", r"/drafts/(\w+)$", G._draft),
+    ("GET", r"/calendarList$", lambda g, req, body: {"items": [{"id": "ich@example.org", "primary": True, "selected": True}, *g.calendars]}),
+    ("POST", r"/calendars/([^/]+)/events$", G._new_event),
+    ("GET", r"/calendars/([^/]+)/events$", G._events),
+    ("GET", r"/events/(\w+)$", G._event),
+    ("PATCH", r"/events/(\w+)$", G._change_event),
+    ("DELETE", r"/events/(\w+)$", G._drop_event),
+]
 
 
 class FakeNet:

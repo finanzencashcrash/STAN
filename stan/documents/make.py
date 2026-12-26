@@ -1,4 +1,4 @@
-"""Dateien erzeugen: Markdown -> PDF, Word, Excel, CSV oder Text. Rein lokal, ohne Zusatzprogramme."""
+"""Dateien erzeugen: Markdown -> PDF, Word, PowerPoint, Excel, CSV oder Text. Rein lokal, ohne Zusatzprogramme."""
 
 from __future__ import annotations
 
@@ -8,14 +8,45 @@ import io
 import re
 import zipfile
 
-FORMATS = ["pdf", "docx", "xlsx", "csv", "md", "txt"]
+from ..util import printable
+
+FORMATS = ["pdf", "docx", "pptx", "xlsx", "csv", "md", "txt"]
 _VIA = "Als {0} anlegen, mit pc_write aus=D… auf den PC legen und dort mit pc_shell umwandeln (soffice --headless --convert-to {1})"
 OTHER = {**{f: _VIA.format("docx", f) for f in ("doc", "odt", "rtf", "epub")}, **{f: _VIA.format("xlsx", f) for f in ("xls", "ods")},
-         **dict.fromkeys(("pptx", "ppt", "odp", "zip", "png", "jpg", "jpeg", "gif", "webp", "mp3", "mp4", "exe"), "Das geht nur mit einem Programm auf dem PC (pc_shell), oder nimm pdf")}
+         **{f: _VIA.format("pptx", f) for f in ("ppt", "odp")},
+         **dict.fromkeys(("zip", "png", "jpg", "jpeg", "gif", "webp", "mp3", "mp4", "exe"), "Das geht nur mit einem Programm auf dem PC (pc_shell), oder nimm pdf. Diagramme zeichnet das Werkzeug diagramm")}
 MIME = {"html": "text/html", "ics": "text/calendar", "json": "application/json", "pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "csv": "text/csv",
         "md": "text/markdown", "txt": "text/plain", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
 _SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+_PIC = re.compile(r"\s*!\[([^\]]*)\]\(\s*(D\d+)[^)]*\)\s*")
+
+
+class Pictures:
+    """Bilder im Text: ![Titel](D12). load holt die Datei zu einer Kennung."""
+
+    def __init__(self, load=None):
+        self.load, self.seen = load, {}
+
+    def get(self, ref: str) -> tuple[bytes, str, float, float]:
+        """(Datei, Endung, Breite, Höhe in Punkt), höchstens so groß, dass sie auf eine Seite passt."""
+        if ref not in self.seen:
+            import pymupdf
+            from .ocr import plain
+            if self.load is None:
+                raise ValueError(f"Das Bild {ref} gibt es hier nicht")
+            data, mime = plain(self.load(ref))
+            try:
+                p = pymupdf.Pixmap(data)
+                w, h = p.width / 2, p.height / 2
+            except Exception as exc:
+                raise ValueError(f"{ref} ist kein Bild, das sich einsetzen lässt") from exc
+            small = min(1, 440 / w, 430 / h)
+            self.seen[ref] = data, "jpg" if mime == "image/jpeg" else "png", w * small, h * small
+        return self.seen[ref]
 
 
 def mime_of(filename: str) -> str:
@@ -34,6 +65,10 @@ def blocks(text: str) -> list[tuple[str, object]]:
     while i < len(lines):
         line = lines[i]
         if not line.strip() or re.fullmatch(r"\s*([-*_]\s*){3,}", line) or line.strip().startswith("```"):
+            i += 1
+            continue
+        if m := _PIC.fullmatch(line):
+            out.append(("img", (m[1].strip(), m[2])))
             i += 1
             continue
         m = re.match(r"^(#{1,4})\s+(.*)", line)
@@ -59,7 +94,7 @@ def blocks(text: str) -> list[tuple[str, object]]:
             out.append((kind, items))
             continue
         para = []
-        while i < len(lines) and lines[i].strip() and not re.match(r"^(#{1,4}\s|\s*[-*•]\s)", lines[i]):
+        while i < len(lines) and lines[i].strip() and not re.match(r"^(#{1,4}\s|\s*[-*•]\s)", lines[i]) and not _PIC.fullmatch(lines[i]):
             para.append(lines[i].strip())
             i += 1
         out.append(("p", "\n".join(para)))
@@ -81,16 +116,20 @@ def _whole_bold(s: str) -> bool:
     return bool(re.fullmatch(r"\s*(\*\*|__)((?!\1).)+\1\s*", s, re.S))
 
 
-def to_pdf(text: str, css: str = "") -> bytes:
+def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
     import pymupdf
     from .look import classes, page_margins
-    body = []
+    body, store = [], pymupdf.Archive()
     for n, (kind, val) in enumerate(blocks(text), 1):
         cls = f' class="{" ".join(classes(n, _plain(val), kind[0] == "h" or _whole_bold(val)))}"' if isinstance(val, str) else ""
         if kind[0] == "h":
             body.append(f"<{kind}{cls}>{_inline(val)}</{kind}>")
         elif kind == "p":
             body.append(f"<p{cls}>{_inline(val)}</p>")
+        elif kind == "img":
+            data, ext, wide, high = (pics or Pictures()).get(val[1])
+            store.add(data, f"{val[1]}.{ext}")
+            body.append(f'<p><img src="{val[1]}.{ext}" width="{wide:.0f}" height="{high:.0f}"/></p>' + (f"<p><i>{_inline(val[0])}</i></p>" if val[0] else ""))
         elif kind in ("ul", "ol"):
             body.append(f"<{kind}>" + "".join(f"<li>{_inline(x)}</li>" for x in val) + f"</{kind}>")
         else:
@@ -101,7 +140,7 @@ def to_pdf(text: str, css: str = "") -> bytes:
     css = ("body {margin: 0; font-family: sans-serif; font-size: 10.5pt; line-height: 1.35;} p {margin: 0 0 9pt 0;} "
            "h1 {font-size: 16pt; margin: 0 0 10pt 0;} h2 {font-size: 13pt; margin: 10pt 0 6pt 0;} "
            "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}\n" + re.sub(r"@page\s*\{[^}]*\}", "", css))
-    story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css)
+    story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css, archive=store)
     buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(buf)
     page = pymupdf.paper_rect("a4")
@@ -123,7 +162,7 @@ def to_pdf(text: str, css: str = "") -> bytes:
     return doc.tobytes(garbage=3, deflate=True)
 
 
-def to_docx(text: str, css: str = "") -> bytes:
+def to_docx(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
     from .look import UNITS, classes, page_margins, rules
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -161,7 +200,7 @@ def to_docx(text: str, css: str = "") -> bytes:
         head = (f'<w:pStyle w:val="{style}"/>' if style else "") + (f'<w:jc w:val="{align}"/>' if align else "")
         return f"<w:p>{f'<w:pPr>{head}</w:pPr>' if head else ''}{run(s, props)}</w:p>"
 
-    body = []
+    body, media = [], {}
     for no, (kind, val) in enumerate(blocks(text), 1):
         props: dict = {}
         if isinstance(val, str):
@@ -171,6 +210,10 @@ def to_docx(text: str, css: str = "") -> bytes:
             body.append(par(val, f"Heading{kind[1]}", props))
         elif kind == "p":
             body.append(par(val, "", props))
+        elif kind == "img":
+            data, ext, wide, high = (pics or Pictures()).get(val[1])
+            media[f"{val[1]}.{ext}"] = data
+            body.append(_word_picture(f"img{val[1]}", no, val[0], wide, high) + (par(f"*{val[0]}*") if val[0] else ""))
         elif kind in ("ul", "ol"):
             body += [par(f"{'•' if kind == 'ul' else f'{n}.'} {x}") for n, x in enumerate(val, 1)]
         else:
@@ -197,16 +240,28 @@ def to_docx(text: str, css: str = "") -> bytes:
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", f'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="{pk}/content-types">'
                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/>'
                    f'<Override PartName="/word/document.xml" ContentType="{ct}.document.main+xml"/>'
                    f'<Override PartName="/word/styles.xml" ContentType="{ct}.styles+xml"/></Types>')
         z.writestr("_rels/.rels", f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{pk}/relationships">'
                    f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>')
         z.writestr("word/_rels/document.xml.rels", f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{pk}/relationships">'
-                   f'<Relationship Id="rId1" Type="{rel}/styles" Target="styles.xml"/></Relationships>')
+                   f'<Relationship Id="rId1" Type="{rel}/styles" Target="styles.xml"/>'
+                   + "".join(f'<Relationship Id="img{n.split(".")[0]}" Type="{rel}/image" Target="media/{n}"/>' for n in media) + '</Relationships>')
+        for n, data in media.items():
+            z.writestr(f"word/media/{n}", data)
         z.writestr("word/document.xml", doc)
         z.writestr("word/styles.xml", styles)
     return b.getvalue()
+
+
+def _word_picture(rel: str, no: int, name: str, wide: float, high: float) -> str:
+    d = "http://schemas.openxmlformats.org/drawingml/2006"
+    size, name = f'cx="{round(wide * 12700)}" cy="{round(high * 12700)}"', html.escape(name or f"Bild {no}", quote=True)
+    return (f'<w:p><w:r><w:drawing><wp:inline xmlns:wp="{d}/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent {size}/><wp:docPr id="{no}" name="{name}" descr="{name}"/>'
+            f'<a:graphic xmlns:a="{d}/main"><a:graphicData uri="{d}/picture"><pic:pic xmlns:pic="{d}/picture"><pic:nvPicPr><pic:cNvPr id="{no}" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr>'
+            f'<pic:blipFill><a:blip r:embed="{rel}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext {size}/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>')
 
 
 def _tables(text: str) -> list[tuple[str, list[list[str]]]]:
@@ -279,15 +334,21 @@ def to_csv(text: str) -> bytes:
     return b.getvalue().encode("utf-8-sig")
 
 
-def make(fmt: str, text: str, css: str = "") -> bytes:
-    """css: Aussehen für PDF und Word (look.py)."""
+def make(fmt: str, text: str, css: str = "", load=None) -> bytes:
+    """css: Aussehen für PDF und Word (look.py). load: holt zu einer Kennung (D12) die Bilddatei."""
     if fmt in OTHER:
         raise ValueError(f"{fmt} lässt sich nicht direkt schreiben. " + OTHER[fmt])
+    text = printable(text)
     if fmt not in FORMATS:  # html, ics, json, svg, py …: der Inhalt ist die Datei
         m = re.fullmatch(r"\s*```[\w+-]*\n(.*?)\n?```\s*", text, re.S)
         return ((m[1] if m else text).strip("\n") + "\n").encode()
+    if not text.strip():
+        raise ValueError("Es gibt keinen Inhalt, den die Datei haben könnte")
     if fmt in ("md", "txt"):
         return ((text if fmt == "md" else _plain(re.sub(r"(?m)^#{1,4}\s+", "", text))).strip() + "\n").encode()
     if fmt in ("pdf", "docx"):
-        return (to_pdf if fmt == "pdf" else to_docx)(text, css)
+        return (to_pdf if fmt == "pdf" else to_docx)(text, css, Pictures(load))
+    if fmt == "pptx":
+        from .slides import to_pptx
+        return to_pptx(text, Pictures(load))
     return {"xlsx": to_xlsx, "csv": to_csv}[fmt](text)

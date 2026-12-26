@@ -7,6 +7,7 @@ import logging
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, below
 from ..util import clip
+from .chart import KINDS
 from .parsers import ParseError
 
 
@@ -57,7 +58,7 @@ def _create(app, args, scope):
     from .pipeline import safe_filename
     fmt = args["format"]
     stem = safe_filename(args["filename"])
-    stem = stem.rsplit(".", 1)[0] if stem.lower().endswith((".pdf", ".docx", ".xlsx", ".csv", ".md", ".txt", f".{fmt}")) else stem
+    stem = stem.rsplit(".", 1)[0] if stem.lower().endswith((".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt", f".{fmt}")) else stem
     if args.get("aus"):  # vorhandenes Dokument in ein anderes Format bringen, ohne dass das Modell den Text abschreibt
         content = app.documents.source(scope, _current(app, scope, args["aus"])["document_id"])
     else:
@@ -71,7 +72,7 @@ def _create(app, args, scope):
             model = _current(app, scope, args["vorlage"])["document_id"]
             kept = app.documents.source_look(scope, model)  # selbst erstellt: das genaue Aussehen ist bekannt
             look = (kept or read(*reversed(app.documents.original(scope, model)))) + "\n" + look
-        data = make(fmt, content, look)
+        data = make(fmt, content, look, lambda ref: app.documents.original(scope, _current(app, scope, ref)["document_id"])[1])
     except ValueError as exc:
         raise OperationError(str(exc)) from exc
     if fmt == "xlsx":  # Ergebnisse der Formeln gleich mitspeichern, sonst zeigt die Vorschau auf dem Handy leere Zellen
@@ -94,6 +95,43 @@ def _create(app, args, scope):
         import pymupdf
         pages = {"seiten": pymupdf.open("pdf", data).page_count}
     return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}", **pages, **({"ersetzt": new["supersedes"]} if new.get("supersedes") else {})}, target_ref=f"documents/manifests/{r.document_id}.yaml")
+
+
+def _typed(text: str) -> tuple[list, list[list]]:
+    """Werte aus dem Gespräch: | Tabelle | oder Zeilen mit Semikolon, Tabulator oder Komma. Die erste Zeile nennt die Spalten."""
+    import csv
+    import io
+    if "|" in text:
+        lines = [[c.strip() for c in x.strip().strip("|").split("|")] for x in text.splitlines() if x.strip(" |-:")]
+    else:
+        lines = [r for r in csv.reader(io.StringIO(text), delimiter=next((d for d in ";\t" if d in text), ",")) if any(c.strip() for c in r)]
+    return (lines[0], [r + [None] * (len(lines[0]) - len(r)) for r in lines[1:]]) if lines else ([], [])
+
+
+def _queried(app, args, scope) -> tuple[list, list[list]]:
+    from ..tables.store import TableQueryError
+    try:
+        r = app.tables.query(scope, args.get("dataset_ids") or [], args["sql"], most=5000)
+    except TableQueryError as exc:
+        raise OperationError(str(exc)) from exc
+    return r["columns"], [[x[c] for c in r["columns"]] for x in r["rows"]]
+
+
+def _chart(app, args, scope):
+    """Diagramm zeichnen und als Bild ablegen. Die Zahlen dahinter stehen als Text im Bild und bleiben so lesbar und auffindbar."""
+    from . import chart
+    from .pipeline import safe_filename
+    cols, rows = _queried(app, args, scope) if args.get("sql") else _typed((args.get("daten") or "").strip())
+    try:
+        if not rows:
+            raise ValueError("Es fehlen die Werte: sql mit dataset_id, oder daten (erste Zeile Namen, dann je Zeile Beschriftung;Wert)")
+        data = chart.draw(cols, rows, args.get("art", ""), args["titel"], args.get("einheit", ""))
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    text = "\n".join([f"Diagramm: {args['titel']}" + (f" (in {args['einheit']})" if args.get("einheit") else ""), " | ".join(map(str, cols)), *(" | ".join("" if v is None else str(v) for v in r) for r in rows[:400])])
+    name = safe_filename(args["titel"])[:60].rstrip(". ") + ".png"
+    r = app.documents.process(scope, app.documents.receive(scope, name, chart.annotate(data, text), {"channel": "erstellt"}), title=args["titel"], replaces=None)
+    return OpResult({"document_id": r.document_id, "datei": name, "werte": len(rows)}, target_ref=f"documents/manifests/{r.document_id}.yaml")
 
 
 def _edit(app, args, scope):
@@ -219,6 +257,11 @@ def register(ex) -> None:
                        "content": {"type": "string", "minLength": 1, "maxLength": 60000}, "aus": {"type": "string", "pattern": r"^D\d+$"},
                        "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
         _create, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+    ex.register(Operation("document.chart", {
+        "type": "object", "required": ["titel"], "additionalProperties": False,
+        "properties": {"titel": {"type": "string", "minLength": 1, "maxLength": 160}, "art": {"enum": KINDS}, "daten": {"type": "string", "maxLength": 20000}, "einheit": {"type": "string", "maxLength": 20},
+                       "dataset_ids": {"type": "array", "maxItems": 4, "items": {"type": "string", "pattern": r"^T\d+$"}}, "sql": {"type": "string", "maxLength": 4000}}},
+        _chart, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.edit", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "neuer_inhalt": {"type": "string", "maxLength": 60000},

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from datetime import datetime, timedelta
 
 import pytest
@@ -129,6 +130,7 @@ CASES = {
     "mail.trash": (None, lambda x: {"mails": ["M1", "M3"]}),
     "mail.trash_senders": (None, lambda x: {"senders": ["shop@example.org"]}),
     "mail.import_attachment": (lambda e: (e.net.google.add_mail("m4", "Kim <kim@example.org>", "Datei", "anbei", files={"plan.md": b"# Plan\nAlles gut."}), e.app.google.mail_infos(["m4"]))[0], lambda x: {"mail": "M4", "filename": "plan.md"}),
+    "document.chart": (None, lambda x: {"titel": "Noten", "daten": "Fach;Note\nBWL;1,7"}),
     "document.create": (None, lambda x: {"filename": "Liste", "format": "md", "content": "# Liste\nBrot"}),
     "document.edit": (_made, lambda x: {"document_id": x, "ersetzen": [{"alt": "Hallo Kim", "neu": "Moin Kim"}]}),
     "document.edit#fremd": (_doc, lambda x: {"document_id": x, "anhaengen": "Kaution 1800 Euro."}),
@@ -315,3 +317,9 @@ def test_the_command_works_without_a_model(e):
     assert f"{n} – Gemerkt: Trinkt Tee" in run(e.app, e.conv(), "")
     assert "Zurückgedreht: Gemerkt" in run(e.app, e.conv(), str(n)) and not e.app.memory.facts()
     assert "schon zurückgedreht" in run(e.app, e.conv(), str(n))
+
+
+def test_the_log_names_the_number_without_a_tangle_of_brackets(e):
+    c = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[], actions=[])
+    run_tool(c, "add_task", {"section": "Aufgaben", "text": "Müll rausbringen", "due": None, "due_words": None})
+    assert re.fullmatch(r"nr \d+", c.actions[-1]["text"])

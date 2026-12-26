@@ -47,6 +47,27 @@ def test_a_loop_over_many_mails_is_one_step(e):
     assert trusted(c) == ORDERED  # fremde Mails gelesen: gilt auch, wenn es ein Programm war
 
 
+def test_a_loop_fetches_its_mails_side_by_side_and_each_only_once(e, monkeypatch):
+    import threading
+    import time
+    bills(e, 50)
+    real, seen, at_once, lock = e.app.google._req, [], [0, 0], threading.Lock()
+
+    def req(method, url, **k):
+        if (k.get("params") or {}) == {"format": "full"}:
+            with lock:
+                seen.append(url)
+                at_once[0] += 1
+                at_once[1] = max(at_once)
+            time.sleep(0.01)
+            with lock:
+                at_once[0] -= 1
+        return real(method, url, **k)
+    monkeypatch.setattr(e.app.google, "_req", req)
+    run_tool(ctx(e), "programm", {"code": SUM})
+    assert len(seen) == len(set(seen)) == 50 and at_once[1] > 3
+
+
 def test_more_than_the_limit_is_said(e, monkeypatch):
     bills(e, 60)
     monkeypatch.setitem(UNASKED, "mail_search", 50)
