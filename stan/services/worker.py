@@ -16,16 +16,15 @@ from datetime import datetime
 from ..llm.client import LLMBusy, LLMError, LLMUnavailable
 from ..ops.approvals import UNATTENDED
 from ..ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL, LeaseLost
-from ..util import BERLIN, clip, iso
+from ..util import BERLIN, clip, first_of, iso
+from .tasks import HANDLERS, Run
 
 log = logging.getLogger("stan.worker")
 IGNORE_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".swp", "~")
 
 
-def _known_conv(app, check_id: int) -> bool:
-    """Prüfergebnis steht schon in dem Gespräch, in dem die Prüfung angelegt wurde."""
-    c = app.checks.get(check_id)
-    return bool(c and c.get("conv_id") and app.sessions.get(c["conv_id"]))
+# Was der Owner selbst beauftragt hat, mit dem Namen, unter dem er es kennt
+ORDERED = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten", "statement": "Kontoauszug"}
 
 
 class Worker:
@@ -157,118 +156,8 @@ class Worker:
         try:
             if app.stop.active():
                 app.ledger.finish(lease, "ready", error="STOP aktiv", uncounted=True)
-                return
-            if task.kind == "compile_document":
-                ok, why = app.resources.admit_heavy()
-                if not ok:
-                    app.ledger.finish(lease, "retry_wait", error=why, retry_after_s=300)
-                    return
-                from ..documents.compiler import compile_document
-                kids = compile_document(app, task.scope, task.payload["document_id"])
-                app.ledger.check_fence(lease)
-                app.ledger.finish(lease, "done", result={"knowledge_ids": kids})
-            elif task.kind == "mail_triage":
-                from .mailwatch import triage
-                res = triage(app, task.payload["mail"], task.task_id, lease)
-                app.ledger.check_fence(lease)
-                app.ledger.finish(lease, "done", result=res)
-            elif task.kind == "make_cards":
-                ok, why = app.resources.admit_heavy()
-                if not ok:
-                    app.ledger.finish(lease, "retry_wait", error=why, retry_after_s=300)
-                    return
-                ids = app.learning.generate(task.scope, task.payload["document_id"], task.payload.get("max_cards"))
-                app.ledger.check_fence(lease)
-                app.ledger.finish(lease, "done", result={"cards": ids})
-                if task.scope == "owner":
-                    did = task.payload["document_id"]
-                    name = (app.documents.manifest(task.scope, did) or {}).get("title") or did
-                    app.channels.notify_owner(
-                        f"{len(ids)} Lernkarten aus „{name}“ erstellt, verteilt über das ganze Dokument. „lernen {did}“ startet die Abfrage." if ids
-                        else f"Aus „{name}“ ließ sich keine belegbare Lernkarte gewinnen. Das Dokument gibt nicht genug her.", push_kind="reminders")
-            elif task.kind == "course":
-                res = app.courses.work(task.payload, task.attempts)
-                app.ledger.check_fence(lease)
-                app.ledger.finish(lease, "done", result=res)
-            elif task.kind == "research":
-                from .research import ResearchError, run_research, summary_line
-                try:
-                    res = run_research(app, task.scope, task.payload["topic"])
-                except ResearchError as exc:
-                    app.ledger.finish(lease, "done", result={"error": str(exc)})
-                    if task.scope == "owner":
-                        app.channels.notify_owner(f"Recherche „{task.payload['topic']}“ abgebrochen: {exc}")
-                    return
-                app.ledger.check_fence(lease)
-                app.ledger.finish(lease, "done", result={k: res[k] for k in ("document_id", "sources", "topic")})
-                if task.scope == "owner":
-                    app.channels.notify_owner(summary_line(res), push="STAN: Recherche fertig", push_kind="reminders")
-            elif task.kind == "ahead":
-                from .ahead import think
-                msg = think(app, heartbeat=lambda: app.ledger.heartbeat(lease, 1800))
-                if msg:
-                    app.channels.notify_owner(msg, push="STAN: Hinweis", push_kind="reminders")
-                app.ledger.finish(lease, "done", result={"gemeldet": bool(msg)})
-            elif task.kind == "learn":
-                from .reflect import learn
-                app.ledger.finish(lease, "done", result={"gemerkt": [x["id"] for x in learn(app)]})
-            elif task.kind == "application_mail":
-                note = app.applications.from_mail(app.google.mail_get(task.payload["mail"]), sent=bool(task.payload.get("sent")))
-                app.ledger.finish(lease, "done", result={"stand": note})
-                if note:
-                    app.channels.notify_owner(note, push="STAN: Bewerbungen", push_kind="mail")
-            elif task.kind == "statement":
-                p = task.payload
-
-                def save() -> None:
-                    app.ledger.heartbeat(lease, 1800)
-                    app.ledger.save_payload(lease, p)
-                res = app.contracts.read(p["document_id"], p.setdefault("stand", {}), save)
-                p["stand"] = {}  # die Buchungen stehen jetzt in der Tabelle, nicht noch einmal in der Aufgabe
-                save()
-                app.ledger.finish(lease, "done", result={"buchungen": res["buchungen"]})
-                name = (app.documents.manifest("owner", p["document_id"]) or {}).get("title") or p["document_id"]
-                app.channels.notify_owner(app.contracts.told(name, res), push="STAN: Kontoauszug ausgewertet", push_kind="reminders")
-            elif task.kind == "lessons":
-                app.ledger.finish(lease, "done", result={"gelernt": app.selfcheck.learn(task.payload)})
-            elif task.kind == "skill_run":
-                self.run_skill(task, lease)
-            elif task.kind in ("work_list", "job"):
-                from . import job, worklist
-                step = job.step if task.kind == "job" else worklist.step
-                more = step(app, task, lease)
-                # zwischen zwei Einträgen kommen auch andere Aufgaben an die Reihe
-                app.ledger.finish(lease, "ready" if more else "done", uncounted=more, progress=more)
-            elif task.kind == "check_run":
-                from .checks import step
-                more, msg, files = step(app, task.payload, lambda: app.ledger.heartbeat(lease, 1800), lambda: app.ledger.save_payload(lease, task.payload))
-                app.ledger.finish(lease, "ready" if more else "done", result=None if more else {"notified": bool(msg)}, uncounted=more, progress=more)
-                if msg:
-                    app.channels.notify_owner(msg, push="STAN: Prüfung", push_kind="reminders", files=files,
-                                              remember=not _known_conv(app, task.payload["check_id"]))
-            elif task.kind == "weekly_plan":
-                from .weekly import build_week
-                week = build_week(app)
-                text = week + app.kairos.week_section()
-                app.ledger.finish(lease, "done", result={"chars": len(text)})
-                app.channels.notify_owner(text, push="STAN: Wochenplan", push_kind="reminders", remember=week)
-            elif task.kind == "backup":
-                from .own import backup
-                res, msg = backup(app, task.payload, lambda: app.executor.run("backup.run", {}, role="system", task_id=task.task_id, lease=lease))
-                app.ledger.finish(lease, "done", result=res)
-                if msg:
-                    app.channels.notify_owner(msg, push="STAN: Backup fehlgeschlagen" if "error" in res else "STAN: Backup", push_kind="reminders")
-            elif task.kind == "reflection":
-                from .reflection import write_reflection
-                app.ledger.finish(lease, "done", result={"report": write_reflection(app)})
-            elif task.kind == "briefing":
-                res = app.executor.run("briefing.write", {}, role="system", task_id=task.task_id, lease=lease)
-                app.ledger.finish(lease, "done", result=res.data)
-                if res.ok and res.data.get("changed") and app.cfg.whatsapp.enabled and app.cfg.whatsapp.daily_briefing:
-                    from .briefing import build_briefing
-                    # Kairos-Teil nur in der Nachricht, nicht in der gespeicherten Briefing-Datei
-                    text = build_briefing(app)
-                    app.channels.notify_owner(text + app.kairos.briefing_section(), remember=text)
+            elif work := HANDLERS.get(task.kind):
+                work(Run(app, task, lease))
             else:
                 app.ledger.finish(lease, "blocked", error=f"unbekannte Task-Art {task.kind}")
         except LeaseLost:
@@ -294,45 +183,17 @@ class Worker:
         app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
         if final and task.kind == "course":
             app.courses.gave_up(task.payload)
-        names = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten", "statement": "Kontoauszug"}
-        if final and task.kind in names and task.scope == "owner":
-            p = task.payload
-            what = p.get("title") or p.get("goal") or p.get("topic") or p.get("name") or p.get("document_id") or ""
-            notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
-            again = "Ich versuche es in ein paar Stunden von selbst noch einmal." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll."
-            tried = p.get("rettung")
-            if tried:
-                again = f"Ich habe es {tried}-mal auf anderem Weg versucht und komme allein nicht weiter. Im Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst."
-            app.channels.notify_owner(f"{names[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}",
-                                      files=[app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None)
+        if final and task.kind in ORDERED and task.scope == "owner":
+            self._gave_up(task, error)
 
-    def run_skill(self, task, lease) -> None:
-        """Skill-Lauf: Schritte nacheinander, Ergebnis an Owner und in den Chatverlauf. Der Stand liegt nach jedem Schritt in der Aufgabe,
-        nach einem Neustart geht es dort weiter; ein angefangener Werkzeugschritt wird nicht wiederholt."""
-        from .flow import report, run_skill
-        from .skills import SkillError
-        app = self.app
-        p = task.payload
-        conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
-        try:
-            res = run_skill(app, task.scope, p["name"], p.get("input", ""), p.get("documents"), conv=conv,
-                            heartbeat=lambda: app.ledger.heartbeat(lease, 1800),
-                            state=p.setdefault("run", {}), save=lambda: app.ledger.save_payload(lease, p))
-        except SkillError as exc:
-            app.ledger.finish(lease, "done", result={"error": str(exc)})
-            if task.scope == "owner":
-                app.channels.notify_owner(f"Ablauf {p['name']} nicht gestartet: {exc}")
-            return
-        text = report(res)
-        app.ledger.check_fence(lease)
-        app.ledger.finish(lease, "done", result={k: res[k] for k in ("skill", "error", "document_id")} |
-                          {"steps": len(res["outputs"])})
-        if conv:  # damit „mach den zweiten Absatz kürzer“ danach weiß, worum es geht
-            app.sessions.add(conv.conv_id, "assistant", text, {"actions": res["actions"], "announce": False,
-                                                                "skill": res["skill"]})
-        if task.scope == "owner":
-            app.channels.notify_owner(text, push=f"STAN: {res['title']} fertig", push_kind="reminders", files=res["files"],
-                                      remember=conv is None)
+    def _gave_up(self, task, error: str) -> None:
+        app, p, tried = self.app, task.payload, task.payload.get("rettung")
+        what = first_of(p, "title", "goal", "topic", "name", "document_id")
+        again = (f"Ich habe es {tried}-mal auf anderem Weg versucht und komme allein nicht weiter. Im Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst." if tried
+                 else "Ich versuche es in ein paar Stunden von selbst noch einmal." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll.")
+        notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
+        app.channels.notify_owner(f"{ORDERED[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}",
+                                  files=[app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None)
 
     def keep_warm(self) -> None:
         from ..llm.warm import refresh

@@ -26,7 +26,7 @@ def plan():
 
 @pytest.fixture(scope="module")
 def rows(plan):
-    return E.compute(plan)
+    return E.compute(plan, with_irr=True)
 
 
 def test_zeitachse_identisch_mit_excel(rows):
@@ -55,9 +55,10 @@ def test_szenarien_und_sensitivitaet(plan):
         assert abs(s["endReal"] - x[7]) < 1e-4 and abs(s["barwert"] - x[9]) < 1e-4
         assert abs(s["wohnBarwert"] - x[10]) < 1e-4 and abs(s["delta"] - x[11]) < 1e-4
         assert s["einordnung"] == x[12] and s["tragfaehig"] == x[13]
-    for g, x in zip(E.sensitivitaet(plan)["grid"], REF["sens"], strict=True):
-        for v, b in zip(g["werte"], x[1:], strict=True):
-            assert (v is None) if b == "nicht finanziert" else abs(v - b) < 1e-3
+    for rendite, x in zip(plan["renditeBand"], REF["sens"], strict=True):
+        for i, b in zip([0, 2, 1, 3, 4, 5], x[1:], strict=True):  # Reihenfolge der Spalten in der Excel
+            end = E.compute(plan, objekte=E.szenario_objekte(plan, plan["szenarien"][i]), depot_rendite=rendite)[-1]
+            assert end["luecke"] > 0 if b == "nicht finanziert" else abs(end["vermoegen"] - b) < 1e-3
 
 
 def test_rente_und_auswertungen(plan, rows):

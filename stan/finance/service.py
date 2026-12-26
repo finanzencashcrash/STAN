@@ -372,5 +372,3 @@ def compare_text(label: str, base: dict, var: dict) -> str:
     return "\n".join(lines)
 
 
-def pct_s(x):
-    return pct(x, 1)

@@ -263,3 +263,8 @@ def stem(word: str) -> str:
         if w.endswith(end) and len(w) - len(end) >= 5:
             return w[: -len(end)]
     return w
+
+
+def first_of(d: dict, *names: str):
+    """Der erste dieser Einträge, der etwas enthält, sonst leer."""
+    return next((d[n] for n in names if d.get(n)), "")

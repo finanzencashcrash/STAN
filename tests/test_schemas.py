@@ -71,3 +71,10 @@ def test_every_operation_has_a_valid_schema(app):
     assert len(app.executor.ops) > 60
     for op in app.executor.ops.values():
         jsonschema.Draft202012Validator.check_schema(op.args_schema)
+
+
+def test_every_kind_of_task_has_a_handler():
+    from stan.ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL
+    from stan.services.tasks import HANDLERS
+    from stan.services.worker import ORDERED
+    assert set(HANDLERS) == set(KINDS) and (ROUNDS | set(WITHOUT_MODEL) | set(ORDERED)) <= set(KINDS)

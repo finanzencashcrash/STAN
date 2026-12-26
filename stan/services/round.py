@@ -24,7 +24,7 @@ from ..agent.steps import CHARS_PER_TOKEN, READS, checked, fit_messages, proves,
 from ..agent.turn import NUMBERS_HINT
 from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
-from ..util import BERLIN, addresses, canonical_json, clip, new_id, reason, sha256_bytes
+from ..util import BERLIN, addresses, canonical_json, clip, first_of, new_id, reason, sha256_bytes
 
 log = logging.getLogger("stan.job")
 
@@ -90,10 +90,6 @@ def may_open(said: str, url: str, seen: set[str]) -> bool:
     host = (urlsplit(url).hostname or "").split(".")
     named = len(host) > 1 and len(host[-2]) > 3 and host[-2] in said.lower()
     return named or pages(url) in {pages(u) for u in seen}
-
-
-def first_of(args: dict, *names: str):
-    return next((args[n] for n in names if args.get(n)), "")
 
 
 def _is_guide(app, name: str, args: dict) -> bool:

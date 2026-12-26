@@ -9,8 +9,11 @@ Ein Plan ist ein dict (JSON-fähig, Schlüssel wie in Life). Das Sprachmodell re
 
 from __future__ import annotations
 
-import copy
 import math
+from collections.abc import Iterator
+from functools import lru_cache
+
+import numpy as np
 
 NUTZUNG = ("Vermietet", "Selbstnutzung", "Leer")
 MIETMODI = ("€/Monat", "€/m²/Monat", "% Kaufpreis p.a.")
@@ -152,143 +155,164 @@ def am_kauftag(o: dict, P: dict) -> dict:
 
 
 # ---------------- Kernrechnung (Blatt 02_Zeitachse) ----------------
+# Alles unterhalb ist auf ein Jahr t bezogen und in heutigem Geld (geteilt durch defl), wenn nicht anders gesagt. Die Reihenfolge der Rechenschritte entspricht der
+# Excel-Vorlage; ein Test vergleicht jede Zelle.
 def compute(plan: dict, depot_rendite: float | None = None, depot_renditen: list[float] | None = None,
-            objekte: list[dict] | None = None, with_irr: bool = True) -> list[dict]:
-    """with_irr=False spart die Lebensrendite je Jahr (teuer) – für Analysen mit vielen Durchläufen."""
+            objekte: list[dict] | None = None, with_irr: bool = False) -> list[dict]:
+    """Eine Zeile je Lebensjahr. with_irr rechnet die Lebensrendite je Jahr dazu (teuer, nur für den Vergleich mit der Excel)."""
     P = plan
-    dr = depot_rendite if depot_rendite is not None else P["depotRendite"]
-    objs = [am_kauftag(o, P) for o in (objekte if objekte is not None else P["objekte"])]
-    bezug = P.get("bezugsalter") or 0  # ab wann die Rente gezahlt wird, wenn das später ist als der letzte Arbeitstag
-    n = n_years(P)
-    infl = P["inflation"]
-    rows: list[dict] = []
-    credit = [{"AX": 0.0, "AW": 0.0} for _ in objs]
-    prevU = prevW = prevP = prevR = 0.0
-    cumS = 0.0
-    irr_base = [-(P["depot0"] + P["bank0"])]
-    zus = P.get("zusatzAusgaben") or []
-    ovE_l = P.get("ovEinkommen") or []
-    ovL_l = P.get("ovLebenskosten") or []
-    ereig = P.get("ereignisse") or []
-
-    for t in range(n):
-        y = P["startjahr"] + t
-        age = P["startalter"] + t
-        defl = (1 + infl) ** t
-        aktiv = [bool(o["aktiv"]) and y >= o["kaufjahr"] for o in objs]
-
-        erwerb = age < P["rentenalter"]
-        if erwerb:
-            D = P["netto"] * 12 * (1 + P["gehaltswachstum"]) ** t + P["zusatzEinkommen"]
-        else:
-            D = (P["nettorente"] * 12 * (1 + infl) ** (P["rentenalter"] - P["startalter"])
-                 * (1 + P["rentenwachstum"]) ** max(0, age - P["rentenalter"])) if age >= bezug else 0.0
-        D /= defl
-        ovE = ovE_l[t] if t < len(ovE_l) else None
-        if isinstance(ovE, (int, float)) and math.isfinite(ovE):
-            D = ovE
-        E = ((P["fixkosten"] + P["variableKosten"]) * 12 * (1 + P["kostenwachstum"]) ** t) / defl
-        ovL = ovL_l[t] if t < len(ovL_l) else None
-        if isinstance(ovL, (int, float)) and math.isfinite(ovL):
-            E = ovL
-        selbst = any(aktiv[i] and o["nutzung"] == "Selbstnutzung" for i, o in enumerate(objs))
-        F = 0.0 if selbst else (P["miete"] * 12 * (1 + P["mietwachstum"]) ** t) / defl
-
-        G = H = K = U = Uk = 0.0
-        for i, o in enumerate(objs):
-            if not aktiv[i]:
-                continue
-            dt = y - o["kaufjahr"]
-            if o["nutzung"] == "Vermietet":
-                G += (miet_monat(o) * 12 * (1 + P["mietwachstum"]) ** dt * (1 - o["leerstand"])) / defl
-            H += (o["nichtUml"] * 12 * (1 + P["kostenwachstum"]) ** dt +
-                  (o["flaeche"] * o["instandEurM2"] * (1 + P["kostenwachstum"]) ** dt
-                   if o["instandModus"] == "€/m²/Jahr"
-                   else o["preis"] * (1 + o["wertwachstum"]) ** dt * o["instandPct"])) / defl
-            U += (o["preis"] * (1 + o["wertwachstum"]) ** dt) / defl
-            if y == o["kaufjahr"]:
-                K += (o["preis"] * (1 + o["nkPct"]) * o["ekPct"]) / defl
-                Uk += o["preis"] / defl
-
-        cr = []
-        for i, o in enumerate(objs):
-            c = credit[i]
-            AT = (o["preis"] * (1 + o["nkPct"]) * (1 - o["ekPct"]) if y == o["kaufjahr"] else c["AX"]) if aktiv[i] else 0.0
-            AU = o["sollzins"] if y < o["kaufjahr"] + o["zinsbindung"] else o["refiZins"]
-            AV = AT * AU
-            if AT == 0:
-                AW = 0.0
-            elif y >= o["kaufjahr"] + o["laufzeit"] - 1:
-                AW = AT + AV
-            else:
-                if y < o["kaufjahr"] + o["zinsbindung"]:
-                    cap = o["preis"] * (1 + o["nkPct"]) * (1 - o["ekPct"]) * (o["sollzins"] + o["tilgung"])
-                elif y == o["kaufjahr"] + o["zinsbindung"]:
-                    rest = max(1, o["laufzeit"] - o["zinsbindung"])
-                    cap = ((AT / rest if AU == 0 else pmt(AU, rest, AT))
-                           if o["laufzeit"] > o["zinsbindung"] else AT + AV)
-                else:
-                    cap = c["AW"]
-                AW = min(AT + AV, cap)
-            AX = max(0.0, AT + AV - AW)
-            c["AX"], c["AW"] = AX, AW
-            cr.append({"AT": AT, "AU": AU, "AV": AV, "AW": AW, "AX": AX})
-        I = sum(c["AW"] for c in cr) / defl
-        AI = sum(c["AV"] for c in cr) / defl
-        restschuld = [c["AX"] / defl for c in cr]
-        T = sum(restschuld)
-
-        BZ = num(zus[t] if t < len(zus) else None, 0) + sum(
-            num(e.get("betrag")) for e in ereig if e["jahr"] <= y <= (e.get("endjahr") if e.get("endjahr") is not None else e["jahr"]))
-        J = D + G - E - F - H - I - BZ
-        L = J - K
-
-        M = P["depot0"] if t == 0 else prevP
-        rate = depot_renditen[t] if depot_renditen is not None and t < len(depot_renditen) and depot_renditen[t] is not None else dr
-        N = M * rate
-        Q = P["bank0"] if t == 0 else prevR
-        AR = Q * ((1 + P["bankzins"]) / (1 + infl) - 1)
-        BV = Q + AR + L
-        Z = P["bankMin"]
-        O = BV - Z if BV >= Z else -min(max(0.0, M + N), Z - BV)
-        Pd = max(0.0, M + N + O)
-        R = max(0.0, BV - O)
-        S = max(0.0, -BV - max(0.0, M + N))
-        cumS += S
-        V = U - T
-        W = Pd + R + V
-        Y = W / ((1 + P["diskont"]) / (1 + infl)) ** t
-        AB = F + H + I - G
-        AC = 0 if D == 0 else AB / D
-        AK = U - prevU - Uk
-        AL = P["depot0"] + P["bank0"] if t == 0 else prevW
-        AO = D - E - F - BZ
-        AM = W - AL - AO - S
-        AN = None if (cumS > 0 or AL + AO / 2 <= 0) else AM / (AL + AO / 2)
-        AP = W * defl
-        AS = None
-        if cumS <= 0 and with_irr:
-            AS = irr(irr_base + [-AO + W])
-        irr_base.append(-AO)
-
+    vor = {"immoWert": 0.0, "vermoegen": P["depot0"] + P["bank0"], "depotEnde": P["depot0"], "bankEnde": P["bank0"], "luecke": 0.0}  # der Stand vor dem ersten Jahr
+    zahlungen, rows = [-(P["depot0"] + P["bank0"])], []
+    for j in _jahre(P, objekte):
+        t, gespart = j["t"], j["sparbeitrag"]
+        rendite = depot_renditen[t] if depot_renditen is not None and t < len(depot_renditen) and depot_renditen[t] is not None else depot_rendite if depot_rendite is not None else P["depotRendite"]
+        geld = _depot_und_bank(P, vor["depotEnde"], vor["bankEnde"], rendite, j["gesamtCashflow"])
+        luecke = vor["luecke"] + geld["ungedeckt"]
+        vermoegen = geld["depotEnde"] + geld["bankEnde"] + j["immoEK"]
+        ertrag = vermoegen - vor["vermoegen"] - gespart - geld["ungedeckt"]
         rows.append({
-            "t": t, "jahr": y, "alter": age, "phase": "Erwerb" if erwerb else "Ruhestand",
-            "einkommen": D, "lebenskosten": E, "persMiete": F, "mieteinnahmen": G, "eigentuemerkosten": H,
-            "schuldendienst": I, "opCashflow": J, "kaufmittel": K, "gesamtCashflow": L,
-            "depotAnfang": M, "depotErtrag": N, "depotFluss": O, "depotEnde": Pd,
-            "bankAnfang": Q, "bankEnde": R, "ungedeckt": S, "schulden": T, "immoWert": U, "immoEK": V,
-            "vermoegen": W, "barwert": Y, "bankMin": Z, "rente": D if age == P["rentenalter"] else None,
-            "wohnkosten": AB, "wohnkostenquote": AC, "restschuld": restschuld, "kreditzins": AI, "tilgung": I - AI,
-            "immoZuwachs": AK, "startvermoegen": AL, "vermoegensertrag": AM, "jahresrendite": AN, "sparbeitrag": AO,
-            "vermoegenNominal": AP, "luecke": cumS, "bankzinsReal": AR, "irr": AS,
-            "bankZuDepot": max(0.0, O), "depotZuBank": max(0.0, -O), "bankVorUmbuchung": BV,
-            "fehlbetragBank": max(0.0, Z - R), "bruecke": W - AL - AO - AM - S, "zusatzAusgaben": BZ,
-            "status": "nicht finanziert" if cumS > 0 else ("gedeckt, Bankminimum unterschritten" if max(0.0, Z - R) > 0 else "gedeckt"),
-            "kauf": [i for i, o in enumerate(objs) if aktiv[i] and y == o["kaufjahr"]],
-            "kredit": cr,
+            **j, **geld, "vermoegen": vermoegen, "barwert": vermoegen / _disc(P, t), "vermoegenNominal": vermoegen * (1 + P["inflation"]) ** t, "luecke": luecke,
+            "immoZuwachs": j["immoWert"] - vor["immoWert"] - j["immoNeu"], "startvermoegen": vor["vermoegen"], "vermoegensertrag": ertrag,
+            "jahresrendite": None if luecke > 0 or vor["vermoegen"] + gespart / 2 <= 0 else ertrag / (vor["vermoegen"] + gespart / 2),
+            "irr": irr(zahlungen + [-gespart + vermoegen]) if luecke <= 0 and with_irr else None,
+            "bruecke": vermoegen - vor["vermoegen"] - gespart - ertrag - geld["ungedeckt"],
+            "status": "nicht finanziert" if luecke > 0 else "gedeckt, Bankminimum unterschritten" if geld["fehlbetragBank"] > 0 else "gedeckt",
         })
-        prevU, prevW, prevP, prevR = U, W, Pd, R
+        zahlungen.append(-gespart)
+        vor = rows[-1]
     return rows
+
+
+def _jahre(P: dict, objekte: list[dict] | None = None) -> Iterator[dict]:
+    """Je Jahr alles, was nicht von der Börse abhängt: Einkommen, Ausgaben, Immobilien, Kredite."""
+    objs = [am_kauftag(o, P) for o in (objekte if objekte is not None else P["objekte"])]
+    kredite = [{"AX": 0.0, "AW": 0.0} for _ in objs]
+    for t in range(n_years(P)):
+        y, alter, defl = P["startjahr"] + t, P["startalter"] + t, (1 + P["inflation"]) ** t
+        aktiv = [bool(o["aktiv"]) and y >= o["kaufjahr"] for o in objs]
+        einkommen, erwerb = _einkommen(P, t, defl)
+        lebenskosten = _ueberschrieben(P, "ovLebenskosten", t, ((P["fixkosten"] + P["variableKosten"]) * 12 * (1 + P["kostenwachstum"]) ** t) / defl)
+        selbst = any(a and o["nutzung"] == "Selbstnutzung" for a, o in zip(aktiv, objs))
+        miete = 0.0 if selbst else (P["miete"] * 12 * (1 + P["mietwachstum"]) ** t) / defl
+        einnahmen, kosten, kauf, wert, neu = _immobilien(P, objs, aktiv, y, defl)
+        kredite = [_kreditjahr(o, k, a, y) for o, k, a in zip(objs, kredite, aktiv)]
+        dienst, zins = sum(k["AW"] for k in kredite) / defl, sum(k["AV"] for k in kredite) / defl
+        restschuld = [k["AX"] / defl for k in kredite]
+        extra = _zusatzausgaben(P, t, y)
+        laufend = einkommen + einnahmen - lebenskosten - miete - kosten - dienst - extra
+        wohnkosten = miete + kosten + dienst - einnahmen
+        yield {
+            "t": t, "jahr": y, "alter": alter, "phase": "Erwerb" if erwerb else "Ruhestand", "einkommen": einkommen, "rente": einkommen if alter == P["rentenalter"] else None,
+            "lebenskosten": lebenskosten, "persMiete": miete, "zusatzAusgaben": extra, "sparbeitrag": einkommen - lebenskosten - miete - extra, "bankMin": P["bankMin"],
+            "mieteinnahmen": einnahmen, "eigentuemerkosten": kosten, "schuldendienst": dienst, "kreditzins": zins, "tilgung": dienst - zins,
+            "opCashflow": laufend, "kaufmittel": kauf, "gesamtCashflow": laufend - kauf, "wohnkosten": wohnkosten, "wohnkostenquote": 0 if einkommen == 0 else wohnkosten / einkommen,
+            "immoWert": wert, "immoNeu": neu, "restschuld": restschuld, "schulden": sum(restschuld), "immoEK": wert - sum(restschuld),
+            "kauf": [i for i, o in enumerate(objs) if aktiv[i] and y == o["kaufjahr"]], "kredit": kredite,
+        }
+
+
+def _haelt(P: dict, fluesse: list[float]) -> bool:
+    """Bleibt bei diesen Geldflüssen nie etwas ungedeckt?"""
+    depot, bank = P["depot0"], P["bank0"]
+    for fluss in fluesse:
+        geld = _depot_und_bank(P, depot, bank, P["depotRendite"], fluss)
+        if geld["ungedeckt"] > 0:
+            return False
+        depot, bank = geld["depotEnde"], geld["bankEnde"]
+    return True
+
+
+def _verlaeufe(P: dict, renditen: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Dieselbe Rechnung für viele Börsenverläufe auf einmal: Vermögen je Verlauf und Jahr, und ob es bis zum Ende gereicht hat.
+    renditen: eine Zeile je Verlauf. Die Reihenfolge der Rechenschritte ist die von _depot_und_bank, die Ergebnisse sind auf die letzte Stelle gleich."""
+    depot, bank = np.full(len(renditen), float(P["depot0"])), np.full(len(renditen), float(P["bank0"]))
+    reicht, vermoegen = np.ones(len(renditen), bool), np.empty(renditen.shape)
+    zinssatz, minimum = (1 + P["bankzins"]) / (1 + P["inflation"]) - 1, P["bankMin"]
+    for j in _jahre(P):
+        t = j["t"]
+        ertrag, konto = depot * renditen[:, t], bank + bank * zinssatz + j["gesamtCashflow"]
+        da = np.maximum(0.0, depot + ertrag)
+        um = np.where(konto >= minimum, konto - minimum, -np.minimum(da, minimum - konto))
+        reicht &= -konto - da <= 0
+        depot, bank = np.maximum(0.0, depot + ertrag + um), np.maximum(0.0, konto - um)
+        vermoegen[:, t] = depot + bank + j["immoEK"]
+    return vermoegen, reicht
+
+
+def _ueberschrieben(P: dict, feld: str, t: int, sonst: float) -> float:
+    """Ein von Hand eingetragener Jahreswert geht vor."""
+    werte = P.get(feld) or []
+    wert = werte[t] if t < len(werte) else None
+    return wert if isinstance(wert, (int, float)) and math.isfinite(wert) else sonst
+
+
+def _einkommen(P: dict, t: int, defl: float) -> tuple[float, bool]:
+    """Gehalt bis zum letzten Arbeitstag, danach die Rente, sobald sie gezahlt wird. Dazu, ob noch gearbeitet wird."""
+    alter = P["startalter"] + t
+    erwerb = alter < P["rentenalter"]
+    if erwerb:
+        betrag = P["netto"] * 12 * (1 + P["gehaltswachstum"]) ** t + P["zusatzEinkommen"]
+    elif alter >= (P.get("bezugsalter") or 0):  # die Rente kann später anfangen als der Ruhestand
+        betrag = (P["nettorente"] * 12 * (1 + P["inflation"]) ** (P["rentenalter"] - P["startalter"])
+                  * (1 + P["rentenwachstum"]) ** max(0, alter - P["rentenalter"]))
+    else:
+        betrag = 0.0
+    return _ueberschrieben(P, "ovEinkommen", t, betrag / defl), erwerb
+
+
+def _immobilien(P: dict, objs: list[dict], aktiv: list[bool], y: int, defl: float) -> tuple[float, float, float, float, float]:
+    """Alle Immobilien eines Jahres: Mieteinnahmen, Kosten, eingesetztes Eigenkapital, Wert und Wert der neu gekauften."""
+    einnahmen = kosten = kauf = gesamt = neu = 0.0
+    for o, a in zip(objs, aktiv):
+        if not a:
+            continue
+        dt = y - o["kaufjahr"]
+        teurer, wert = (1 + P["kostenwachstum"]) ** dt, o["preis"] * (1 + o["wertwachstum"]) ** dt
+        if o["nutzung"] == "Vermietet":
+            einnahmen += (miet_monat(o) * 12 * (1 + P["mietwachstum"]) ** dt * (1 - o["leerstand"])) / defl
+        kosten += (o["nichtUml"] * 12 * teurer + (o["flaeche"] * o["instandEurM2"] * teurer if o["instandModus"] == "€/m²/Jahr" else wert * o["instandPct"])) / defl
+        gesamt += wert / defl
+        if dt == 0:
+            kauf += (o["preis"] * (1 + o["nkPct"]) * o["ekPct"]) / defl
+            neu += o["preis"] / defl
+    return einnahmen, kosten, kauf, gesamt, neu
+
+
+def _kreditjahr(o: dict, vor: dict, aktiv: bool, y: int) -> dict:
+    """Ein Jahr Kredit, nicht inflationsbereinigt: AT Schuld am Anfang, AU Zinssatz, AV Zinsen, AW Rate, AX Schuld am Ende."""
+    jahr, darlehen = y - o["kaufjahr"], o["preis"] * (1 + o["nkPct"]) * (1 - o["ekPct"])
+    schuld = (darlehen if jahr == 0 else vor["AX"]) if aktiv else 0.0
+    satz = o["sollzins"] if jahr < o["zinsbindung"] else o["refiZins"]
+    zinsen = schuld * satz
+    if schuld == 0:
+        rate = 0.0
+    elif jahr >= o["laufzeit"] - 1:  # letztes Jahr: der ganze Rest
+        rate = schuld + zinsen
+    elif jahr < o["zinsbindung"]:
+        rate = min(schuld + zinsen, darlehen * (o["sollzins"] + o["tilgung"]))
+    elif jahr == o["zinsbindung"]:  # Anschlussfinanzierung: gleichmäßig über die restlichen Jahre
+        rest = o["laufzeit"] - o["zinsbindung"]
+        rate = min(schuld + zinsen, schuld / rest if satz == 0 else pmt(satz, rest, schuld))
+    else:
+        rate = min(schuld + zinsen, vor["AW"])
+    return {"AT": schuld, "AU": satz, "AV": zinsen, "AW": rate, "AX": max(0.0, schuld + zinsen - rate)}
+
+
+def _zusatzausgaben(P: dict, t: int, y: int) -> float:
+    zus = P.get("zusatzAusgaben") or []
+    return num(zus[t] if t < len(zus) else None, 0) + sum(num(e.get("betrag")) for e in P.get("ereignisse") or []
+                                                          if e["jahr"] <= y <= (e.get("endjahr") if e.get("endjahr") is not None else e["jahr"]))
+
+
+def _depot_und_bank(P: dict, depot: float, bank: float, rendite: float, fluss: float) -> dict:
+    """Der Überschuss über dem Notgroschen geht ins Depot. Fehlt auf dem Konto etwas, kommt es aus dem Depot, solange dort etwas ist."""
+    ertrag, zins = depot * rendite, bank * ((1 + P["bankzins"]) / (1 + P["inflation"]) - 1)
+    konto, minimum = bank + zins + fluss, P["bankMin"]
+    um = konto - minimum if konto >= minimum else -min(max(0.0, depot + ertrag), minimum - konto)
+    bank_ende = max(0.0, konto - um)
+    return {"depotAnfang": depot, "depotErtrag": ertrag, "depotFluss": um, "depotEnde": max(0.0, depot + ertrag + um), "bankAnfang": bank, "bankEnde": bank_ende,
+            "ungedeckt": max(0.0, -konto - max(0.0, depot + ertrag)), "bankzinsReal": zins, "bankZuDepot": max(0.0, um), "depotZuBank": max(0.0, -um), "bankVorUmbuchung": konto,
+            "fehlbetragBank": max(0.0, minimum - bank_ende)}
 
 
 def _disc(plan, t):
@@ -339,7 +363,6 @@ def analyse(plan: dict, rows: list[dict]) -> dict:
         "finanziert": last["luecke"] <= 0,
         "lueckeJahr": luecke_jahr, "peak": peak, "kauf": [r for r in rows if r["kauf"]],
         "schuldenfrei": schuldenfrei, "meilensteine": meilensteine, "bei": bei,
-        "lebensIRR": last["irr"],
         "summeSparbeitraege": sum(max(0.0, r["sparbeitrag"]) for r in rows),
         "summeVermoegensertrag": sum(r["vermoegensertrag"] for r in rows),
         "sparquoteStart": rows[0]["sparbeitrag"] / rows[0]["einkommen"] if rows[0]["einkommen"] > 0 else 0,
@@ -382,19 +405,6 @@ def szenarien(plan: dict, i: int = 0) -> list[dict]:
     return out
 
 
-def sensitivitaet(plan: dict) -> dict:
-    order = [0, 2, 1, 3, 4, 5]
-    head = [plan["szenarien"][i]["name"] for i in order]
-    grid = []
-    for r in plan["renditeBand"]:
-        werte = []
-        for i in order:
-            rows = compute(plan, objekte=szenario_objekte(plan, plan["szenarien"][i]), depot_rendite=r, with_irr=False)
-            werte.append(None if rows[-1]["luecke"] > 0 else rows[-1]["vermoegen"])
-        grid.append({"rendite": r, "werte": werte})
-    return {"head": head, "grid": grid}
-
-
 # ---------------- Rente ----------------
 def _with(p: dict, **patch) -> dict:
     q = dict(p)
@@ -411,6 +421,15 @@ def _add_extra(p: dict, per_year: float, f) -> dict:
 
 def _financed(rows):
     return rows[-1]["luecke"] <= 0
+
+
+def _mehr_im_monat(p: dict):
+    """Prüft, ob das Geld auch reicht, wenn im Ruhestand jeden Monat so viel mehr ausgegeben wird. Alles andere bleibt gleich und wird nur einmal gerechnet."""
+    jahre = list(_jahre(p))
+
+    def reicht(monat: float) -> bool:
+        return _haelt(p, [j["gesamtCashflow"] if j["alter"] < p["rentenalter"] else j["opCashflow"] - monat * 12 - j["kaufmittel"] for j in jahre])
+    return reicht
 
 
 def _bisect(fn, lo, hi, it=40):
@@ -435,10 +454,7 @@ def rente_analyse(plan: dict, rows: list[dict] | None = None) -> dict:
     sum_aus = sum(r["lebenskosten"] + r["persMiete"] + r["eigentuemerkosten"] + r["schuldendienst"] + r["zusatzAusgaben"] for r in rr)
     erschoepft = next((r for i, r in enumerate(rr) if i > 0 and r["depotEnde"] <= 0 and rr[i - 1]["depotEnde"] > 0), None)
 
-    def test_extra(monat):
-        z = plan.get("zusatzAusgaben") or []
-        extra = [num(z[r["t"]] if r["t"] < len(z) else None, 0) + (monat * 12 if r["alter"] >= plan["rentenalter"] else 0) for r in rows]
-        return compute(_with(plan, zusatzAusgaben=extra), with_irr=False)[-1]["luecke"] <= 0
+    test_extra = _mehr_im_monat(plan)
     sicher = 0
     if rr:
         base_ok = test_extra(0)
@@ -470,7 +486,7 @@ def rentenbeginn_sweep(p: dict, abschlag=0.036, zuschlag=0.06) -> dict:
     punkte = []
     for a in range(int(p["startalter"]) + 1, int(p["endalter"]) + 1):
         q = plan_mit_rentenalter(p, a, abschlag, zuschlag)
-        rows = compute(q, with_irr=False)
+        rows = compute(q)
         bei = next((r for r in rows if r["alter"] == a), rows[-1])
         punkte.append({"alter": a, "finanziert": _financed(rows), "vermoegenBeiRente": bei["vermoegen"],
                        "endvermoegen": rows[-1]["vermoegen"], "rente": q["nettorente"]})
@@ -479,13 +495,13 @@ def rentenbeginn_sweep(p: dict, abschlag=0.036, zuschlag=0.06) -> dict:
 
 
 def zusatzbudget_rente(p: dict) -> float | None:
-    v = _bisect(lambda x: _financed(compute(_add_extra(p, x * 12, lambda al: al >= p["rentenalter"]), with_irr=False)), 0, 30000)
+    v = _bisect(_mehr_im_monat(p), 0, 30000)
     return None if math.isnan(v) else v
 
 
 def kaufjahr_sweep(p: dict, i: int = 0) -> dict:
     def mk(kj):
-        return compute(p, objekte=szenario_objekte(p, {"name": "x", "kaufjahr": kj, "ekPct": None, "tilgung": None}, i), with_irr=False)
+        return compute(p, objekte=szenario_objekte(p, {"name": "x", "kaufjahr": kj, "ekPct": None, "tilgung": None}, i))
     referenz = mk(0)[-1]["vermoegen"]
     y0 = p["startjahr"]
     punkte = []
@@ -503,9 +519,9 @@ def kaufjahr_sweep(p: dict, i: int = 0) -> dict:
 
 def ziel_rechner(p: dict, ziel: float, alter: int) -> dict:
     def wert(extra_monat):
-        rows = compute(_add_extra(p, -extra_monat * 12, lambda al: al < alter), with_irr=False)
+        rows = compute(_add_extra(p, -extra_monat * 12, lambda al: al < alter))
         return next((r for r in rows if r["alter"] == alter), rows[-1])["vermoegen"]
-    rows0 = compute(p, with_irr=False)
+    rows0 = compute(p)
     r0 = next((r for r in rows0 if r["alter"] == alter), rows0[-1])
     base = r0["vermoegen"]
     extra: float | None = 0
@@ -519,54 +535,26 @@ def ziel_rechner(p: dict, ziel: float, alter: int) -> dict:
             "erreicht": base >= ziel, "jahr": r0["jahr"]}
 
 
-def _rng(seed: int):
+@lru_cache(maxsize=64)
+def _zufall(pfade: int, n: int, seed: int) -> np.ndarray:
+    """Normalverteilte Zufallszahlen, immer dieselben: Zwei Pläne unterscheiden sich dann nur durch den Plan (mulberry32 wie in Life)."""
     a = seed & 0xFFFFFFFF
 
-    def imul(x, y):
-        return ((x & 0xFFFFFFFF) * (y & 0xFFFFFFFF)) & 0xFFFFFFFF
-
-    def nxt():
+    def rand() -> float:
         nonlocal a
         a = (a + 0x6D2B79F5) & 0xFFFFFFFF
-        t = imul(a ^ (a >> 15), 1 | a)
-        t = ((t + imul(t ^ (t >> 7), 61 | t)) & 0xFFFFFFFF) ^ t
+        t = ((a ^ (a >> 15)) * (1 | a)) & 0xFFFFFFFF
+        t = ((t + ((t ^ (t >> 7)) * (61 | t) & 0xFFFFFFFF)) & 0xFFFFFFFF) ^ t
         return ((t ^ (t >> 14)) & 0xFFFFFFFF) / 4294967296
-    return nxt
+    return np.array([[math.sqrt(-2 * math.log(1 - rand())) * math.cos(2 * math.pi * rand()) for _ in range(n)] for _ in range(pfade)])
 
 
 def rendite_spanne(p: dict, vol: float = 0.15, pfade: int = 400, seed: int = 7) -> dict:
     """Zufällige reale Depotrenditen, gleiche Plan-Logik je Pfad. Die Eingabe-Rendite gilt als jährliches Wachstum
     (geometrisch): Der Mittelwert der Zufallsjahre liegt um vol²/2 höher, damit der mittlere Verlauf zur Hauptrechnung
     passt (in Life war die Eingabe der arithmetische Mittelwert – der Median lag dadurch spürbar unter der Hauptrechnung)."""
-    n = n_years(p)
-    rand = _rng(seed)
-    mu = p["depotRendite"] + vol * vol / 2
-
-    def gauss():
-        return math.sqrt(-2 * math.log(1 - rand())) * math.cos(2 * math.pi * rand())
-    allv, ok = [], 0
-    for _ in range(pfade):
-        rs = [max(-0.6, mu + vol * gauss()) for _ in range(n)]
-        rows = compute(p, depot_renditen=rs, with_irr=False)
-        allv.append([r["vermoegen"] for r in rows])
-        ok += _financed(rows)
-
-    def q(t, f):
-        v = sorted(a[t] for a in allv)
-        return v[min(len(v) - 1, int(math.floor(f * len(v))))]
-    p10 = [q(t, 0.1) for t in range(n)]
-    p50 = [q(t, 0.5) for t in range(n)]
-    p90 = [q(t, 0.9) for t in range(n)]
-    return {"p10": p10, "p50": p50, "p90": p90, "erfolg": ok / pfade, "pfade": pfade,
-            "endP10": p10[-1], "endP50": p50[-1], "endP90": p90[-1]}
-
-
-def what_if(plan: dict, **delta) -> dict:
-    q = copy.deepcopy(plan)
-    q["netto"] = max(0, plan["netto"] + delta.get("netto", 0))
-    q["fixkosten"] = max(0, plan["fixkosten"] + delta.get("fixkosten", 0))
-    q["depotRendite"] = plan["depotRendite"] + delta.get("depotRendite", 0)
-    q["rentenalter"] = min(plan["endalter"], max(plan["startalter"] + 1, plan["rentenalter"] + delta.get("rentenalter", 0)))
-    q["miete"] = max(0, plan["miete"] + delta.get("miete", 0))
-    rows = compute(q)
-    return {"plan": q, "rows": rows, "a": analyse(q, rows)}
+    renditen = np.maximum(-0.6, p["depotRendite"] + vol * vol / 2 + vol * _zufall(pfade, n_years(p), seed))
+    vermoegen, reicht = _verlaeufe(p, renditen)
+    geordnet = np.sort(vermoegen, axis=0)
+    p10, p50, p90 = (geordnet[min(pfade - 1, int(math.floor(f * pfade)))].tolist() for f in (0.1, 0.5, 0.9))
+    return {"p10": p10, "p50": p50, "p90": p90, "erfolg": int(reicht.sum()) / pfade, "pfade": pfade, "endP10": p10[-1], "endP50": p50[-1], "endP90": p90[-1]}

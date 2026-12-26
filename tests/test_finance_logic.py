@@ -29,7 +29,7 @@ def plan(alter=35, netto=2800, art="angestellt", anlage="aktien", **kw):
 
 
 def end(p):
-    r = E.compute(I.effective(p), with_irr=False)[-1]
+    r = E.compute(I.effective(p))[-1]
     return r["vermoegen"] - r["luecke"]
 
 

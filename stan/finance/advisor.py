@@ -56,7 +56,7 @@ def rentenbeginn(plan: dict):
         I.prof(q)["ruhestand"] = "erhalten"   # Entnahme nicht mitzählen: es geht nur ums Reichen
         I.derive(q)
         I.prof(q)["ruhestand"] = keep
-        rows = E.compute(effective(q), with_irr=False)
+        rows = E.compute(effective(q))
         if rows[-1]["luecke"] <= 0 and I.sicher(q):
             bei = next((r for r in rows if r["alter"] == ra), rows[-1])
             return ra, {"rente": q["nettorente"], "vermoegen": bei["vermoegen"], "bezug": q["bezugsalter"]}
