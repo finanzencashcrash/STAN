@@ -17,7 +17,7 @@ from stan.documents import office, ooxml
 from stan.documents.make import make
 from stan.sandbox import add_document, b64
 from stan.services import job
-from stan.services.skills import run_skill
+from stan.services.flow import run_skill
 from stan.services.worker import Worker
 
 needs_office = pytest.mark.skipif(not office.find(), reason="LibreOffice fehlt")

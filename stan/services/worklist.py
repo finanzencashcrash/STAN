@@ -38,9 +38,10 @@ FIND = Kind(system=FINDER, done=report_schema(400), only=frozenset(WEB | {"read_
 def _read(app, item: str, heartbeat) -> tuple[str, str]:
     """Eintrag samt Inhalt seines Links. Ist der Link gesperrt, wird dieselbe Sache auf einer anderen Seite gesucht.
     Zweiter Wert: Hinweis für den Owner, wenn eine andere Quelle benutzt wurde."""
-    from .skills import SkillError, _resolve_input
+    from .flow import resolve_input
+    from .skills import SkillError
     try:
-        return _resolve_input(app, "owner", item, [], 9000), ""
+        return resolve_input(app, "owner", item, [], 9000), ""
     except SkillError as exc:
         blocked = exc
     res = run(app, new_state(f"Dieser Link lässt sich nicht lesen. Finde dieselbe Sache woanders:\n{item}", foreign=True), FIND, heartbeat)
@@ -56,7 +57,7 @@ def _read(app, item: str, heartbeat) -> tuple[str, str]:
 
 def _run_item(app, p: dict, entry: dict, item: str, nr: int, heartbeat, save) -> dict | None:
     """Eine Runde an einem Eintrag, Stand in entry. Ergebnis: ok, text, files. None: noch nicht fertig."""
-    from .skills import report, run_skill
+    from .flow import report, run_skill
     if "source" not in entry:
         entry["source"], entry["other"] = _read(app, item, heartbeat)
         entry["run"] = {}

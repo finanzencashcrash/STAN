@@ -155,10 +155,10 @@ def run(app, p: dict, kind: Kind, heartbeat=None, save=None) -> dict:
 def files_of(app, p: dict) -> tuple[list[tuple[str, bytes, str]], list[str]]:
     """In diesem Lauf Angelegtes und Geändertes, in der jeweils letzten Fassung."""
     from ..documents.make import mime_of
-    from .skills import _latest
+    from .flow import latest
     out: dict[str, tuple[str, bytes, str]] = {}
     for d in p["docs"]:
-        if (m := _latest(app, "owner", d)) and m["document_id"] not in out:
+        if (m := latest(app, "owner", d)) and m["document_id"] not in out:
             name, data = app.documents.original("owner", m["document_id"])
             out[m["document_id"]] = (name, data, mime_of(name))
     for path in dict.fromkeys(p.get("sent") or []):

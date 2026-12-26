@@ -309,7 +309,8 @@ class Worker:
     def run_skill(self, task, lease) -> None:
         """Skill-Lauf: Schritte nacheinander, Ergebnis an Owner und in den Chatverlauf. Der Stand liegt nach jedem Schritt in der Aufgabe,
         nach einem Neustart geht es dort weiter; ein angefangener Werkzeugschritt wird nicht wiederholt."""
-        from .skills import SkillError, report, run_skill
+        from .flow import report, run_skill
+        from .skills import SkillError
         app = self.app
         p = task.payload
         conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None

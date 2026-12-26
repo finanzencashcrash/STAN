@@ -629,7 +629,7 @@ def test_other_people_never_teach_stan(e):
 
 
 def test_what_stan_knows_reaches_mails_and_procedures(e):
-    from stan.services import mailwatch, skills
+    from stan.services import flow, mailwatch
     e.app.executor.run("fact.add", {"text": "Dr. Keller betreut die Projektarbeit des Owners."}, role="owner")
     e.app.llm.steps = [{"kategorie": "uni", "wichtig": True, "antwort_noetig": True, "zusammenfassung": "Abgabe", "frist": "", "termin_titel": "",
                         "termin_datum": "", "termin_start": "", "termin_ende": "", "termin_ort": ""}]
@@ -640,7 +640,7 @@ def test_what_stan_knows_reaches_mails_and_procedures(e):
     e.app.executor.run("skill.save", {"skill": {"name": "kurz", "title": "Kurz", "goal": "Kürzen", "input": "Text",
                                                 "steps": [{"title": "Kürzen", "instruction": "Kürze."}]}}, role="owner")
     e.app.llm.answers = ["Kurz."]
-    skills.run_skill(e.app, "owner", "kurz", "Langer Text")
+    flow.run_skill(e.app, "owner", "kurz", "Langer Text")
     assert "betreut die Projektarbeit" in e.app.llm.calls[-1][1][0]["content"]
 
 

@@ -128,7 +128,8 @@ def own_run(app, p: dict, ctx, name: str, args: dict, heartbeat, save) -> str:
 
 def _workflow(app, p: dict, ctx, args: dict, heartbeat, save) -> dict:
     from ..agent.tools import _kept
-    from .skills import FILE_TOOLS, SkillError, run_skill
+    from .flow import FILE_TOOLS, run_skill
+    from .skills import SkillError
     text = args.get("input") or ""
     for k in dict.fromkeys(re.findall(r"\bL\d+\b", text)):  # schon Gelesenes mitgeben, ohne es abzuschreiben
         if r := _kept(ctx, k):

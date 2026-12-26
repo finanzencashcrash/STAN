@@ -23,7 +23,7 @@ from stan.documents import ocr
 from stan.documents.make import make
 from stan.ops.trust import DIRECT, LEVEL
 from stan.sandbox import add_document
-from stan.services import own, round as round_, skills
+from stan.services import flow, own, round as round_
 from stan.services.briefing import build_briefing
 from stan.util import BERLIN
 
@@ -418,7 +418,7 @@ def test_a_workflow_without_its_input_ends_before_it_makes_anything_up(e):
     e.app.skills.save({"name": "anschreiben", "title": "Anschreiben", "goal": "Anschreiben zu einer Stelle", "input": "Stellenanzeige", "steps": [
         {"title": "Stelle lesen", "instruction": "Fasse {{eingabe}} zusammen."}, {"title": "Schreiben", "instruction": "Schreibe es."}]})
     e.app.llm.answers = ["FEHLT: eine Stellenanzeige, da steht nur ein Briefing"]
-    r = skills.run_skill(e.app, "owner", "anschreiben", "Guten Morgen, hier ist dein Briefing")
+    r = flow.run_skill(e.app, "owner", "anschreiben", "Guten Morgen, hier ist dein Briefing")
     assert "Es fehlt eine Stellenanzeige" in r["error"] and not r["outputs"] and not r["files"]
     asked = [c for c in e.app.llm.calls if c[0] == "chat"]
     assert len(asked) == 1 and "Gebraucht wird als Eingabe: Stellenanzeige" in json.dumps(asked[0][1], ensure_ascii=False)

@@ -83,7 +83,6 @@ class Executor:
         self.ops: dict[str, Operation] = {}
 
     def register(self, op: Operation) -> None:
-        jsonschema.Draft202012Validator.check_schema(op.args_schema)
         if op.name in self.ops:
             raise ValueError(f"Operation doppelt registriert: {op.name}")
         self.ops[op.name] = op

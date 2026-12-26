@@ -64,3 +64,10 @@ def test_the_fast_check_decides_exactly_like_the_full_one(value):
     else:
         with pytest.raises(jsonschema.ValidationError):
             schemas.fits(value, STEP)
+
+
+def test_every_operation_has_a_valid_schema(app):
+    """Früher bei jedem Programmstart geprüft (0,3 Sekunden), einmal hier reicht: Die Schemata stehen fest im Programm."""
+    assert len(app.executor.ops) > 60
+    for op in app.executor.ops.values():
+        jsonschema.Draft202012Validator.check_schema(op.args_schema)

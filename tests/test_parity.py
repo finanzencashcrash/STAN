@@ -17,7 +17,8 @@ from stan.documents import look, office
 from stan.documents.make import make
 from stan.llm.client import LLMUnavailable
 from stan.services import checks, job, round as round_, worklist
-from stan.services.skills import NOT_A_STEP, SKILL_TOOLS, run_skill
+from stan.services.flow import run_skill
+from stan.services.skills import NOT_A_STEP, SKILL_TOOLS
 
 LETTER = ("Max Beispiel\nMusterweg 1\n24000 Kiel\n\nFirma X GmbH\nPersonal\n\nKiel, 24. Dezember 2026\n\n**Bewerbung als Projektleiter**\n\n"
           "Sehr geehrte Damen und Herren,\n\n" + "dies ist ein längerer Absatz mit genug Text für mehrere Zeilen. " * 6 + "\n\nMit freundlichen Grüßen\nMax Beispiel")
