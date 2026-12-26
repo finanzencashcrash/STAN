@@ -67,7 +67,7 @@ UNREAD = {"chat", "eigenes Dokument", "Auftrag"}
 
 
 def test_who_is_asked_when(e):
-    """Umkehrbares im eigenen Bereich läuft auf Auftrag immer, Dauerhaftes nur ohne fremden Text, Senden und Mails löschen nie von selbst."""
+    """Umkehrbares im eigenen Bereich läuft auf Auftrag immer, Dauerhaftes nur ohne fremden Text, Senden nie von selbst."""
     seen = contexts(e)
     e.app.executor.run("mail.draft", {"to": "a@b.de", "subject": "x", "body": "Hallo"}, role="owner")
     mail = e.app.google.recent_handles("mail")[0]
@@ -81,11 +81,11 @@ def test_who_is_asked_when(e):
             "mail_mark": (ORDERED, {"mails": [mail], "gelesen": True}),
             "remember": (UNREAD, {"text": f"Fakt Nummer {n}"}),
             "mail_send": (set(), {"draft": "ENT1"}),
-            "mail_trash": (set(), {"mails": [mail]})}
+            "mail_trash": (ORDERED, {"mails": [mail]})}
         for tool, (free, args) in tries.items():
             r = call(c, tool, **args)
             assert r["status"] == ("erledigt" if name in free else "freigabe_nötig"), (name, tool, r)
-    assert not e.g.sent and not e.g.trashed
+    assert not e.g.sent and len(e.g.trashed) == len(ORDERED)
 
 
 def test_stop_says_how_to_go_on(e):

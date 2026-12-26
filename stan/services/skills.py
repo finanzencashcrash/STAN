@@ -429,7 +429,10 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                     st_["kurz"].append(ref)
             label = {"eingabe": "Eingabe des Nutzers"}.get(ref, ref)
             blocks.append(f"<daten name=\"{label}\">\n{val}\n</daten>")
-        prompt = (f"Ablauf: {sk['title']}\nZiel: {sk['goal']}\n\nSchritt {i} von {n}: {st['title']}\n"
+        # Nur wo die Eingabe selbst gelesen wird, lässt sich beurteilen, ob sie passt: Sonst schriebe der Ablauf eine Bewerbung auf ein Briefing
+        needs = (f"Gebraucht wird als Eingabe: {sk['input']}. Ist die Eingabe etwas ganz anderes oder leer, gib nur „FEHLT: “ und dahinter, was fehlt, aus. "
+                 "Fehlen nur einzelne Angaben, mach den Schritt mit dem, was da ist.\n") if "eingabe" in vals else ""
+        prompt = (f"Ablauf: {sk['title']}\nZiel: {sk['goal']}\n{needs}\nSchritt {i} von {n}: {st['title']}\n"
                   f"{st['instruction']}\n\n" + "\n\n".join(blocks))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         try:
@@ -492,6 +495,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
                     doubt += [x for x in unsupported(out, seen, long_ints=True) if x not in doubt]
                 if not out:
                     raise SkillError("leere Antwort des Modells")
+                if needs and out.startswith("FEHLT:"):
+                    raise SkillError(f"Es fehlt {out[6:].strip()[:300]}")
         except (LLMBusy, LLMUnavailable) as exc:
             if state is not None:
                 raise  # später genau hier weiter
@@ -655,14 +660,14 @@ def register(ex) -> None:
 
     ex.register(Operation("skill.save_guide", {"type": "object", "additionalProperties": False, "required": ["guide"],
                                                "properties": {"guide": {"type": "object"}}},
-                          _save_guide, roles={"owner", "runtime"}, approval=_guide_approval, describe=_guide_describe,
+                          _save_guide, roles={"owner", "runtime"}, approval=_guide_approval, describe=_guide_describe, about=lambda a: f"skill:{a['guide'].get('name')}",
                           side_effects=["Skill-Datei (versioniert)"]))
     ex.register(Operation("skill.delete", {"type": "object", "additionalProperties": False, "required": ["name"],
                                            "properties": {"name": {"type": "string", "pattern": NAME_RE}}},
                           _delete, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["Skill-Datei ins Archiv"]))
     ex.register(Operation("skill.save", {"type": "object", "additionalProperties": False, "required": ["skill"],
                                          "properties": {"skill": {"type": "object"}}},
-                          _save, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))
+                          _save, roles={"owner", "runtime"}, about=lambda a: f"skill:{a['skill'].get('name')}", side_effects=["Skill-Datei (versioniert)"]))
     ss = step_schema()["properties"]
     part = {"type": "string", "maxLength": 20000}
     ex.register(Operation("skill.edit", {

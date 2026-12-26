@@ -7,7 +7,7 @@
 
 Was sich zurücknehmen lässt und im eigenen Bereich bleibt (Termine, Kontakte, Projekte, Tabellen, Dokumente), läuft ab ORDERED: Danach zu fragen, bloß weil
 er vorher eine Mail gelesen hat, nützt niemandem. Was dauerhaft steuert oder nicht zurückzuholen ist, braucht OWN. Volle Rechte auf dem PC brauchen DIRECT.
-Senden und Mails löschen fragt immer; das regelt die Operation selbst (approval="always").
+Senden fragt immer, ebenso ganze Absender auf einmal wegräumen; das regelt die Operation selbst (approval="always").
 """
 
 from __future__ import annotations

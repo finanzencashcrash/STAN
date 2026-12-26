@@ -281,6 +281,18 @@ class ChannelHub:
             finally:
                 self._busy.discard(key)
 
+    def quiet(self) -> bool:
+        """Schreibt gerade niemand mit STAN, und ist jede Antwort draußen?"""
+        if self._busy:
+            return False
+        with self._lock:
+            turns = list(self._turns.values())
+        for t in turns:
+            if not t.acquire(blocking=False):
+                return False
+            t.release()
+        return True
+
     def turn(self, key: str) -> threading.RLock:
         """Je Gespräch arbeitet immer nur eine Antwort."""
         with self._lock:

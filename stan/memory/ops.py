@@ -8,7 +8,7 @@ from .. import schemas
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
-from ..util import dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
+from ..util import clip, dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
 from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
 
 SOURCE_REF = {"type": "object", "properties": {"source_type": {"enum": ["document", "knowledge", "event", "decision"]},
@@ -108,6 +108,22 @@ def _decision_update(app, args, scope):
     return OpResult({"decision_id": args["decision_id"]}, target_ref=str(_rel(app, path)), after_hash=h)
 
 
+def _record_remove(app, args, scope):
+    """Falsch Festgehaltenes wieder streichen. Der bisherige Stand bleibt im Archiv daneben."""
+    if found := app.memory.find_event(scope, args["id"]):
+        path = found[0]
+        rest = [e for e in read_yaml(path)["events"] if e["event_id"] != args["id"]]
+        old = _archive(app, path)
+        _write(app, path, app.memory.serialize_events(rest))
+    else:
+        path = app.memory.decision_path(scope, args["id"])
+        if not path.exists():
+            raise OperationError("Diesen Eintrag gibt es nicht")
+        old = _archive(app, path)
+        path.unlink()
+    return OpResult({"entfernt": args["id"]}, target_ref=str(_rel(app, old)))
+
+
 def _decision_target(app, args, scope):
     p = app.memory.decision_path(scope, args["decision_id"])
     return str(_rel(app, p)), file_hash(p)
@@ -129,6 +145,8 @@ def _identity_set(app, args, scope):
     p = app.layout.identity
     doc = read_yaml(p, {}) or {}
     _set_dotted(doc, args["key"], args["value"])
+    if doc.get("status") not in ("confirmed", "partial"):  # sonst stünde es nirgends, wo er es sieht
+        doc["status"] = "partial"
     doc["updated_at"] = iso()
     h = _write(app, p, dump_yaml(doc))
     return OpResult({"key": args["key"]}, target_ref="identity/identity.yaml", after_hash=h)
@@ -289,6 +307,12 @@ def _project_note(app, args, scope):
 def _project_write(app, args, scope):
     """Projektdatei ersetzen (Owner-Bestätigung)."""
     p = app.memory.project_path(args["project_id"])
+    if args.get("zurueck"):  # letzte archivierte Fassung; die jetzige geht dafür ins Archiv, also ist auch das umkehrbar
+        now = p.read_text(encoding="utf-8").strip() if p.exists() else ""
+        kept = [x.read_text(encoding="utf-8") for x in sorted((p.parent / "archiv").glob(f"*-{p.name}"), reverse=True)]
+        args = {**args, "content": next((x for x in kept if x.strip() != now), "")}
+        if not args["content"]:
+            raise OperationError("Davon gibt es keine frühere Fassung")
     if not args["content"].strip():  # auflösen: aus der Liste, aber nicht verloren
         if not p.exists():
             raise OperationError("Projekt nicht gefunden")
@@ -315,6 +339,8 @@ def _project_target(app, args, scope):
 def _project_describe(app, args, scope):
     p = app.memory.project_path(args["project_id"])
     old = p.read_text(encoding="utf-8") if p.exists() else ""
+    if args.get("zurueck"):
+        return f"Projekt {args['project_id']}: frühere Fassung zurückholen", clip(old, 600)
     return f"Projekt {args['project_id']} ersetzen", _diff(old, args["content"], p.name)
 
 
@@ -413,10 +439,14 @@ def register(ex) -> None:
         "properties": {"decision_id": STR, "changes": {"type": "object", "minProperties": 1}}},
         _decision_update, roles={"owner", "runtime"}, approval=below(ORDERED), target_state=_decision_target,
         side_effects=["decisions/<id>.yaml change"]))
+    ex.register(Operation("record.remove", {
+        "type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": STR}},
+        _record_remove, roles={"owner", "runtime"}, approval=below(ORDERED), describe=lambda app, a, s: (f"Eintrag {a['id']} streichen", "Der alte Stand bleibt im Archiv."),
+        side_effects=["Eintrag ins Archiv"]))
     ex.register(Operation("identity.set", {
         "type": "object", "required": ["key", "value"], "additionalProperties": False,
         "properties": {"key": {"type": "string", "pattern": r"^[a-z_][a-z0-9_.]{0,80}$"}, "value": {}}},
-        _identity_set, roles={"owner", "runtime"}, approval=not_owner, describe=_identity_describe,
+        _identity_set, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_identity_describe,
         target_state=lambda app, a, s: ("identity/identity.yaml", file_hash(app.layout.identity)),
         side_effects=["identity/identity.yaml change"]))
     ex.register(Operation("ontology.add", {
@@ -460,8 +490,8 @@ def register(ex) -> None:
         _project_note, roles={"owner", "runtime"}, side_effects=["projects/<id>.md append"]))
     ex.register(Operation("project.write", {
         "type": "object", "required": ["project_id", "content"], "additionalProperties": False,
-        "properties": {"project_id": STR, "content": {"type": "string", "maxLength": 50000}}},
-        _project_write, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_project_describe,
+        "properties": {"project_id": STR, "content": {"type": "string", "maxLength": 50000}, "zurueck": {"type": "boolean"}}},
+        _project_write, roles={"owner", "runtime"}, approval=below(ORDERED), describe=_project_describe, about=lambda a: f"projekt:{a['project_id']}",
         target_state=_project_target, repeatable=True, side_effects=["projects/<id>.md replace"]))
     ex.register(Operation("contact.upsert", {
         "type": "object", "required": ["contact_id", "data"], "additionalProperties": False,

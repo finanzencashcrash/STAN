@@ -9,7 +9,8 @@ STAN spricht direkt mit den offiziellen Google-Schnittstellen. Dafür legst du e
 |---|---|---|
 | Mails lesen, durchsuchen, einordnen | ✓ | |
 | Antwortentwürfe im Gmail-Ordner *Entwürfe* anlegen | ✓ | |
-| Werbung in den Papierkorb verschieben, auch hunderte nach Absender (nur nach `ok CODE`, 30 Tage rückholbar) | | ✓ |
+| Einzelne Mails in den Papierkorb legen, wenn du es verlangst (30 Tage rückholbar, auch durch STAN) | ✓ | |
+| Alles von ganzen Absendern wegräumen, auch hunderte Werbemails (30 Tage rückholbar) | | ✓ (Liste mit Anzahl) |
 | Anhänge als Dokument übernehmen | ✓ | |
 | Mail **senden** | | ✓ (Vorschau mit Empfänger und vollem Text) |
 | Kalender lesen, an Termine erinnern | ✓ | |

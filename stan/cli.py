@@ -613,7 +613,7 @@ def cmd_tune(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="stan", description="STAN – persönliches lokales Assistenzsystem")
     p.add_argument("--config", help="Pfad zu stan.yaml (Standard ~/.config/stan/stan.yaml)")
     p.add_argument("--root", help="ROOT-Verzeichnis überschreiben")
@@ -712,8 +712,11 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("bench", help="LLM-/Agenten-Benchmark")
     s.add_argument("--runs", type=int, default=3)
     s.set_defaults(fn=cmd_bench)
+    return p
 
-    args = p.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
     if args.cmd not in ("serve",):
         logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     return args.fn(args) or 0

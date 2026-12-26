@@ -408,8 +408,9 @@ Bilder hintereinander beantwortet er zusammen. Den Ordner wählt das Vision-Mode
 `Bilder` und `Dokumente` schon gibt. Der Dateiname beginnt mit dem Datum: Aufnahmedatum aus der Datei, sonst der Tag, an dem du es
 schickst (WhatsApp entfernt das Aufnahmedatum, außer du schickst das Bild als Dokument). Überschrieben wird nichts. Falsch
 einsortiert: „leg das nach …“. Abschalten: `vision: {sort: false}`. Mit Text dabei macht STAN, was du schreibst. Mit Frage
-(„wann ist die Deadline?“) fließt die Beschreibung in die Antwort ein. Die Beschreibung wird als
-durchsuchbares Dokument abgelegt. Auf CPU dauert ein Bild je nach Modell 20–90 Sekunden.
+(„wann ist die Deadline?“) fließt die Beschreibung in die Antwort ein. Die Beschreibung steht beim Bild selbst und
+wird dort gefunden. Willst du später noch etwas wissen, sieht STAN sich das Bild noch einmal an. Ein Foto ohne Schrift
+ist kein Fehler und taucht in keinem Briefing auf. Auf CPU dauert ein Bild je nach Modell 20–90 Sekunden.
 
 ## Geschwindigkeit
 
@@ -467,6 +468,9 @@ bis zum Mailentwurf“. Ein Skill ist kein Programmcode. Er ist eine geprüfte K
   Liegt eine neue Version des Lebenslaufs vor, nimmt STAN automatisch die aktuelle.
 - **bind:** ein Werkzeug-Argument kommt unverändert aus einem Schritt, z. B. `body = schritt3`. Der Mailtext ist dann
   genau der überarbeitete Text, und das Modell füllt nur Empfänger und Betreff. Anhänge: `attachments = schritt6,D3`.
+
+Passt die Eingabe nicht zum Ablauf (Bewerbung ohne Stellenanzeige), bricht er ab und sagt, was fehlt, bevor ein Entwurf oder Dokument entsteht. Nimmt STAN eine frühere Nachricht als Eingabe,
+sagt er, welche.
 
 So geht es im Chat:
 
@@ -578,15 +582,17 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
 
 ## Freigaben und Sicherheit
 
-- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und Mails in den Papierkorb legen. Aus dem Hintergrund verschickt STAN nie etwas von allein.
+- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und alles von ganzen Absendern auf einmal wegräumen (das können hunderte Mails sein). Aus dem Hintergrund verschickt STAN nie etwas von allein.
 - **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe, Dokumente, Tabellen,
-  Projekte, Kontakte, Mails markieren. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich zurücknehmen.
+  Projekte, Kontakte, Mails markieren oder in den Papierkorb legen. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich zurücknehmen.
 - **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
   vergessen, Anleitungen speichern oder löschen, Entwürfe und Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
   Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
   Termine immer bestätigen: `google: {confirm_events: true}`.
 - Ein „ja“ gilt für alles, was in derselben Nachricht zur Freigabe stand; einzeln geht es mit dem Code. Danach arbeitet STAN von selbst weiter, auch wenn du in
   der Web-Oberfläche freigibst.
+- STAN sieht alle offenen Freigaben und kann sie zurückziehen, wenn sie sich erledigt haben. Fragt er zur selben Sache noch einmal (neue Fassung eines Skills, eines Entwurfs, eines
+  Projekts), verfällt die ältere Frage von selbst. Erteilen kann er nie eine.
 - Eine Freigabe gilt 24 Stunden (aus Hintergrundläufen 48), ist an den genauen Inhalt gebunden (Hash) und nur einmal einlösbar. Erteilen kannst du sie nur selbst: Web-Sitzung, deine WhatsApp-Nummer oder lokale CLI.
 - `stop.set` darf auch das Modell, `stop.clear` nur du.
 - Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.
@@ -809,6 +815,21 @@ STAN zuerst weg und kann sie nachladen. In der Freigabefrage steht die Mail, wie
 
 ## Selbstkontrolle (selbstkontrolle)
 
+**STAN verwaltet sich selbst.** Alles, was du mit Befehlen, Knöpfen oder im Terminal an ihm bedienen kannst, kann er auch, wenn du es in eigenen Worten sagst oder er es für einen Auftrag braucht:
+
+- Briefing, Wochenplan und Monatsrückblick zeigen, den eigenen Zustand nennen (Dienste, Backup, Einrichtung, Antwortzeiten)
+- offene Freigaben zeigen und zurückziehen
+- sich oder einen seiner Dienste neu starten, Backup machen und zur Probe zurückholen, die Suche neu aufbauen, das Modell schneller einstellen, sich aktualisieren
+- seine Einstellungen ändern (`~/.config/stan/stan.yaml`; eine Fassung, mit der er nicht mehr startet, wird nicht geschrieben)
+- entfernte Dokumente, Projekte und Skills zurückholen, Ereignisse und Entscheidungen streichen, dein Profil berichtigen
+- STOP setzen, ein neues Gespräch beginnen
+
+Bei dir bleibt nur, was seinen Sinn verlöre, wenn er es selbst täte: Freigaben erteilen, STOP aufheben (solange läuft das Modell gar nicht), Passwörter, Schlüssel und Anmeldungen (Web-Passwort, Google,
+Kairos, Handy-Push, WhatsApp koppeln) und Befehle mit `sudo`. Ein Test (`tests/test_own.py`) vergleicht jeden Befehl, jeden Knopf und jeden Terminal-Aufruf mit seinen Werkzeugen. Kommt etwas Neues dazu,
+das nur du bedienen kannst, schlägt er an.
+
+**Und passt auf sich auf:**
+
 - **Im Auftrag:** Alle vier Runden prüft ein eigener Blick, ob es vorangeht. Wenn nicht, geht STAN anders vor; hilft auch das nicht, schließt er mit dem Vorhandenen ab und sagt, was fehlt.
   Vor dem Bericht vergleicht er das Ergebnis einmal mit dem Auftrag und holt Fehlendes nach.
 - **Bricht ein Auftrag ab:** erst ein anderer Weg, dann ein Neuanfang mit schlankem Stand, erst danach eine Meldung an dich.
@@ -818,7 +839,7 @@ STAN zuerst weg und kann sie nachladen. In der Freigabefrage steht die Mail, wie
   vorkommt, ist durch ▒ ersetzt.
 - **Lehren:** Ging in einem Auftrag etwas erst im zweiten Anlauf, merkt er sich das für die nächsten. „Was hast du aus deinen Aufträgen gelernt?“ zeigt es, einzelne lassen sich löschen.
 
-Programm: `stan/services/selfcheck.py`, `stan/services/update.py`, Tests `tests/test_selfcheck.py`.
+Programm: `stan/services/own.py`, `stan/services/selfcheck.py`, `stan/services/update.py`, Tests `tests/test_own.py`, `tests/test_selfcheck.py`.
 
 ## STAN denkt von sich aus mit
 

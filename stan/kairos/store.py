@@ -71,6 +71,11 @@ class KairosStore:
             rows = self.conn.execute("SELECT id, kind, payload FROM outbox WHERE delivered_at IS NULL ORDER BY created_at").fetchall()
         return [{"id": r["id"], "kind": r["kind"], **json.loads(r["payload"])} for r in rows]
 
+    def withdraw(self, item_id: str) -> bool:
+        """Vorgemerktes zurücknehmen, solange Kairos es noch nicht geholt hat."""
+        with self.lock:
+            return bool(self.conn.execute("DELETE FROM outbox WHERE id=? AND delivered_at IS NULL", (item_id,)).rowcount)
+
     def ack(self, acks: list[dict]) -> int:
         n = 0
         with self.lock:

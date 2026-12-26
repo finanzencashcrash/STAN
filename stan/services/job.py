@@ -39,7 +39,7 @@ NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS, LON
 LIMITS = {"mail_draft": 80, "set_reminder": 50, "kairos_capture": 50}
 # Alles, was STAN kann, geht auch hier. Ausgenommen ist nur, was selbst einen Lauf oder ein Gespräch startet – mit Grund, ein Test prüft das
 NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "work_list": "die Einträge arbeitet dieser Lauf selbst ab", "check_run": "der Lauf erledigt das Nachsehen selbst",
-            "quiz_start": "braucht den Owner", "lernkurs": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen", "selbstkontrolle": "gehört zum Gespräch, der Lauf wird ohnehin geprüft"}
+            "quiz_start": "braucht den Owner", "lernkurs": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen"}
 # Diese stehen ausführlich im Prompt, die übrigen mit Namen und Zweck (Einzelheiten: tool_info), sonst bliebe kein Platz für die Arbeit
 OWN_RUNS = {"skill_run", "research"}  # starten im Gespräch einen eigenen Lauf; hier laufen sie mit, und der Auftrag arbeitet mit dem Ergebnis weiter
 CORE = ("read_more", "web_search", "web_open", "job_search", "mail_search", "mail_read", "mail_draft", "mail_drafts", "calendar_list", "search", "read_document", "list_documents",

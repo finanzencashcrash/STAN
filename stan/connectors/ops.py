@@ -450,15 +450,15 @@ def register(ex) -> None:
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
                        "reply_to": HANDLE, "draft": HANDLE,
                        "attachments": {"type": "array", "maxItems": 15, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
-        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there,
+        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
         _send, roles={"owner", "runtime", "system"}, approval="always", external=True, describe=_send_describe,
-        target_state=_send_state, side_effects=["externe E-Mail"]))
+        target_state=_send_state, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}", side_effects=["externe E-Mail"]))
     ex.register(Operation("mail.draft_delete", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
-        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, describe=_draft_delete_describe,
+        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, describe=_draft_delete_describe, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Gmail-Entwurf löschen"]))
     ex.register(Operation("mail.mark", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
@@ -469,7 +469,7 @@ def register(ex) -> None:
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
-        _trash, roles={"owner", "runtime"}, approval="always", external=True, describe=_trash_describe,
+        _trash, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, describe=_trash_describe,
         side_effects=["Mails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.trash_senders", {
         "type": "object", "additionalProperties": False, "required": ["senders"],

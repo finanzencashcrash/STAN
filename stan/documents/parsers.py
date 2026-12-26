@@ -12,7 +12,6 @@ import datetime as _dt
 import html
 import io
 import re
-import shutil
 import zipfile
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -443,7 +442,8 @@ def parse_image(data: bytes, filename: str) -> Parsed:
         text = ocr.read(img)
         if text:
             p.segments.append(Segment("image:ocr", text, "OCR"))
-        p.warnings.append("OCR-Text: Zahlen vor Verwendung prüfen")
+        p.warnings.append("OCR-Text: Zahlen vor Verwendung prüfen" if text else "Auf dem Bild steht kein Text")
+        p.needs_review = False  # ein Foto ohne Schrift ist in Ordnung
     except ParseError:
         raise
     except Exception as exc:

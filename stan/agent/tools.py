@@ -17,6 +17,7 @@ from typing import Any, Callable
 from ..calc import finance
 from ..ops import trust
 from ..services.learn import SOURCES as SKILL_SOURCES
+from ..services import own
 from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, MAX_STEPS, REF_RE, SKILL_TOOLS
@@ -42,6 +43,10 @@ class TurnContext:
     files: list[tuple[str, bytes, str]] | None = None
     # Mail-Entwürfe dieses Turns (Kennung -> Empfänger, Betreff, Text): der Owner bekommt sie immer zu sehen
     drafts: dict[str, tuple[str, str, str]] | None = None
+    # Fertige Texte (Briefing …), die unverändert unter der Antwort stehen: (steht auch im Verlauf, sieht nur der Owner und kommt nicht in den Verlauf)
+    below: list[tuple[str, str]] = field(default_factory=list)
+    # Nach dieser Antwort beginnt ein leeres Gespräch
+    fresh: bool = False
     # fremde Inhalte gelesen (Mail, Webseite, Anleitung von GitHub) bzw. eigene Dokumente: siehe ops/trust.py, was danach noch ohne „ja“ geht
     foreign: bool = False
     own: bool = False
@@ -133,7 +138,10 @@ def _exec(ctx, op: str, args: dict) -> str:
     if r.status == "approval_required":
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
+        mine = {x.approval_id for x in ctx.pending_approvals}
+        older = [f"{x.short_code} {x.summary}" for x in ctx.app.approvals.pending() if x.operation == op and x.approval_id not in mine][-3:]
         return _fmt({"status": "freigabe_nötig", "code": r.approval.short_code, "zusammenfassung": r.approval.summary,
+                     **({"schon_offen": older, "dazu": "Ist eine davon damit hinfällig: selbstkontrolle was=zurueckziehen"} if older and ctx.conv is not None else {}),
                      "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
         ctx.record(op, "erledigt", text=brief(r.data))
@@ -167,8 +175,29 @@ def t_search(ctx, a):
     return _fmt({"treffer": out, **({"hinweis": only} if only else {})})
 
 
+def _look(ctx, a) -> str | None:
+    """Neu einlesen oder ein Bild ansehen. Gibt die fertige Auskunft zurück, wenn es eine Frage zum Bild war."""
+    from ..connectors.vision import image_mime
+    docs = ctx.app.documents
+    m = docs.manifest(ctx.scope, a["document_id"]) or {}
+    if a.get("neu") and m:
+        m = docs.reparse(ctx.scope, m["document_id"])
+    mime = image_mime(m.get("filename", "")) if m.get("source_kind") == "image" and ctx.app.vision.enabled else None
+    if a.get("frage") and not mime:  # nicht stillschweigend übergehen, sonst hält er den Text für die Antwort aufs Bild
+        return _fmt({"fehler": "Bilder ansehen ist nicht eingerichtet (vision in stan.yaml)" if m.get("source_kind") == "image" else "frage gilt nur für Bilder. Ohne frage lesen"})
+    if not mime or not (a.get("frage") or a.get("neu") or docs.unread(m)):
+        return None
+    text = ctx.app.vision.describe(docs.original(ctx.scope, m["document_id"])[1], mime, a.get("frage"))
+    docs.describe(ctx.scope, m["document_id"], text, a.get("frage") or "")
+    return _fmt({"document_id": m["document_id"], "title": m.get("title"), "gesehen": text}) if a.get("frage") else None
+
+
 def t_read(ctx, a):
     room = max(4000, int(ctx.tool_result_tokens * 2.8))
+    if seen := _look(ctx, a):
+        ctx.touch(a["document_id"])
+        _read_from(ctx, a["document_id"])
+        return seen
     off = a.get("offset") or 0
     r = ctx.app.documents.read_locator(ctx.scope, a["document_id"], a.get("locator"), max_chars=room, offset=off)
     ctx.touch(a["document_id"])
@@ -181,7 +210,7 @@ def t_read(ctx, a):
         why = "; ".join(m.get("warnings") or []) or "kein Text gespeichert"
         if a.get("locator") and r["available_locators"]:
             why = f"Stelle {a['locator']} gibt es nicht. Vorhanden: " + ", ".join(first(r["available_locators"], 30))
-        return _fmt({"document_id": r["document_id"], "title": r["title"], "fehler": f"Nichts zu lesen: {why}"})
+        return _fmt({"document_id": r["document_id"], "title": r["title"], "fehler": f"Nichts zu lesen: {why}" + ("" if a.get("neu") or a.get("locator") else ". Noch einmal einlesen: neu=true")})
     out = {"document_id": r["document_id"], "title": r["title"]}
     if r["truncated"]:  # vor dem Text, damit es beim Kürzen nicht verloren geht
         out["weiter"] = f"Es gibt mehr Text: read_document mit offset={off + room}"
@@ -301,7 +330,13 @@ def _fact_ids(ctx) -> list[str]:
     return [f["id"] for f in ctx.app.memory.facts()] or ["N0"]
 
 
+PROFILE = {"name": "name", "situation": "current_situation", "ziele": "goals", "stil": "communication_style", "prinzipien": "decision_principles"}
+
+
 def t_remember(ctx, a):
+    if a.get("profil"):
+        many = a["profil"] in ("ziele", "prinzipien")
+        return _exec(ctx, "identity.set", {"key": PROFILE[a["profil"]], "value": [x.strip() for x in a["text"].split(";") if x.strip()] if many else a["text"]})
     return _exec(ctx, "fact.add", {k: a[k] for k in ("text", "replace") if a.get(k)})
 
 
@@ -406,7 +441,7 @@ def t_pc_write(ctx, a):
 
 
 def t_remove_document(ctx, a):
-    return _exec(ctx, "document.hide", {"document_id": a["document_id"]})
+    return _exec(ctx, "document.hide", {"document_id": a["document_id"], **({"zurueck": True} if a.get("zurueck") else {})})
 
 
 def t_add_event(ctx, a):
@@ -427,6 +462,8 @@ def t_doc_meta(ctx, a):
         args["aliases"] = [a["alias"]]
     if a.get("title"):
         args["title"] = a["title"]
+    if a.get("alias_weg"):
+        args["weg"] = a["alias_weg"]
     ctx.touch(a["document_id"])
     return _exec(ctx, "document.set_meta", args)
 
@@ -440,10 +477,6 @@ def t_send(ctx, a):
         return _fmt({"status": "nicht ausgeführt", "grund": f"Die Nummer mit …{to[-4:]} steht nirgends. In den Kontakten nachsehen (memory contacts) oder den Owner fragen. "
                      "Geht die Nachricht an den Owner selbst: nicht senden, sie gehört in deine Antwort oder den Bericht."})
     return _exec(ctx, "message.send", {"channel": "whatsapp", "to": to, "text": a["text"], **({"documents": docs} if (docs := [d for d in a.get("dateien") or [] if d != "D0"]) else {})})
-
-
-def t_identity(ctx, a):
-    return _exec(ctx, "identity.set", {"key": a["key"], "value": a["value"]})
 
 
 def t_edit_table(ctx, a):
@@ -579,6 +612,8 @@ def t_change_record(ctx, a):
     kind = _records(ctx).get(a["id"])
     if not kind:
         return _fmt({"fehler": "Diesen Eintrag gibt es nicht. memory zeigt Ereignisse (events) und Entscheidungen (decisions) mit Kennung."})
+    if a.get("entfernen"):
+        return _exec(ctx, "record.remove", {"id": a["id"]})
     fits = {"event": ("date", "description", "outcome", "lessons"), "decision": ("date", "title", "reason", "result", "lessons", "review_date")}[kind]
     changes = {k: v for k, v in a.items() if k != "id" and v not in (None, "")}
     if not changes or set(changes) - set(fits):
@@ -595,12 +630,12 @@ def t_mail_trash(ctx, a):
 
 
 def t_mail_ads(ctx, a):
-    """Werbe-Kandidaten sammeln (nur lesen). Löschen läuft separat über mail_trash mit Freigabe."""
+    """Werbe-Kandidaten sammeln (nur lesen). Löschen läuft separat über mail_trash."""
     mails = ctx.app.google.mail_list("in:inbox (category:promotions OR unsubscribe)", a.get("max", 20))
     return _fmt({"kandidaten": [{"id": m["handle"], "von": m["from"][:60], "betreff": m["subject"][:90],
                                  "newsletter": m["bulk"], "ungelesen": "UNREAD" in m["labels"]} for m in mails],
                  "hinweis": "Nur Vorschläge. Wichtige Mails (Rechnungen, Behörden, Uni, Bestellungen) NICHT aufnehmen. "
-                            "Dem Owner die Liste zeigen, Papierkorb nur per mail_trash mit Freigabe."})
+                            "Dem Owner die Liste zeigen, Papierkorb nur per mail_trash."})
 
 
 def t_ads_scan(ctx, a):
@@ -838,6 +873,12 @@ def t_make_cards(ctx, a):
 
 
 def t_learning_stats(ctx, a):
+    if a.get("export"):
+        text = ctx.app.learning.export_tsv(ctx.scope, [a["document_id"]] if a.get("document_id") else None)
+        if not text.strip():
+            return _fmt({"fehler": "Keine Karten vorhanden"})
+        ctx.files = [*(ctx.files or []), ("lernkarten.tsv", text.encode(), "text/tab-separated-values")]
+        return _fmt({"status": "erledigt", "karten": len(text.strip().splitlines()), "hinweis": "Die Datei hängt an deiner Antwort (Frage und Antwort je Zeile, z. B. für Anki)."})
     return _fmt(ctx.app.learning.stats(ctx.scope))
 
 
@@ -859,7 +900,9 @@ def _slug(name: str) -> str:
 
 
 def t_project_write(ctx, a):
-    return _exec(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a["content"]})
+    if not a.get("zurueck") and a.get("content") is None:
+        return _fmt({"fehler": "Es fehlt content"})
+    return _exec(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a.get("content") or "", **({"zurueck": True} if a.get("zurueck") else {})})
 
 
 def t_save_contact(ctx, a):
@@ -987,9 +1030,12 @@ def t_skill_run(ctx, a):
     given = (a.get("input") or "").strip()
     if why := invented(ctx, given):
         return _fmt({"fehler": why})
+    taken = {}
     if len(given) < 200 and "http" not in given:
         long_text = ctx.message if len(ctx.message or "") > 300 or "http" in (ctx.message or "") else _last_long(ctx)
         if long_text:
+            if long_text != ctx.message:  # welche das ist, muss er sehen: Es kann auch die falsche sein
+                taken = {"eingabe_ist": f"die frühere Nachricht „{clip(long_text, 160)}“. Ist sie nicht gemeint: background_tasks was=verwerfen und mit der richtigen Eingabe neu"}
             a = {**a, "input": long_text + (f"\n\nHinweis des Owners: {ctx.message}" if long_text != ctx.message else "")}
     if not (a.get("input") or "").strip() and not a.get("documents"):
         return _fmt({"fehler": f"Es fehlt die Eingabe ({sk['input']}). Den Owner danach fragen."})
@@ -1005,7 +1051,7 @@ def t_skill_run(ctx, a):
                                        "conv_id": getattr(ctx.conv, "conv_id", None)},
                          scope=ctx.scope, priority=4)
     ctx.record("skill_run", "gestartet", text=f"{a['name']} ({tid})")
-    return _fmt({"status": "gestartet", "skill": a["name"],
+    return _fmt({"status": "gestartet", "skill": a["name"], **taken,
                  "hinweis": "Läuft im Hintergrund, Ergebnis kommt als eigene Nachricht. Dem Owner nur das kurz sagen."})
 
 
@@ -1059,11 +1105,12 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("search", "Suche in gespeicherten Dokumenten und Wissen (nicht in Mails, Kalender oder Chat). Liefert Belege mit Fundstelle.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": S, "document_ids": {"type": "array", "items": {"enum": _doc_ids(c)}, "maxItems": 5}}}, t_search),
-    Tool("read_document", "Dokument lesen (auch Tabellen und Scans, OCR ist schon gelaufen). Ohne locator ab Anfang; lange Texte mit offset weiterlesen.",
+    Tool("read_document", "Dokument lesen (auch Tabellen, Scans und Bilder). Ohne locator ab Anfang; lange Texte mit offset weiterlesen. frage: Bild daraufhin noch einmal ansehen. "
+                          "neu=true: neu einlesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "locator": {"type": "string"},
-             "offset": {"type": "integer", "minimum": 0}}}, t_read),
-    Tool("list_documents", "Alle Dokumente mit IDs, Titeln, Aliasen und Tabellen auflisten.",
+             "offset": {"type": "integer", "minimum": 0}, "frage": {"type": "string", "maxLength": 300}, "neu": {"type": "boolean"}}}, t_read),
+    Tool("list_documents", "Alle Dokumente mit IDs, Titeln, Aliasen und Tabellen auflisten. include_old: auch ersetzte und entfernte.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"include_old": {"type": "boolean"}}},
          t_list_docs),
     Tool("describe_table", "Spalten und Beispielzeilen einer Tabelle anzeigen.",
@@ -1099,9 +1146,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 3}, "new_text": {"type": "string"}}}, t_task_done, owner_only=True),
     Tool("remember", "Dauerhaft merken: Fakt oder Vorliebe des Owners („merk dir …“, „in Zukunft immer …“). Steht danach in "
-         "jedem Gespräch auf der Merkliste. replace=N… ersetzt einen überholten Eintrag.",
+         "jedem Gespräch auf der Merkliste. replace=N… ersetzt einen überholten Eintrag. profil: stattdessen diese Zeile des Profils neu setzen (ziele, prinzipien mit ; getrennt).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
-             "text": {"type": "string", "minLength": 3, "maxLength": 400}, "replace": {"enum": _fact_ids(c)}}},
+             "text": {"type": "string", "minLength": 3, "maxLength": 400}, "replace": {"enum": _fact_ids(c)}, "profil": {"enum": list(PROFILE)}}},
          t_remember, owner_only=True),
     Tool("forget", "Eintrag (N…) von der Merkliste streichen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
@@ -1141,9 +1188,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("send_file", "Gespeichertes Dokument (D…) als Datei in den Chat schicken.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}}}, t_send_file),
-    Tool("remove_document", "Dokument aus Liste und Suche entfernen (Original bleibt im Archiv).",
+    Tool("remove_document", "Dokument aus Liste und Suche entfernen (Original bleibt im Archiv). zurueck=true holt es wieder.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
-             "document_id": {"enum": _doc_ids(c)}}}, t_remove_document, owner_only=True),
+             "document_id": {"enum": _doc_ids(c) + [m["document_id"] for m in c.app.documents.look(c.scope).all if m.get("hidden")]}, "zurueck": {"type": "boolean"}}}, t_remove_document, owner_only=True),
     Tool("record_decision", "Entscheidung mit Begründung, Optionen und Reviewtermin festhalten.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["date", "domain", "title"],
                     "properties": {"date": DATE, "domain": S, "title": S, "reason": {"type": "string"},
@@ -1157,14 +1204,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("name_document", "Einem Dokument einen Alias/Titel geben (z. B. „Notenübersicht“), damit es eindeutig gefunden wird.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "alias": {"type": "string", "minLength": 2},
-             "title": {"type": "string", "minLength": 2}}}, t_doc_meta),
+             "alias_weg": {"type": "string", "minLength": 2}, "title": {"type": "string", "minLength": 2}}}, t_doc_meta),
     Tool("send_message", "WhatsApp an eine andere Person senden, mit dateien auch Dokumente (braucht Owner-Freigabe). Nie an den Owner: Deine Antwort oder der Bericht kommt von allein bei ihm an.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["to", "text"], "properties": {
              "to": {"type": "string", "pattern": r"^\d{6,16}$"}, "text": S, "dateien": {"type": "array", "maxItems": 5, "items": {"enum": _doc_ids(c)}}}}, t_send, owner_only=True),
-    Tool("propose_identity", "Änderung am Profil vorschlagen (braucht Owner-Freigabe).",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["key", "value"], "properties": {
-             "key": {"type": "string", "pattern": r"^[a-z_][a-z0-9_.]{0,80}$"}, "value": {}}}, t_identity,
-         owner_only=True),
     Tool("edit_table", "Zellen einer Excel ändern (die alte Fassung bleibt erhalten).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id", "sheet", "edits"],
                     "properties": {"document_id": {"enum": _doc_ids(c)}, "sheet": S, "note": {"type": "string"},
@@ -1201,8 +1244,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("mail_ads", "Werbe-/Newsletter-Kandidaten im Posteingang auflisten (löscht nichts).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "max": {"type": "integer", "minimum": 1, "maximum": 25}}}, t_mail_ads, owner_only=True),
-    Tool("mail_trash", "Mails in den Papierkorb verschieben (30 Tage rückholbar) – braucht Owner-Freigabe, "
-         "nur Mails, die der Owner loswerden will. Zurückholen: mail_mark mit posteingang=true, finden mit mail_search in:trash.",
+    Tool("mail_trash", "Mails in den Papierkorb verschieben (30 Tage rückholbar), nur solche, die der Owner loswerden will. Zurückholen: mail_mark posteingang=true, finden mit mail_search in:trash.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mails"], "properties": {
              "mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"enum": _handles(c, "mail")}}}},
          t_mail_trash, owner_only=True),
@@ -1212,9 +1254,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("mail_draft_delete", "Mail-Entwurf (ENT…) löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"enum": _handles(c, "draft")}}},
          t_draft_delete, owner_only=True),
-    Tool("change_record", "Festgehaltenes Ereignis oder Entscheidung berichtigen oder ergänzen (Ergebnis, Datum …). id aus memory (events, decisions).",
+    Tool("change_record", "Festgehaltenes Ereignis oder Entscheidung berichtigen oder ergänzen (Ergebnis, Datum …), entfernen=true streicht den Eintrag. id aus memory (events, decisions).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
-             "id": _have(list(_records(c)) or ["-"]), **{k: {"type": "string", "maxLength": 1000} for k in
+             "id": _have(list(_records(c)) or ["-"]), "entfernen": {"type": "boolean"}, **{k: {"type": "string", "maxLength": 1000} for k in
                                                             ("description", "outcome", "lessons", "title", "reason", "result")},
              **{k: {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"} for k in ("date", "review_date")}}}, t_change_record, owner_only=True),
     Tool("mail_trash_senders", "ALLE Werbemails dieser Absender (Adressen aus ads_scan) in den Papierkorb – 30 Tage rückholbar, "
@@ -1294,9 +1336,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("cards_delete", "Lernkarten eines Dokuments löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_cards_delete, owner_only=True),
-    Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv).",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id", "content"], "properties": {
-             "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}}}, t_project_write, owner_only=True, arg_tokens=2000),
+    Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv), zurueck=true holt die vorige Fassung.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id"], "properties": {
+             "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}, "zurueck": {"type": "boolean"}}}, t_project_write, owner_only=True, arg_tokens=2000),
     Tool("save_contact", "Kontaktdaten einer Person merken oder ändern („keine“ leert ein Feld), entfernen=true löscht sie. Lesen: memory contacts.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "minLength": 2, "maxLength": 80}, **{k: {"type": "string", "maxLength": 300} for k in ("email", "telefon", "firma", "notiz")}, "entfernen": {"type": "boolean"}}},
@@ -1309,8 +1351,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": {"type": "string", "minLength": 2, "maxLength": 200},
              "days": {"type": "integer", "minimum": 1, "maximum": 3650}}}, t_chat_search),
-    Tool("learning_stats", "Lernstand: Stapel, fällige Karten, Wiederholungen der letzten 7 Tage.",
-         lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_learning_stats),
+    Tool("learning_stats", "Lernstand: Stapel, fällige Karten, Wiederholungen der letzten 7 Tage. export=true: die Karten als Datei (alle oder eines Dokuments).",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {"export": {"type": "boolean"}, "document_id": {"enum": _doc_ids(c)}}}, t_learning_stats),
     Tool("skill_list", "Eigene Abläufe (Skills) auflisten.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_skill_list, owner_only=True),
     Tool("skill_show", "Skill ansehen: Anleitung (danach arbeitest du selbst danach, mit deinen Werkzeugen), Schritte eines Ablaufs oder Aufbau einer eingebauten Funktion (lebensplan, Lernkarten, Recherche …), etwa um sie zu prüfen.",
@@ -1439,17 +1481,26 @@ TOOLS.update({t.name: t for t in [
 # ---------------- Kairos (für Prüfaufgaben) ----------------
 def t_kairos_read(ctx, a):
     from ..kairos import digest as D
+    if a.get("was") == "vorgemerkt":
+        return _fmt([{"id": x["id"], "text": x.get("text") or x.get("title") or x["kind"]} for x in ctx.app.kairos.store.pending_items()] or {"hinweis": "Nichts, Kairos hat alles geholt"})
     s = ctx.app.kairos.store.snapshot()
     if not s:
         return _fmt({"hinweis": "Noch kein Stand von Kairos"})
     snap, received = s
     text = {"tagesplan": lambda: D.day_plan(D.plan_for_today(snap) or snap.get("dayPlan") or {}), "morgen": lambda: D.day_plan(snap.get("tomorrowPlan") or {}, "Morgen"),
-            "aufgaben": lambda: D.task_context(snap), "fristen": lambda: D.deadlines(snap),
+            "aufgaben": lambda: D.task_context(snap), "warten": lambda: D.tasks(snap, "warten"), "ueberfaellig": lambda: D.tasks(snap, "ueberfaellig"), "fristen": lambda: D.deadlines(snap),
             "woche": lambda: snap.get("weekBriefing") or ""}[a.get("was", "aufgaben")]()
     return f"{text}\n{D.stand(received)}"
 
 
 def t_kairos_capture(ctx, a):
+    if a.get("zurueck"):
+        if not ctx.app.kairos.store.withdraw(a["zurueck"]):
+            return _fmt({"fehler": "Nicht (mehr) vorgemerkt. Was Kairos schon geholt hat, lässt sich nur dort entfernen"})
+        ctx.record("kairos_capture", "erledigt", text="Vormerkung zurückgenommen")
+        return _fmt({"status": "erledigt"})
+    if not a.get("text"):
+        return _fmt({"fehler": "Es fehlt text"})
     ctx.app.kairos.store.enqueue("capture", {"text": a["text"][:2000]})
     ctx.record("kairos_capture", "erledigt", text=a["text"][:100])
     return _fmt({"status": "erledigt", "hinweis": "Vorschlag für den Kairos-Eingang vorgemerkt"})
@@ -1471,12 +1522,12 @@ TOOLS.update({t.name: t for t in [
                      "text": {"type": "string", "minLength": 3, "maxLength": 200},
                      "minuten": {"type": "integer", "minimum": 5, "maximum": 480},
                      "fertig": {"type": "string", "maxLength": 200}}}}}}, t_kairos_plan, owner_only=True, arg_tokens=900),
-    Tool("kairos_read", "Stand aus Kairos lesen: was=aufgaben|tagesplan|morgen|fristen|woche.",
+    Tool("kairos_read", "Stand aus Kairos lesen: was=aufgaben|warten|ueberfaellig|tagesplan|morgen|fristen|woche|vorgemerkt (was dort noch nicht angekommen ist).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
-             "was": {"enum": ["aufgaben", "tagesplan", "morgen", "fristen", "woche"]}}}, t_kairos_read, owner_only=True),
-    Tool("kairos_capture", "Eintrag als Vorschlag in den Kairos-Eingang legen.",
-         lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
-             "text": {"type": "string", "minLength": 3, "maxLength": 500}}}, t_kairos_capture, owner_only=True),
+             "was": {"enum": ["aufgaben", "warten", "ueberfaellig", "tagesplan", "morgen", "fristen", "woche", "vorgemerkt"]}}}, t_kairos_read, owner_only=True),
+    Tool("kairos_capture", "Eintrag als Vorschlag in den Kairos-Eingang legen (text). zurueck = id aus kairos_read vorgemerkt: wieder zurücknehmen.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {
+             "text": {"type": "string", "minLength": 3, "maxLength": 500}, "zurueck": {"type": "string", "pattern": r"^[0-9a-f]{12}$"}}}, t_kairos_capture, owner_only=True),
 ]})
 
 
@@ -1576,7 +1627,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "github_search", "github_read",
               "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "selbstkontrolle", "bewerbungen", "vertraege", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
-NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails", "propose_identity": "remember ist der einfachere Weg"}
+NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails"}
 
 
 def tools_for(app, role: str) -> list[Tool]:
@@ -1633,17 +1684,45 @@ def t_background(ctx, a):
     return _fmt({"status": "erledigt" if names else "nichts zu tun", "anzahl": n + len(halt), "betrifft": names, "hinweis": hint})
 
 
+OWN_OPS = {"zurueckziehen": ("approval.withdraw", ("codes",)), "neustart": ("self.restart", ("dienst",)), "backup": ("self.backup", ("pruefen",)), "tempo": ("self.tempo", ()),
+           "suche_neu": ("self.reindex", ()), "update": ("self.update", ()), "lehre_loeschen": ("self.forget_lesson", ("nr",))}
+
+
 def t_self(ctx, a):
     app = ctx.app
-    if a["was"] == "zeigen":
+    was = a["was"]
+    if was == "zeigen":
         return _fmt(app.selfcheck.overview())
-    if a["was"] == "bericht":
+    if was == "status":
+        return _fmt({**own.state(app), "letzte_antworten": own.times(app, 6)})
+    if was == "freigaben":
+        return _fmt({"offen": own.approvals(app) or "keine", "hinweis": "Erteilen kann sie nur der Owner („ok CODE“). Was sich erledigt hat: was=zurueckziehen mit codes."})
+    if was in own.SHOW:
+        shown, private = own.text(app, was)
+        ctx.record("selbstkontrolle", "gelesen", text=was)
+        if ctx.conv is None:
+            return _fmt({"status": "erledigt", "text": shown})
+        ctx.below.append((shown, private))
+        return _fmt({"status": "erledigt", "text": shown, "hinweis": "Das steht von allein genau so unter deiner Antwort. Nicht abschreiben, höchstens ein Satz dazu."})
+    if was == "neues_gespraech":
+        if ctx.conv is None:
+            return _fmt({"fehler": "Das geht nur im Gespräch"})
+        ctx.fresh = True
+        ctx.record("selbstkontrolle", "erledigt", text="neues Gespräch")
+        return _fmt({"status": "erledigt", "hinweis": "Nach deiner Antwort ist das Gespräch leer. Gespeichertes Wissen bleibt."})
+    if was in OWN_OPS:
+        op, given = OWN_OPS[was]
+        return _exec(ctx, op, {k: a[k] for k in given if a.get(k) not in (None, "")})
+    if was == "anhalten":
+        return _exec(ctx, "stop.set", {"reason": a.get("anlass") or "im Gespräch", "actor": "STAN"})
+    if was == "bericht" and ctx.conv is None:
+        ctx.files = [*(ctx.files or []), app.selfcheck.report(a.get("anlass", ""))]
+        return _fmt({"status": "erledigt", "hinweis": "Liegt dem Bericht bei."})
+    if was == "bericht":
         ctx.final = ("Hier ist der Fehlerbericht. Er enthält keine Inhalte aus Chats, Mails oder Dokumenten, du kannst ihn so an Claude weitergeben.", [app.selfcheck.report(a.get("anlass", ""))])
         ctx.record("selbstkontrolle", "erledigt", text="Fehlerbericht")
         return _fmt({"status": "erledigt"})
-    if a["was"] == "lehre_loeschen":
-        return _exec(ctx, "self.forget_lesson", {"nr": a.get("nr") or 0})
-    return _exec(ctx, "self.update", {})
+    return _fmt({"fehler": f"was={was} gibt es nicht"})
 
 
 def t_applications(ctx, a):
@@ -1675,10 +1754,13 @@ TOOLS["vertraege"] = Tool(
     lambda c: _with_was(["zeigen", "ausgaben", "auswerten", "eintragen", "aendern", "loeschen"], CONTRACT), t_contracts, owner_only=True)
 
 TOOLS["selbstkontrolle"] = Tool(
-    "selbstkontrolle", "Dich selbst betreffend: was=zeigen (was an dir klemmt, wo du umgesteuert hast, was du aus Aufträgen gelernt hast), bericht (Fehlerbericht ohne private Inhalte als Datei, "
-    "wenn etwas an dir nicht funktioniert; anlass), lehre_loeschen (nr), update (neue Fassung von dir holen und neu starten, wenn der Owner „update dich“ will).",
+    "selbstkontrolle", "Dich selbst verwalten. was: briefing, woche, rueckblick (fertige Texte); status (Dienste, Backup, Einrichtung, Antwortzeiten); zeigen (was klemmt, was du gelernt hast); "
+    "freigaben (offene im Wortlaut), zurueckziehen (codes: hat sich erledigt); neustart (dienst); backup (pruefen=true: zur Probe zurückholen); suche_neu (neu aufbauen); "
+    "tempo (Modell schneller einstellen, 10–20 Minuten Pause); anhalten (STOP, hebt nur der Owner auf); neues_gespraech; bericht (Fehlerbericht ohne private Inhalte; anlass); "
+    "lehre_loeschen (nr); update (neue Fassung holen, wenn der Owner es will).",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
-        "was": {"enum": ["zeigen", "bericht", "lehre_loeschen", "update"]}, "anlass": {"type": "string", "maxLength": 200}, "nr": {"type": "integer", "minimum": 1}}}, t_self, owner_only=True)
+        "was": {"enum": [*sorted(own.SHOW), "status", "zeigen", "freigaben", "neues_gespraech", "anhalten", "bericht", *OWN_OPS]}, "codes": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string"}},
+        "dienst": {"enum": list(own.UNITS)}, "pruefen": {"type": "boolean"}, "anlass": {"type": "string", "maxLength": 200}, "nr": {"type": "integer", "minimum": 1}}}, t_self, owner_only=True)
 
 TOOLS["background_tasks"] = Tool(
     "background_tasks", "Deine eigenen Hintergrundaufgaben (Dokumente aufbereiten, Recherchen, Lernkarten, Prüfungen, Abläufe): was=zeigen, was läuft, "
@@ -1721,7 +1803,7 @@ LOOKED_UP = {"web_search", "web_open", "job_search", "mail_search", "mail_read",
 
 FOREIGN = " (fremd)"  # Dokument, das nicht vom Owner stammt
 NEUTRAL = {"pc_shell", "calendar_list", "list_documents", "memory", "table_query", "describe_table", "learning_stats", "skill_show", "skill_list", "check_list",
-           "list_reminders", "background_tasks", "mail_drafts"}
+           "list_reminders", "background_tasks", "mail_drafts", "selbstkontrolle"}
 
 
 def _results_db(ctx):

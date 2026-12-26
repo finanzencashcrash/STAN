@@ -57,13 +57,14 @@ class App:
         from .tables import ops as table_ops
         from .channels import ops as channel_ops
         from .services import ops as service_ops
+        from .services import own as own_ops
         from .connectors import ops as connector_ops
         from .connectors import pc as pc_ops
         from .connectors import extensions as extension_ops
         from .connectors import surf as surf_ops
         from .learning import ops as learning_ops
         from .services import skills as skill_ops
-        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, connector_ops, pc_ops, extension_ops, surf_ops, learning_ops, skill_ops):
+        for mod in (memory_ops, doc_ops, table_ops, channel_ops, service_ops, own_ops, connector_ops, pc_ops, extension_ops, surf_ops, learning_ops, skill_ops):
             mod.register(self.executor)
 
         self.outbox.handlers["index_knowledge"] = lambda scope, ref, rev: self.search(scope).index_knowledge(ref)

@@ -22,7 +22,7 @@ def test_t01_runtime_cannot_change_identity_or_ontology(app):
     assert sha256_file(app.layout.identity) == before_i
     assert sha256_file(app.layout.ontology) == before_o
     # Es gibt keine Operation, mit der ein Worker Freigaben direkt schreiben könnte
-    assert not any(n.startswith("approval") for n in app.executor.ops)
+    assert [n for n in app.executor.ops if n.startswith("approval")] == ["approval.withdraw"]  # nur zurückziehen (tests/test_own.py), nie erteilen
     # Shared-Rolle kommt gar nicht an Identity heran
     r3 = app.executor.run("identity.set", {"key": "name", "value": "x"}, scope="person_anna", role="shared")
     assert r3.status == "blocked"

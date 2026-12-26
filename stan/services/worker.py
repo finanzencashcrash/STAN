@@ -83,13 +83,14 @@ class Worker:
 
     def timers(self) -> None:
         """Alles mit Uhrzeit: Zeitplan, Erinnerungen, Eingangsordner, Mail- und Kalenderabruf."""
+        from . import own
         app = self.app
         app.channels.flush()  # was vorhin nicht zugestellt werden konnte
         self.schedule()
         if app.stop.active():
             return
         self.watch()
-        for name, fn in (("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update)):
+        for name, fn in (("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update), ("Selbstverwaltung", lambda: own.tick(app))):
             try:
                 fn()
             except Exception as exc:
@@ -142,7 +143,8 @@ class Worker:
     def migrate(self) -> None:
         """Einmal je Start: ältere Bestände auf den heutigen Stand bringen."""
         from .application import upgrade
-        for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("ungelesene Scans", self.app.documents.reparse_unread)):
+        scopes = ["owner", *(p if p.startswith("person_") else f"person_{p}" for p in dict.fromkeys(self.app.cfg.whatsapp.shared_contacts.values()))]
+        for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("Bildbeschreibungen", lambda: [d for s in scopes for d in self.app.documents.adopt_descriptions(s)]), ("ungelesene Scans", self.app.documents.reparse_unread)):
             try:
                 done = fn()
                 if done:
@@ -251,13 +253,11 @@ class Worker:
                 app.ledger.finish(lease, "done", result={"chars": len(text)})
                 app.channels.notify_owner(text, push="STAN: Wochenplan", push_kind="reminders", remember=week)
             elif task.kind == "backup":
-                res = app.executor.run("backup.run", {}, role="system", task_id=task.task_id, lease=lease)
-                if res.ok:
-                    app.ledger.finish(lease, "done", result={"archive": res.data.get("archive")})
-                else:
-                    app.ledger.finish(lease, "done", result={"error": res.message})
-                    app.channels.notify_owner(f"Backup fehlgeschlagen: {res.message[:300]}",
-                                              push="STAN: Backup fehlgeschlagen", push_kind="reminders")
+                from .own import backup
+                res, msg = backup(app, task.payload, lambda: app.executor.run("backup.run", {}, role="system", task_id=task.task_id, lease=lease))
+                app.ledger.finish(lease, "done", result=res)
+                if msg:
+                    app.channels.notify_owner(msg, push="STAN: Backup fehlgeschlagen" if "error" in res else "STAN: Backup", push_kind="reminders")
             elif task.kind == "reflection":
                 from .reflection import write_reflection
                 app.ledger.finish(lease, "done", result={"report": write_reflection(app)})

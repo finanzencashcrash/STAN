@@ -31,6 +31,10 @@ def _set_meta(app, args, scope):
         m["title"] = args["title"]
     if "aliases" in args:
         m["aliases"] = sorted(set((m.get("aliases") or []) + args["aliases"]))
+    if args.get("weg"):
+        if args["weg"] not in (m.get("aliases") or []):
+            raise OperationError(f"Diesen Alias hat {m['document_id']} nicht. Vorhanden: {', '.join(m.get('aliases') or []) or 'keiner'}")
+        m["aliases"] = [x for x in m["aliases"] if x != args["weg"]]
     if "doc_type" in args:
         m["doc_type"] = args["doc_type"]
     app.documents._write_manifest(scope, m)
@@ -186,16 +190,24 @@ def apply_edits(text: str, args: dict, gap: str = "\n\n") -> str:
 
 
 def _hide(app, args, scope):
-    """Dokument aus Katalog und Suche nehmen. Das Original bleibt im Archiv."""
+    """Dokument aus Katalog und Suche nehmen oder wieder aufnehmen (zurueck). Das Original bleibt im Archiv."""
     m = app.documents.manifest(scope, args["document_id"])
     if not m:
         raise OperationError("Dokument nicht gefunden")
-    m["hidden"] = True
+    back = bool(args.get("zurueck"))
+    if back and not m.get("hidden"):
+        raise OperationError(f"{m['document_id']} ist nicht entfernt" + (f", es wurde durch {m['superseded_by']} ersetzt" if m.get("superseded_by") else ""))
+    if back:
+        m.pop("hidden")
+    else:
+        m["hidden"] = True
     app.documents._write_manifest(scope, m)
     try:
-        app.search(scope).set_document_status(m["document_id"], "superseded")
+        app.search(scope).set_document_status(m["document_id"], "active" if back and not m.get("superseded_by") else "superseded")
     except Exception:
         pass
+    if back:
+        return OpResult({"document_id": m["document_id"], "title": m.get("title"), "status": "wieder da"}, target_ref=f"documents/manifests/{m['document_id']}.yaml")
     return OpResult({"document_id": m["document_id"], "title": m.get("title"), "status": "entfernt (Original bleibt im Archiv)"},
                     target_ref=f"documents/manifests/{m['document_id']}.yaml")
 
@@ -217,7 +229,7 @@ def register(ex) -> None:
         _edit, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.hide", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
-        "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}}},
+        "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "zurueck": {"type": "boolean"}}},
         _hide, roles={"owner", "runtime"}, approval=below(ORDERED), repeatable=True, side_effects=["documents/manifests"]))
     ex.register(Operation("document.ingest", {
         "type": "object", "required": ["quarantine_ref"], "additionalProperties": False,
@@ -231,5 +243,5 @@ def register(ex) -> None:
         "properties": {"document_id": {"type": "string", "pattern": r"^[Dd]\d+$"},
                        "title": {"type": "string", "minLength": 1, "maxLength": 200},
                        "aliases": {"type": "array", "items": {"type": "string", "minLength": 2, "maxLength": 80}},
-                       "doc_type": {"type": "string", "minLength": 2, "maxLength": 60}}},
+                       "weg": {"type": "string", "maxLength": 80}, "doc_type": {"type": "string", "minLength": 2, "maxLength": 60}}},
         _set_meta, roles={"owner", "runtime", "shared"}, side_effects=["documents/manifests"]))

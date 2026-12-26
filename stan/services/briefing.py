@@ -1,7 +1,7 @@
 """Open-Loop-Radar und Briefing (E05) – deterministisch aus kanonischen Dateien, ohne LLM.
 
 Sammelt: Deadlines aus active_context, Reviewtermine offener Entscheidungen, offene Freigaben, Review-Inbox,
-needs_review-Dokumente, blockierte Tasks. Schreibt briefings/<datum>.md nur, wenn sich der Inhalt geändert hat
+nicht lesbare Dokumente, blockierte Tasks. Schreibt briefings/<datum>.md nur, wenn sich der Inhalt geändert hat
 (kein Spam bei unverändertem Zustand).
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 
+from ..documents.pipeline import UNREADABLE
 from ..paths import safe_write_bytes
 from ..util import BERLIN, first, parse_iso, read_yaml, sha256_bytes, utcnow
 
@@ -56,9 +57,9 @@ def open_loops(app, horizon_days: int = 14) -> dict:
     for it in inbox.get("items", []):
         if it.get("status") == "open" and _news_today(app, f"review:{it.get('key') or it.get('created_at')}", today.isoformat()):
             out["review_inbox"].append(review_line(it))
-    for m in app.documents.list("owner"):
-        if m.get("status") in ("needs_review", "failed"):
-            out["dokumente_prüfen"].append(app.documents.catalog_line(m))
+    for m in app.documents.look("owner").active:
+        if m.get("status") in UNREADABLE and _news_today(app, f"dokument:{m['document_id']}", today.isoformat()):
+            out["dokumente_prüfen"].append(f"{m['document_id']} {m.get('title')}" + (f" ({m['warnings'][0]})" if m.get("warnings") else ""))
     for t in app.ledger.list("blocked", 20) + app.ledger.list("outcome_unknown", 20):
         if t.kind in OWN_UPKEEP or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
             continue
@@ -158,7 +159,7 @@ def _machine(app) -> list[str]:
 def build_briefing(app) -> str:
     loops = open_loops(app)
     titles = {"überfällig": "Überfällig", "bald_fällig": "Bald fällig", "entscheidungen_review": "Entscheidungsreviews",
-              "freigaben": "Offene Freigaben", "review_inbox": "Hat sich geändert", "dokumente_prüfen": "Dokumente prüfen",
+              "freigaben": "Offene Freigaben", "review_inbox": "Hat sich geändert", "dokumente_prüfen": "Konnte ich nicht lesen",
               "blockiert": "Hat nicht geklappt"}
     lines = [f"Briefing {datetime.now(BERLIN).strftime('%d.%m.%Y')}"]
     for k, items in loops.items():

@@ -5,7 +5,7 @@ führt sie nach Zeitplan in der Arbeitsschleife von job.py aus, mit allen Werkze
 Gemeldet wird nur, wenn es etwas zu berichten gibt (notify=changes) oder auf Wunsch immer.
 
 Grenzen eines unbeaufsichtigten Laufs:
-- Senden und Mails löschen geht nur über eine Freigabefrage, die mit der Meldung kommt. Umkehrbares (Termine, Kontakte, Projekte) läuft, denn der Owner
+- Senden geht nur über eine Freigabefrage, die mit der Meldung kommt. Umkehrbares (Termine, Kontakte, Projekte, Mails in den Papierkorb) läuft, denn der Owner
   hat die Aufgabe selbst angelegt; wie viel davon je Lauf, ist begrenzt (LIMITS), und die Meldung nennt es
 - nach dem Lesen von Privatem werden im Web nur Adressen geöffnet, die in einem Ergebnis standen (job.may_open)
 - ein Lauf legt nie selbst Prüfaufgaben an; er kann eine vorschlagen, angelegt wird erst nach „ja“
@@ -255,7 +255,7 @@ class Checks:
 
 # ---------------- Ausführung ----------------
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
-           "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell", "vertraege", "erweiterung"}
+           "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell", "vertraege", "erweiterung", "selbstkontrolle"}
 WEB = {"web_search", "web_open", "job_search", "browser"}
 LIMITS = {"mail_draft": 10, "set_reminder": 10, "kairos_capture": 10, "calendar_add": 10, "calendar_change": 10, "calendar_delete": 5, "remove_document": 5}  # je Lauf; ein Lauf wiederholt sich, ein Auftrag nicht
 

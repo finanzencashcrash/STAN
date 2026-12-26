@@ -171,19 +171,21 @@ CAN = {
     "Merkliste": ("remember", "memory", "remember", "forget"),
     "Prüfaufgabe": ("check_create", "check_list", "check_change", "check_change"),
     "Skill": ("skill_write", "skill_show", "skill_edit_step", "skill_delete"),
-    "Ereignis": ("add_event", "memory", "change_record", "- Tagebuch: berichtigen statt löschen"),
-    "Entscheidung": ("record_decision", "memory", "change_record", "- Tagebuch: berichtigen statt löschen"),
+    "Ereignis": ("add_event", "memory", "change_record", "change_record"),
+    "Entscheidung": ("record_decision", "memory", "change_record", "change_record"),
     "Hintergrundauftrag": ("keep_working", "background_tasks", "keep_working", "background_tasks"),
     "Projekt": ("project_write", "memory", "project_write", "project_write"),
-    "Kontakt": ("save_contact", "memory", "save_contact", "- veraltete Angaben überschreiben"),
+    "Kontakt": ("save_contact", "memory", "save_contact", "save_contact"),
+    "Offene Freigabe": ("send_message", "selbstkontrolle", "- eine neue ersetzt die alte", "selbstkontrolle"),
+    "Profil": ("remember", "memory", "remember", "remember"),
     "Bewerbung": ("bewerbungen", "bewerbungen", "bewerbungen", "bewerbungen"),
     "Vertrag": ("vertraege", "vertraege", "vertraege", "vertraege"),
     "Lernkurs": ("lernkurs", "lernkurs", "lernkurs", "lernkurs"),
     "Lernkarten": ("make_cards", "learning_stats", "quiz_start", "cards_delete"),
 }
 # Operationen, die bewusst kein Werkzeug des Modells sind
-INTERNAL = {"document.ingest": "beim Empfang", "briefing.write": "Hintergrund", "index.rebuild": "Wartung", "search.rebuild": "Wartung", "stop.set": "/stop",
-            "stop.clear": "nur der Owner", "backup.run": "Wartung", "learning.review": "in der Abfrage", "learning.flag": "in der Abfrage", "knowledge.publish": "Hintergrund",
+INTERNAL = {"briefing.write": "selbstkontrolle was=briefing", "index.rebuild": "Hintergrund", "search.rebuild": "über self.reindex",
+            "stop.clear": "nur der Owner: Solange STOP gilt, läuft das Modell gar nicht", "backup.run": "über self.backup", "learning.review": "in der Abfrage", "learning.flag": "in der Abfrage", "knowledge.publish": "Hintergrund",
             "knowledge.set_status": "Hintergrund", "active.replace": "add_task und task_done ändern einzeln", "ontology.add": "Hintergrund", "ontology.propose": "Hintergrund"}
 
 
@@ -196,6 +198,7 @@ def test_no_operation_is_out_of_reach(e):
     source = Path(TOOLS["pc_read"].run.__code__.co_filename).read_text()
     lost = [n for n in e.app.executor.ops if n not in INTERNAL and not re.search(rf'"{re.escape(n)}"', source)]
     assert lost == []
+    assert not [n for n in INTERNAL if n not in e.app.executor.ops or re.search(rf'"{re.escape(n)}"', source)]  # was er inzwischen kann, steht hier nicht mehr
 
 
 def test_newly_closed_gaps_work(e):

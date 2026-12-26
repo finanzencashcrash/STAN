@@ -123,6 +123,19 @@ class Approvals:
         r = self.db.one("SELECT value FROM meta WHERE key=?", (f"weiter:{approval_id}",))
         return (("direkt" if r["value"] == "direkt" else "fremd") if r else None)
 
+    def withdraw(self, approval_ids: list[str], why: str) -> list[Approval]:
+        """Offene Anfragen zurückziehen: Damit geschieht nichts mehr. Das darf auch STAN selbst, erteilen kann er eine Freigabe nie."""
+        out = []
+        for i in approval_ids:
+            with self.db.tx() as c:
+                if not c.execute("UPDATE approvals SET decision='revoked', decided_at=?, actor_id=? WHERE approval_id=? AND decision='pending'", (iso(), why[:80], i)).rowcount:
+                    continue
+            a = self.get(i)
+            out.append(a)
+            if self.audit:
+                self.audit.write(actor_role="system", operation="approval.withdraw", scope=a.scope, status="ok", target_ref=i)
+        return out
+
     def pending(self) -> list[Approval]:
         return [Approval.from_row(r) for r in self.db.query(
             "SELECT * FROM approvals WHERE decision='pending' AND expires_at>? ORDER BY created_at", (iso(),))]

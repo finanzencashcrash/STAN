@@ -60,6 +60,8 @@ class Operation:
     # liefert (target_ref, sha256 des aktuellen Zielzustands oder None)
     target_state: Callable[[Any, dict, str], tuple[str | None, str | None]] | None = None
     side_effects: list[str] = field(default_factory=list)
+    # Worum es geht („skill:bewerbung“, „entwurf:ENT5“), wenn der Aufruf das Ganze neu festlegt: Eine ältere offene Freigabe dazu ist damit überholt
+    about: Callable[[dict], str | None] | None = None
 
 
 @dataclass
@@ -129,6 +131,7 @@ class Executor:
         if summary is not None:
             appr = app.approvals.request(operation=name, args=args, scope=scope, summary=summary, preview=preview,
                                          target_state_sha256=before)
+            self._overtaken(op, args, scope, keep=appr.approval_id)
             return ExecResult("approval_required", approval=appr,
                               message=f"Freigabe nötig: {summary} (Code {appr.short_code})")
 
@@ -190,12 +193,24 @@ class Executor:
             return ExecResult(state, message=f"{type(exc).__name__}: {exc}", execution_id=execution_id)
 
         self._set_state(execution_id, "committed", None, res.after_hash, res.data if task_id else None)
+        self._overtaken(op, args, scope)
         ok = self._audit_safe(role, name, scope, "committed", task_id, execution_id, res.target_ref or target_ref,
                               before, res.after_hash, approval_id, None)
         if not ok:
             return ExecResult("outcome_unknown", data=res.data, execution_id=execution_id,
                               message="ausgeführt, aber Audit fehlgeschlagen – Incident")
         return ExecResult("done", data=res.data, execution_id=execution_id)
+
+    def _overtaken(self, op: Operation, args: dict, scope: str, keep: str = "") -> None:
+        """Ältere offene Freigaben zu derselben Sache zurückziehen, sonst stünden zwei Fassungen nebeneinander zur Wahl und die alte könnte die neue überschreiben."""
+        if not (what := op.about(args) if op.about else None):
+            return
+        old = []
+        for a in self.app.approvals.pending():
+            other = self.ops.get(a.operation)
+            if a.approval_id != keep and a.scope == scope and other and other.about and other.about(a.payload["args"]) == what:
+                old.append(a.approval_id)
+        self.app.approvals.withdraw(old, "überholt")
 
     def once(self, name: str, args: dict, *, task_id: str, nth: int = 0, **kw) -> ExecResult:
         """Wie run, aber für einen Arbeitsschritt (task_id) nur ein einziges Mal: Wird der Schritt nach einem Neustart noch einmal angefangen,

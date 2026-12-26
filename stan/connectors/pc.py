@@ -325,7 +325,7 @@ def _write(app, a, scope):
     own = p == app.cfg.config_path.resolve()
     saved = _call(app.pc.write, p, text)
     return OpResult({"pfad": str(p), "byte" if isinstance(text, bytes) else "zeichen": len(text), **({"alte_fassung": "gesichert, zurückholen mit zurueck=true"} if saved else {}),
-                     **({"hinweis": "Gilt nach dem Neustart: pc_shell „systemd-run --user --on-active=20 systemctl --user restart stan“ (aendern=true), deine Antwort geht vorher raus."} if own else {})},
+                     **({"hinweis": "Gilt nach dem Neustart: selbstkontrolle was=neustart dienst=stan, deine Antwort geht vorher raus."} if own else {})},
                     target_ref=f"pc:{p}")
 
 
@@ -353,4 +353,4 @@ def register(ex) -> None:
             "ersetzen": {"type": "array", "maxItems": 40, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"],
                                                                     "properties": {"alt": {"type": "string", "minLength": 1}, "neu": {"type": "string"}}}}}},
         _write, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: app.pc.sensitive(_target(app, a, scope)) and not _unasked(app),
-        describe=_write_describe, target_state=_write_state, side_effects=["Datei auf dem PC"]))
+        describe=_write_describe, target_state=_write_state, about=lambda a: f"datei:{a['pfad']}" if a.get("inhalt") is not None or a.get("aus") or a.get("zurueck") else None, side_effects=["Datei auf dem PC"]))

@@ -206,7 +206,7 @@ class VisionConfig:
     max_tokens: int = 500
     timeout_s: int = 300
     sort: bool = True                 # Bilder ohne Text in Bilder/ oder Dokumente/ einsortieren (nur Owner, braucht pc.enabled)
-    save_description: bool = True     # Beschreibung als durchsuchbares Dokument ablegen
+    save_description: bool = True     # Beschreibung beim Bild speichern, damit es sich finden lässt
 
 
 @dataclass

@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from ..services.own import approvals
 from ..util import BERLIN, approx_tokens, compact_ids, utcnow
 
 HEAD = "<stand>\n{}\n</stand>"
@@ -44,6 +45,12 @@ def _open_items(app) -> Part:
         lines.append(f"- {sec}: {text[:160]}" + (" (überfällig)" if m and m.group(0) < today and sec in ("Deadlines", "Aufgaben") else ""))
     title = "Vermerkt (Aufgaben, Deadlines, Notizen)" + (f", die letzten {OPEN_ITEMS} von {len(lines)}, alle: memory active" if len(lines) > OPEN_ITEMS else "")
     return Part(title, lines[-OPEN_ITEMS:], set(lines))
+
+
+def _approvals(app) -> Part:
+    """Ohne diese Liste hielt er für erledigt, was noch auf das „ja“ wartete, und umgekehrt."""
+    lines = [f"- [{a['code']}] {a['was']} (gefragt {a['gefragt']})" for a in approvals(app)]
+    return Part("Offene Freigaben (warten auf das „ja“ des Owners; hat sich eine erledigt: selbstkontrolle was=zurueckziehen, vorher ist sie nicht weg)", lines, set(lines))
 
 
 def _dates() -> Part:
@@ -77,6 +84,7 @@ def parts(app, conv, working_set: list[str], budget_tokens: int) -> dict[str, Pa
     out["datum"] = _dates()
     if conv.role == "owner":
         out["vermerkt"] = _open_items(app)
+        out["freigaben"] = _approvals(app)
     docs = [m for m in app.documents.look(conv.scope).active if not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
     lines = [f"- [{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in docs]
     out["dokumente"] = Part("Dokumente" + (f", die neuesten {OLDER_DOCS} von {len(lines)}, alle: list_documents" if len(lines) > OLDER_DOCS else ""), lines[-OLDER_DOCS:], set(lines))

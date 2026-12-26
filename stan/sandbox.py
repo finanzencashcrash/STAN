@@ -87,6 +87,10 @@ class FakeGoogle:
                 have = self.messages[i]["labelIds"]
                 self.messages[i]["labelIds"] = [x for x in have if x not in body["removeLabelIds"]] + [x for x in body["addLabelIds"] if x not in have]
             return ok({})
+        if m := re.search(r"/messages/(\w+)/trash$", path):
+            self.messages[m[1]]["labelIds"] = [x for x in self.messages[m[1]]["labelIds"] if x != "INBOX"] + ["TRASH"]
+            self.trashed.append(m[1])
+            return httpx.Response(200, json={"id": m[1]})
         if m := re.search(r"/messages/(\w+)/untrash$", path):
             msg = self.messages[m.group(1)]
             msg["labelIds"] = [x for x in msg["labelIds"] if x != "TRASH"]

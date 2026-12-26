@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,8 @@ MAX_BYTES = 200 * 1024 * 1024
 # von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
 OWN_CHANNELS = {"skill", "erstellt", "bearbeitet"}
 OWNER_CHANNELS = {"whatsapp", "web", "cli", "inbox", "pc"}  # vom Owner selbst geschickt oder abgelegt
+UNREADABLE = ("needs_review", "failed")
+PICTURE = "image:beschreibung"  # was auf einem Bild zu sehen ist, steht als Abschnitt beim Bild
 ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
 
 
@@ -331,24 +334,57 @@ class DocumentService:
         except ParseError:
             return m
         if not parsed.segments:
+            if m.get("status") in UNREADABLE and not parsed.needs_review:
+                m.update(status="parsed", warnings=parsed.warnings)
+                self._write_manifest(scope, m)
             return m
-        base, rel = self.L.scope_root(scope), Path("documents") / "derived" / document_id
-        safe_write_bytes(base, rel / "segments.json", json.dumps(
-            [{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments], ensure_ascii=False).encode())
-        safe_write_bytes(base, rel / "text.md", "\n\n".join(f"<!-- {s.locator} -->\n{s.text}" for s in parsed.segments).encode())
-        m.update(status="parsed", segment_count=len(parsed.segments), warnings=parsed.warnings,
-                 parser_name=parsed.parser_name, parser_version=str(parsed.parser_version))
-        self._write_manifest(scope, m)
-        self.app.outbox.enqueue("index_document", scope, document_id, 2)
-        self.app.outbox.process()
+        seen = [s for s in self.segments(scope, document_id) if s["locator"] == PICTURE]
+        self._store_text(scope, m, [{"locator": s.locator, "heading": s.heading, "text": s.text} for s in parsed.segments] + seen,
+                         warnings=parsed.warnings, parser_name=parsed.parser_name, parser_version=str(parsed.parser_version))
         self.app.ledger.add("compile_document", {"document_id": document_id}, scope=scope, priority=7,
                             dedupe_key=f"compile:{scope}:{document_id}:{PIPELINE_VERSION}:neu")
         return m
 
+    def _store_text(self, scope: str, m: dict, segments: list[dict], **more) -> None:
+        did, base = m["document_id"], self.L.scope_root(scope)
+        rel = Path("documents") / "derived" / did
+        safe_write_bytes(base, rel / "segments.json", json.dumps(segments, ensure_ascii=False).encode())
+        safe_write_bytes(base, rel / "text.md", "\n\n".join(f"<!-- {s['locator']} -->\n{s['text']}" for s in segments).encode())
+        m.update(segment_count=len(segments), **({"status": "parsed"} if m.get("status") != "ready" else {}), **more)
+        self._write_manifest(scope, m)
+        self.app.outbox.enqueue("index_document", scope, did, time.time_ns() // 1000)  # je Stand einmal
+        self.app.outbox.process()
+
+    def describe(self, scope: str, document_id: str, text: str, question: str = "") -> None:
+        """Was auf dem Bild zu sehen ist, gehört zum Bild: Dort wird es gelesen und gefunden, und das Bild gilt als verarbeitet.
+        question: Die Antwort auf eine Frage kommt zur allgemeinen Beschreibung dazu."""
+        m = self.manifest(scope, document_id)
+        if m and text.strip():
+            old = self.segments(scope, document_id)
+            before = "\n\n".join(s["text"] for s in old if s["locator"] == PICTURE) if question else ""
+            text = f"{before}\n\nAuf die Frage „{question[:300]}“: {text.strip()}"[-6000:].strip() if before else text.strip()
+            self._store_text(scope, m, [{"locator": PICTURE, "heading": "Bildbeschreibung", "text": text}, *(s for s in old if s["locator"] != PICTURE)])
+
+    def adopt_descriptions(self, scope: str = "owner") -> list[str]:
+        """Früher lag die Beschreibung als eigenes Dokument neben dem Bild. Sie kommt zum Bild, das alte Dokument gilt als dadurch ersetzt."""
+        out = []
+        for m in self.list(scope):
+            of = next((x for p in m.get("provenance") or [] if (x := (p.get("source") or {}).get("derived_from"))), None)
+            pic = self.manifest(scope, of) if of and m.get("filename", "").endswith("-beschreibung.md") else None
+            if not pic or pic.get("source_kind") != "image" or pic.get("hidden"):
+                continue
+            text = "\n\n".join(s["text"] for s in self.segments(scope, m["document_id"]))
+            self.describe(scope, of, re.sub(r"^# ?Bildbeschreibung zu [^\n]*\n+", "", text) or text)
+            m["superseded_by"] = of
+            self._write_manifest(scope, m)
+            self.app.search(scope).set_document_status(m["document_id"], "superseded")
+            out.append(m["document_id"])
+        return out
+
     def reparse_unread(self, scope: str = "owner") -> list[str]:
         out = []
         for m in self.list(scope):
-            if self.unread(m):
+            if self.unread(m) and m.get("status") in UNREADABLE:
                 try:
                     if self.reparse(scope, m["document_id"]).get("segment_count"):
                         out.append(m["document_id"])
@@ -532,6 +568,8 @@ class DocumentService:
             bits.append("Tabellen: " + compact_ids(m["dataset_ids"]))
         if m.get("supersedes"):
             bits.append(f"ersetzt {m['supersedes']}")
-        if m.get("status") in ("needs_review", "failed"):
-            bits.append(f"Status {m['status']}")
+        if m.get("hidden"):
+            bits.append("(entfernt)")
+        if m.get("status") in UNREADABLE:
+            bits.append("(nicht lesbar)")
         return " ".join(bits)

@@ -343,8 +343,9 @@ def test_image_described_by_vision_model(app):
     assert "Deadline 15.01." in r.text and app.llm.calls == []
     img = calls[0]["messages"][1]["content"][0]["image_url"]["url"]
     assert img.startswith("data:image/png;base64,")
-    titles = " ".join((m.get("title") or "") + " " + (m.get("original_filename") or "") for m in app.documents.list("owner"))
-    assert "beschreibung" in titles.lower()
+    pic, = app.documents.list("owner")  # die Beschreibung steht beim Bild, nicht in einem zweiten Dokument
+    assert pic["status"] == "parsed" and "Deadline 15.01." in app.documents.read_locator("owner", pic["document_id"])["text"]
+    assert app.search("owner").search("Whiteboard Deadline")[0].document_id == pic["document_id"]
     # Mit Frage: Beschreibung landet im Kontext des Turns
     seen = []
     app.llm.answers = [lambda msgs: seen.append(json.dumps(msgs, ensure_ascii=False)) or "15. Januar."]

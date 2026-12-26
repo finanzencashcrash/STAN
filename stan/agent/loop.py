@@ -253,7 +253,7 @@ class Agent:
             desc = app.vision.describe(data, mime, question)
         except Exception as exc:
             return f"Bild nicht auswertbar: {exc}"
-        self._keep_description(conv, filename, doc_id, desc)
+        self._keep_description(conv, doc_id, desc, question)
         hint = ""
         if doc_id and self._files_pictures(conv):
             from ..services import pictures
@@ -279,7 +279,7 @@ class Agent:
         except Exception as exc:
             return out | {"kurz": f"Bild {doc_id or filename} nicht auswertbar: {exc}"}
         out["kurz"] = got["kurz"] or "Bild ohne erkennbaren Inhalt"
-        self._keep_description(conv, filename, doc_id, f"{got['titel']}\n{got['beschreibung']}".strip())
+        self._keep_description(conv, doc_id, f"{got['titel']}\n{got['beschreibung']}".strip())
         if files and got["ordner"]:
             try:
                 if done := pictures.file(app, conv.scope, doc_id, filename, data, got["ordner"], got["titel"]):
@@ -290,15 +290,11 @@ class Agent:
                 out["kurz"] += " (Einsortieren hat nicht geklappt, das Bild ist aber in STAN gespeichert.)"
         return out
 
-    def _keep_description(self, conv, filename: str, doc_id: str | None, desc: str) -> None:
+    def _keep_description(self, conv, doc_id: str | None, desc: str, question: str = "") -> None:
         app = self.app
         if app.cfg.vision.save_description and doc_id:
             try:
-                md = f"# Bildbeschreibung zu {doc_id} ({filename})\n\n{desc}\n"
-                qref = app.documents.receive(conv.scope, f"{filename.rsplit('.', 1)[0]}-beschreibung.md", md.encode(),
-                                             {"channel": conv.channel, "derived_from": doc_id})
-                app.executor.run("document.ingest", {"quarantine_ref": qref}, scope=conv.scope,
-                                 role="shared" if conv.role == "shared" else "runtime")
+                app.documents.describe(conv.scope, doc_id, desc, question)
             except Exception as exc:
                 log.info("Bildbeschreibung nicht abgelegt: %s", exc)
 
@@ -907,6 +903,9 @@ class Agent:
             text = text.strip()
             if len(ctx.pending_approvals) > 1:
                 text += f"\n\nEin einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(ctx.pending_approvals)}, einzeln geht es mit dem Code."
+        for shown, _ in ctx.below:
+            if _flat(shown)[:200] not in _flat(text):
+                text = f"{text}\n\n{shown.strip()}".strip()
         ws_final = list(dict.fromkeys((ctx.touched_docs or []) + ws))
         conv.working_set = broker.resolve_working_set(app, conv, "", ws_final)
         app.sessions.set_working_set(conv.conv_id, conv.working_set)
@@ -918,6 +917,10 @@ class Agent:
         app.sessions.add(conv.conv_id, "assistant", text, ameta)
         log.info("turn steps=%d %.1fs %s", len(steps), time.monotonic() - t_start, stats)
         log.info("Zeit %s", ameta["zeit"])
+        text += "".join(private for _, private in ctx.below)
+        if ctx.fresh:
+            app.sessions.reset(conv.conv_id)
+            app.finance.store.clear_flow(conv.scope)
         app.ahead.set()
         return Reply(text, ctx.pending_approvals or [], steps, stats, files=[*(ctx.final[1] if ctx.final else []), *(ctx.files or [])])
 
