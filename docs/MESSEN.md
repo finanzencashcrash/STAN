@@ -26,7 +26,7 @@ gerechnet (Qwen4 35B-A3B Q4: 128 Token/s lesen, 14,2 schreiben, `bench/sim.py`).
 | **hilfreicher** | Handgriffe, die dabei am Owner hängen bleiben | 354 | 0 | keiner übrig |
 | **besser** | Fragen, bei denen die falsche Textstelle oben steht | 19,1 % | 11,1 % | 1,7 |
 | | Fragen, bei denen die richtige nicht unter den ersten 6 ist | 6,7 % | 2,5 % | 2,7 |
-| **eleganter** | Maß der Verwicklung über der Grenze | 1.554 | 758 | 2,1 |
+| **eleganter** | Maß der Verwicklung über der Grenze | 1.554 | 783 | 2,0 |
 | | verwickeltste Funktion | 115 | 33 | 3,5 |
 | | Funktionen über der Verwicklungsgrenze | 121 von 1.845 | 133 von 2.431 | 1,2 (Anteil) |
 | **intelligenter** | 20 Knobelaufgaben mit dem eigenen Modell | offen | offen | `stan eval --denken` |
