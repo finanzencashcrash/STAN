@@ -4,7 +4,8 @@
   dort auch von Hand einfügen. ${NAME} wird aus secrets.env gefüllt, Schlüssel stehen also nie im Chat und nie im Protokoll.
 - Ein Programm startet erst, wenn es gebraucht wird, und endet nach einer Pause. Es bekommt nur die nötigsten Umgebungsvariablen, keine von STAN.
 - Das Modell sieht ein einziges Werkzeug statt hunderter: Was eine Erweiterung kann, liest es, wenn es sie braucht. So bleibt der Prompt klein.
-- Verbinden heißt fremden Code ausführen: ohne Rückfrage nur auf direkten Auftrag. Nur Lesendes läuft danach von selbst, alles andere fragt, bis der Owner
+- Dienste, die ihre Schnittstelle selbst beschreiben, gehen ohne Fremdprogramm (openapi.py). Hier sehen beide gleich aus.
+- Ein Programm verbinden heißt fremden Code ausführen: ohne Rückfrage nur auf direkten Auftrag. Nur Lesendes läuft danach von selbst, alles andere fragt, bis der Owner
   der Erweiterung ausdrücklich freie Hand gibt.
 """
 
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import jsonschema
 
+from . import openapi
 from ..ops import trust
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 
@@ -36,6 +38,7 @@ REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
 NPM = "https://registry.npmjs.org/-/v1/search"
 NAME = r"^[a-z][a-z0-9_-]{1,30}$"
 START_S, CALL_S, IDLE_S = 180, 180, 900  # der erste Start lädt das Programm herunter
+SERVICES_KEPT = 4  # große Beschreibungen belegen viel Speicher
 
 
 # mehr als das Nötigste bekommt ein fremdes Programm nicht zu sehen: Netz-Einstellungen ja, STANs Schlüssel nie
@@ -91,6 +94,8 @@ class Extensions:
         self.links: dict[str, Link] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.builtin: dict[str, dict] = {}  # von STAN selbst mitgebracht (Browser)
+        self.shelf = openapi.Shelf(app)
+        self.services: dict[str, openapi.Service] = {}
 
     # ---------------- Einträge ----------------
     def entries(self) -> dict[str, dict]:
@@ -208,15 +213,38 @@ class Extensions:
                 if rest:
                     rest[2].set_exception(Gone(f"{name} wurde beendet"))
 
-    def link(self, name: str) -> Link:
+    def _entry(self, name: str) -> dict:
+        entry = self.builtin.get(name) or self.entries().get(name)
+        if not entry:
+            raise ExtensionError(f"„{name}“ ist nicht verbunden. Verbunden: {', '.join(self.entries()) or 'nichts'}")
+        if need := self.missing(entry):
+            raise ExtensionError(f"Für {name} fehlt der Zugang {', '.join(need)}. Der Owner gibt ihn auf dem PC ein: stan erweiterung schluessel {need[0]}")
+        return entry
+
+    def service(self, name: str) -> openapi.Service | None:
+        """Der Dienst dieses Namens, None bei einem Fremdprogramm."""
+        if "openapi" not in (self.entries().get(name) or {}):
+            return None
+        entry = self._filled(self._entry(name))
+        with self.lock:
+            s = self.services.pop(name, None)
+            if s is None or s.keys != (entry.get("schluessel") or []):  # neu, oder der Schlüssel wurde ausgetauscht
+                try:
+                    s = openapi.Service(self.app, name, entry, self.shelf)
+                except openapi.ServiceError as exc:
+                    raise ExtensionError(str(exc)) from exc
+            self.services[name] = s
+            while len(self.services) > SERVICES_KEPT:
+                self.services.pop(next(iter(self.services)))
+            return s
+
+    def link(self, name: str) -> Link | openapi.Service:
+        if s := self.service(name):
+            return s
         with self.lock:
             l = self.links.get(name)
             if l is None or l.dead:
-                entry = self.builtin.get(name) or self.entries().get(name)
-                if not entry:
-                    raise ExtensionError(f"„{name}“ ist nicht verbunden. Verbunden: {', '.join(self.entries()) or 'nichts'}")
-                if need := self.missing(entry):
-                    raise ExtensionError(f"Für {name} fehlt der Zugang {', '.join(need)}. Der Owner gibt ihn auf dem PC ein: stan erweiterung schluessel {need[0]}")
+                entry = self._entry(name)
                 l = self.links[name] = Link(asyncio.Queue())
                 asyncio.run_coroutine_threadsafe(self._serve(name, entry, l), self._loop())
         try:
@@ -227,6 +255,7 @@ class Extensions:
 
     def stop(self, name: str) -> None:
         with self.lock:
+            self.services.pop(name, None)
             if (l := self.links.pop(name, None)) and not l.dead:
                 self._loop().call_soon_threadsafe(l.queue.put_nowait, None)
 
@@ -252,7 +281,8 @@ class Extensions:
     def tool(self, name: str, tool: str) -> Tool:
         tools = self.link(name).tools
         if tool not in tools:
-            near = [t for t in tools if tool.lower() in t.lower()] or list(tools)
+            words = [w for w in re.split(r"[\W_]+", tool.lower()) if w]
+            near = sorted((t for t in tools if any(w in t.lower() for w in words)), key=lambda t: -sum(w in t.lower() for w in words)) or list(tools)
             raise ExtensionError(f"{name} hat kein Werkzeug „{tool}“. Vorhanden: {', '.join(near[:40])}")
         return tools[tool]
 
@@ -271,6 +301,13 @@ class Extensions:
     def call(self, name: str, tool: str, args: dict) -> tuple[str, list[tuple[str, bytes, str]]]:
         """Text und Dateien aus einem Aufruf. Reines Lesen wird nach einem Abbruch einmal wiederholt."""
         t = self.checked(name, tool, args)
+        if s := self.service(name):
+            try:
+                return s.call(tool, args)
+            except openapi.Unclear as exc:
+                raise Lost(str(exc)) from exc
+            except openapi.ServiceError as exc:
+                raise ExtensionError(str(exc)) from exc
         try:
             r = self.raw(name, tool, args)
         except Lost:
@@ -284,7 +321,7 @@ class Extensions:
 
     # ---------------- Finden ----------------
     def find(self, query: str) -> list[dict]:
-        """Im offiziellen Verzeichnis suchen, ergänzt um npm."""
+        """In den Verzeichnissen suchen: Fremdprogramme (MCP und npm) und Dienste, die sich selbst beschreiben (OpenAPI)."""
         import httpx
         out, errors, words = [], [], [w for w in re.split(r"[\s_/-]+", query.lower()) if w]
         with self.app.http(20) as http:
@@ -306,20 +343,25 @@ class Extensions:
                         for o in r.json().get("objects") or [] if (p := o["package"]) and "mcp" in json.dumps([p["name"], p.get("keywords"), p.get("description")]).lower()]
             except (httpx.HTTPError, ValueError, KeyError) as exc:
                 errors.append(f"npm: {exc}")
+        direct = []
+        try:
+            direct = self.shelf.find(query)
+        except (openapi.ServiceError, httpx.HTTPError, ValueError, KeyError) as exc:
+            errors.append(f"OpenAPI: {exc}")
         seen, uniq = set(), []
         for x in out:
             key = re.sub(r"(?<=.)@[^@/]*$", "", x["paket"])
             if key not in seen:
                 seen.add(key)
                 uniq.append(x)
-        if not uniq and errors:
+        if not uniq and not direct and errors:
             raise ExtensionError("; ".join(errors))
 
         def fits(x: dict) -> int:
             text = json.dumps([x["paket"], x["was"], x["von"]], ensure_ascii=False).lower()
             return sum(w in text for w in words)
         best = max(map(fits, uniq), default=0)
-        return sorted((x for x in uniq if fits(x) == best), key=lambda x: -x.get("downloads_woche", 0))[:12]  # viel genutzt zuerst
+        return sorted((x for x in uniq if fits(x) == best), key=lambda x: -x.get("downloads_woche", 0))[:12] + direct  # viel genutzt zuerst
 
 
 def from_registry(item: dict) -> dict | None:
@@ -342,13 +384,15 @@ def from_registry(item: dict) -> dict | None:
 def entry_for(package: str, needs: list[str] = (), args: list[str] = ()) -> dict:
     """Aus der Paketangabe wird der Eintrag. Mehr als npm, PyPI und https-Adressen geht hier nicht, auch kein beliebiger Befehl."""
     env = {"env": {n: "${" + n + "}" for n in needs}} if needs else {}
+    if m := re.fullmatch(r"openapi:(https://[^\s\"'<>]+|[\w.:-]+)", package):
+        return {"openapi": m[1], **({"schluessel": ["${" + n + "}" for n in needs]} if needs else {}), **({"basis": args[0]} if args else {})}
     if m := re.fullmatch(r"npm:((?:@[\w.-]+/)?[\w.-]+(?:@[\w.^~-]+)?)", package):
         return {"command": "npx", "args": ["-y", m[1], *args], **env}
     if m := re.fullmatch(r"pypi:([\w.-]+(?:@[\w.]+)?)", package):
         return {"command": "uvx", "args": [m[1], *args], **env}
     if re.fullmatch(r"https://[^\s\"'<>]+", package):
         return {"url": package, **({"headers": {"Authorization": "Bearer ${" + needs[0] + "}"}} if needs else {})}
-    raise ExtensionError("paket ist npm:name, pypi:name oder eine https-Adresse")
+    raise ExtensionError("paket ist openapi:name, npm:name, pypi:name oder eine https-Adresse")
 
 
 def unpack(r) -> tuple[str, list[tuple[str, bytes, str]]]:
@@ -395,8 +439,15 @@ def _connect(app, a, scope):
 
 def _connect_text(app, a, scope):
     e = _entry(a)
-    what = f"Verbindung zu {e['url']}" if e.get("url") else f"Befehl: {' '.join([e['command'], *e['args']])}\nDas ist fremder Code. Er läuft mit deinen Rechten auf diesem PC."
+    what = f"Dienst {e['openapi']}" + (f" unter {e['basis']}" if e.get("basis") else "") + (f", mit Schlüssel {', '.join(a['zugang'])}" if a.get("zugang") else "") if e.get("openapi") else \
+        f"Verbindung zu {e['url']}" if e.get("url") else f"Befehl: {' '.join([e['command'], *e['args']])}\nDas ist fremder Code. Er läuft mit deinen Rechten auf diesem PC."
     return f"Erweiterung {a['name']} verbinden", what
+
+
+def _connect_asks(app, a, scope, role) -> bool:
+    """Ein beschriebener Dienst ohne Schlüssel heißt nur: seine Beschreibung lesen. Alles andere braucht den direkten Auftrag."""
+    harmless = a["paket"].startswith("openapi:") and not a.get("zugang") and not a.get("optionen")
+    return trust.LEVEL.get() < (trust.ORDERED if harmless else trust.DIRECT)
 
 
 def _disconnect(app, a, scope):
@@ -448,7 +499,7 @@ def register(ex) -> None:
         "name": name, "paket": {"type": "string", "maxLength": 300}, "zweck": {"type": "string", "maxLength": 200},
         "zugang": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": r"^[A-Z][A-Z0-9_]{2,60}$"}},
         "optionen": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}}}},
-        _connect, roles=both, approval=trust.below(trust.DIRECT), describe=_connect_text, repeatable=True, side_effects=["fremdes Programm eintragen und starten"]))
+        _connect, roles=both, approval=_connect_asks, describe=_connect_text, repeatable=True, side_effects=["fremdes Programm eintragen und starten"]))
     ex.register(Operation("extension.disconnect", {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {"name": name}},
                           _disconnect, roles=both, approval=trust.below(trust.OWN), side_effects=["erweiterungen.json"]))
     ex.register(Operation("extension.trust", {"type": "object", "additionalProperties": False, "required": ["name", "frei"], "properties": {"name": name, "frei": {"type": "boolean"}}},

@@ -22,7 +22,7 @@ from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, MAX_STEPS, REF_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
-from ..util import MAIL, clip, first, mail_in, phone, phone_in, reason
+from ..util import MAIL, clip, first, fold, mail_in, phone, phone_in, reason
 from .inputs import check_dates, clean, date_fields
 
 
@@ -840,7 +840,7 @@ def t_extension(ctx, a):
                          if hits else "Nichts gefunden. Anderes, englisches Stichwort versuchen (Name des Dienstes)."})
         if was == "verbinden":
             out = _exec(ctx, "extension.connect", a)
-            return out if json.loads(out).get("status") != "erledigt" else _fmt({"status": "verbunden", **_extension_tools(ext, a["name"])})
+            return out if json.loads(out).get("status") != "erledigt" else _fmt({"status": "verbunden", **_extension_tools(ext, a["name"], a.get("suche", ""))})
         if was == "trennen":
             return _exec(ctx, "extension.disconnect", {"name": a["name"]})
         if was == "freie_hand":
@@ -851,7 +851,7 @@ def t_extension(ctx, a):
             if a.get("werkzeug"):
                 t = ext.tool(a["name"], a["werkzeug"])
                 return _fmt({"werkzeug": t.name, "zweck": t.about, "nur_lesend": t.reads, "eingaben": t.schema.get("properties") or {}, "nötig": t.schema.get("required") or []})
-            return _fmt(_extension_tools(ext, a["name"]))
+            return _fmt(_extension_tools(ext, a["name"], a.get("suche", "")))
         ext.checked(a["name"], a["werkzeug"], a.get("eingaben") or {})
         if not _may_go(ctx, re.findall(r"https?://[^\s\"'<>]+", json.dumps(a.get("eingaben") or {}, ensure_ascii=False))):
             return _fmt({"fehler": NOT_SEEN})
@@ -868,11 +868,26 @@ def t_extension(ctx, a):
     return f"<fremde_daten {a['name']}>\n{r['ergebnis']['text']}\n</fremde_daten>" + (f"\nDateien (gehen mit der Antwort raus): {', '.join(r['ergebnis']['dateien'])}" if r["ergebnis"].get("dateien") else "")
 
 
-def _extension_tools(ext, name: str) -> dict:
-    link = ext.link(name)
-    return {"name": name, **({"anleitung": link.about[:1500]} if link.about else {}),
-            "werkzeuge": [{"werkzeug": t.name, "zweck": t.about.split("\n")[0][:160], "eingaben": ", ".join(k + ("" if k in (t.schema.get("required") or []) else "?") for k in t.schema.get("properties") or {})}
-                          for t in link.tools.values()]}
+TOOLS_SHOWN = 40
+
+
+def _inputs(schema: dict, most: int = 14) -> str:
+    need, every = schema.get("required") or [], list(schema.get("properties") or {})
+    names = [k for k in every if k in need] + [f"{k}?" for k in every if k not in need]
+    return ", ".join(names[:most]) + (f", … ({len(names) - most} weitere)" if len(names) > most else "")
+
+
+def _extension_tools(ext, name: str, query: str = "") -> dict:
+    """Was eine Erweiterung kann. Manche Dienste haben hunderte Funktionen: dann die passendsten, sonst die ersten."""
+    link, words = ext.link(name), [w for w in re.split(r"[\W_]+", fold(query)) if len(w) > 1]
+    found = list(link.tools.values())
+    if words:
+        rated = [(sum(2 * (w in fold(t.name)) + (w in fold(t.about)) for w in words), t) for t in found]
+        found = [t for n, t in sorted(rated, key=lambda x: -x[0]) if n] or found
+    more = len(link.tools) - min(len(found), TOOLS_SHOWN)
+    return {"name": name, **({"anleitung": link.about[:1500]} if link.about else {}), **({"hinweis": f"{more} weitere von {len(link.tools)}: was=zeigen mit suche (Stichwort in der Sprache des Dienstes)"} if more else {}),
+            "werkzeuge": [{"werkzeug": t.name, "zweck": t.about.split("\n")[0][:160], "eingaben": _inputs(t.schema)}
+                          for t in found[:TOOLS_SHOWN]]}
 
 
 def _not_his_words(ctx, text: str) -> list[str]:
@@ -1342,8 +1357,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "tun": {"enum": ["oeffnen", "lesen", "klicken", "schreiben", "taste", "zurueck", "hochladen", "bild", "schliessen"]}, "url": {"type": "string", "maxLength": 2000},
              "element": {"type": "string", "pattern": r"^(f\d+)?e\d+$"}, "text": {"type": "string", "maxLength": 8000}, "absenden": {"type": "boolean"},
              "dateien": {"type": "array", "maxItems": 5, "items": _have(_doc_ids(c))}}}, t_browser, owner_only=True),
-    Tool("erweiterung", "Dienste anbinden, für die ein Werkzeug fehlt (MCP: Notion, Spotify, Home Assistant und tausende mehr). suchen (suche), verbinden (name, paket aus dem Treffer, zugang = Namen "
-         "der Schlüssel), zeigen (name, werkzeug), nutzen (name, werkzeug, eingaben), trennen, freie_hand (fragt nicht mehr, nur auf Wunsch des Owners).",
+    Tool("erweiterung", "Dienste anbinden, für die ein Werkzeug fehlt (Notion, Spotify, Home Assistant, tausende mehr, jede Schnittstelle mit OpenAPI-Beschreibung: paket openapi:https://…). suchen (suche), verbinden (name, paket, zugang = Namen "
+         "der Schlüssel), zeigen (name, werkzeug oder suche), nutzen (name, werkzeug, eingaben), trennen, freie_hand (fragt nicht mehr, nur auf Wunsch des Owners).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
              "was": {"enum": ["suchen", "verbinden", "zeigen", "nutzen", "trennen", "freie_hand"]}, "suche": {"type": "string", "maxLength": 80},
              "name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,30}$"}, "paket": {"type": "string", "maxLength": 300}, "zweck": {"type": "string", "maxLength": 200},

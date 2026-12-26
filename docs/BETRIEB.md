@@ -577,6 +577,10 @@ Fehlt ein Werkzeug, bindet STAN ein fertiges an, über MCP, den Standard dafür:
 stan erweiterung schluessel NOTION_TOKEN
 ```
 
+Viele Dienste beschreiben ihre Schnittstelle selbst (OpenAPI). Die benutzt STAN ganz ohne fremdes Programm (`stan/connectors/openapi.py`): rund 2.600 stehen in einem öffentlichen Verzeichnis (APIs.guru),
+jede andere geht über die Adresse ihrer Beschreibung („Verbinde dich mit https://…/openapi.json“). Dein Schlüssel geht dabei nur an diesen einen Dienst. Das Verzeichnis ist nicht überall frisch; antwortet
+ein Dienst nicht mehr so wie beschrieben, sagt STAN das. Läuft der Dienst bei dir zu Hause, nenn die Adresse dazu, ins Heimnetz geht er sonst nicht.
+
 Nachsehen macht er danach von selbst, vor jeder Änderung bei einem Dienst fragt er. Soll er das nicht mehr, sag es ihm („bei Home Assistant nicht mehr fragen“). Was verbunden ist, zeigt `stan erweiterung`,
 gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie bei anderen Programmen; eigene Einträge von Hand gehen auch. Abschalten: `extensions: {enabled: false}` in `stan.yaml`.
 

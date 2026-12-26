@@ -10,6 +10,7 @@ Alles, was etwas bewirkt, geht über die Werkzeuge und damit durch dieselbe Prü
 from __future__ import annotations
 
 import json
+import re
 import os
 import queue
 import subprocess
@@ -257,6 +258,8 @@ class Run:
         finally:
             ctx.tool_result_tokens, ctx.can_continue = room, more
         self._believe(name, args, text)
+        if m := re.match(r"<fremde_daten [\w-]+>\n(.*)\n</fremde_daten>", text, re.S):  # im Programm sind es nur Daten
+            text = m[1]
         try:
             data = json.loads(text)
         except ValueError:
