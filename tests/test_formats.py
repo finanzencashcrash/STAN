@@ -56,7 +56,7 @@ def test_databases_become_tables():
     assert d.columns == ["NAME", "GEBURT", "PUNKTE", "AKTIV"] and d.rows == [["Jörg", "2001-03-04", 12.5, "ja"], ["Ada", "1999-12-31", 40, "nein"]]
 
 
-def test_other_archives_are_unpacked_even_when_python_lives_in_the_home_folder(monkeypatch):
+def test_other_archives_are_unpacked_even_when_python_lives_in_the_home_folder(monkeypatch, read_here):
     seen = []
     real = office.boxed
     monkeypatch.setattr(office, "boxed", lambda d, *show: seen.append(show) or real(d, *show))
@@ -148,3 +148,30 @@ def test_pictures_reach_the_model_upright_and_in_a_format_it_knows():
     data, mime = plain(b.getvalue())
     assert mime == "image/jpeg" and Image.open(io.BytesIO(data)).size == (20, 40)
     assert plain(w.getvalue())[1] == "image/jpeg" and plain(p.getvalue()) == (p.getvalue(), "image/png") and plain(b"kaputt") == (b"kaputt", "image/jpeg")
+
+
+def test_a_heading_across_the_whole_word_table_keeps_the_columns():
+    def cell(text, over=""):
+        return f"<w:tc><w:tcPr>{over}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+    rows = [cell("Preisliste 2027", '<w:gridSpan w:val="3"/>'), cell("Name") + cell("Preis") + cell("Ort"), cell("Stuhl") + cell("49") + cell("Kiel") + cell("nur hier")]
+    body = "".join(f"<w:tr>{r}</w:tr>" for r in rows)
+    data = samples.packed({"[Content_Types].xml": "<Types/>", "word/document.xml": f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>{body}</w:tbl></w:body></w:document>'})
+    got = parse(data, "preise.docx").tables[0]
+    assert got.columns == ["Preisliste 2027", "", "", "spalte_4"] and got.rows[1] == ["Stuhl", "49", "Kiel", "nur hier"]
+
+
+def test_a_table_without_content_is_refused():
+    from stan.documents.make import make
+    for fmt in ("csv", "xlsx"):
+        with pytest.raises(ValueError):
+            make(fmt, "|  |  |\n|---|---|")
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "docx", "pptx", "xlsx", "csv", "txt"])
+def test_stars_and_lines_that_are_no_formatting_stay(fmt):
+    from stan.documents.make import make
+    cells = ["5 * 3 * 2 = 30", "Preis*", "Unterschrift: ________", "**fett** und *schräg*"]
+    text = "| Text | Zahl |\n|---|---|\n" + "\n".join(f"| {c} | {i} |" for i, c in enumerate(cells)) if fmt in ("xlsx", "csv") else "# Titel\n\n" + "\n\n".join(cells)
+    got = parse(make(fmt, text), f"a.{fmt}")
+    all_ = "\n".join([s.text for s in got.segments] + [str(r[0]) for t in got.tables for r in t.rows]).replace("\xa0", " ")
+    assert all(x in all_ for x in ["5 * 3 * 2 = 30", "Preis*", "Unterschrift: ________", "fett und schräg"]), all_

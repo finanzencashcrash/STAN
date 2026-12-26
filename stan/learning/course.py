@@ -83,9 +83,10 @@ def contents(app, scope: str, document_id: str, segments: list[dict]) -> list[tu
     toc = []
     name, data = app.documents.original(scope, document_id)
     if name.lower().endswith(".pdf"):
-        import pymupdf
+        from ..documents import apart
+        from ..documents.parsers import pdf_contents
         try:
-            toc = [(lvl, " ".join(t.split())[:120], page) for lvl, t, page in pymupdf.open(stream=data, filetype="pdf").get_toc() if page > 0 and t.strip()]
+            toc = apart.run(pdf_contents, data)
         except Exception:  # beschädigtes Verzeichnis: dann eben ohne
             toc = []
     levels = sorted({x[0] for x in toc})

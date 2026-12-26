@@ -237,7 +237,7 @@ def files(seed: int, seconds: float, out) -> None:
     logging.disable(logging.CRITICAL)
     from stan.documents import office
     from stan.documents.parsers import ParseError, parse
-    office.find = lambda: None  # LibreOffice selbst wird hier nicht geprüft
+    os.environ["PATH"], office.find = "/nirgends", lambda: None  # LibreOffice selbst wird hier nicht geprüft
     r, base = random.Random(seed), originals()
     watch()
     end, n, bad = time.monotonic() + seconds, 0, []
@@ -250,8 +250,9 @@ def files(seed: int, seconds: float, out) -> None:
             for t in p.tables:
                 assert all(len(row) <= len(t.columns) for row in t.rows), "Zeile breiter als die Tabelle"
             "".join(s.text for s in p.segments).encode("utf-8")
-        except ParseError:
-            pass
+        except ParseError as exc:
+            if type(exc.__cause__).__name__ == "GaveUp":  # der Helfer hing fest oder stürzte ab: STAN läuft weiter, die Datei bleibt aber ungelesen
+                bad.append((name, where(exc), f"Saat {seed}, Nr. {n}"))
         except (Exception, Hangs) as exc:  # noqa: BLE001
             bad.append((name, where(exc), f"Saat {seed}, Nr. {n}"))
         signal.alarm(0)

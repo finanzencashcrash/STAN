@@ -101,15 +101,24 @@ def blocks(text: str) -> list[tuple[str, object]]:
     return out
 
 
+# Fett und kursiv nur, wo die Zeichen etwas einfassen: „5 * 3 * 2“, „Preis*“ und „Unterschrift: ______“ sind gewöhnlicher Text
+BOLD = re.compile(r"\*\*(?=[^\s*])(.+?)(?<=[^\s*])\*\*|(?<!\w)__(?=[^\s_])(.+?)(?<=[^\s_])__(?!\w)", re.S)
+ITALIC = re.compile(r"(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*(?![\w*])")
+
+
+def bold_parts(s: str) -> list[str]:
+    """Abwechselnd normaler und fetter Text."""
+    return BOLD.sub(lambda m: f"\0{m[1] or m[2]}\0", s).split("\0")
+
+
 def _inline(s: str) -> str:
-    s = html.escape(s)
-    s = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: f"<b>{m.group(1) or m.group(2)}</b>", s)
-    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", s)
-    return s.replace("\n", "<br/>")
+    s = "".join(f"<b>{x}</b>" if n % 2 else x for n, x in enumerate(bold_parts(html.escape(s))))
+    return ITALIC.sub(r"<i>\1</i>", s).replace("\n", "<br/>")
 
 
 def _plain(s: str) -> str:
-    return re.sub(r"\*\*|__|(?<!\w)\*|\*(?!\w)", "", s)
+    """Ohne die Zeichen für fett und kursiv."""
+    return ITALIC.sub(r"\1", "".join(bold_parts(s)))
 
 
 def _whole_bold(s: str) -> bool:
@@ -186,7 +195,7 @@ def to_docx(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
     def run(s: str, props: dict | None = None) -> str:
         out = []
         own = (color((props or {}).get("color")) + (f'<w:sz w:val="{round(points(props["font-size"], size) * 2)}"/>' if (props or {}).get("font-size") else ""))
-        for n, part in enumerate(re.split(r"\*\*(.+?)\*\*", s)):
+        for n, part in enumerate(bold_parts(s)):
             for j, line in enumerate(_plain(part).split("\n")):
                 br = "<w:br/>" if j else ""
                 heavy = n % 2 or (props or {}).get("font-weight") == "bold"
@@ -278,6 +287,7 @@ def _tables(text: str) -> list[tuple[str, list[list[str]]]]:
         rows = [r for r in csv.reader(io.StringIO((text or "").strip()), delimiter=delim) if r]
         if rows and max(len(r) for r in rows) > 1:
             found = [("", rows)]
+    found = [(title, rows) for title, rows in found if any(c.strip() for r in rows for c in r)]
     if not found:
         raise ValueError("Für eine Tabelle braucht content eine Markdown-Tabelle (| A | B |) oder CSV")
     return found

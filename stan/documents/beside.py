@@ -191,10 +191,25 @@ def add_files(p: Parsed, files: list[tuple[str, bytes]]) -> None:
 MARKS = {"Highlight": "Markiert", "Underline": "Unterstrichen", "Squiggly": "Unterstrichen", "StrikeOut": "Durchgestrichen"}
 
 
+def _circular(page) -> bool:
+    """Zeigt ein Formularfeld auf sich selbst? Daran bliebe MuPDF für immer hängen."""
+    from pymupdf import PDF_ANNOT_WIDGET
+    for field, kind, _ in page.annot_xrefs():
+        seen = set()
+        while kind == PDF_ANNOT_WIDGET and field:
+            if field in seen:
+                return True
+            seen.add(field)
+            form, kids = page.parent.xref_get_key(field, "Kids")
+            first = re.match(r"\s*\[\s*(\d+) \d+ R", page.parent.xref_object(int(kids.split()[0])) if form == "xref" else kids)
+            field = int(first[1]) if first else 0
+    return False
+
+
 def pdf_page(page) -> str:
     """Anmerkungen und ausgefüllte Felder einer Seite."""
     out = []
-    for w in page.widgets() or []:
+    for w in [] if _circular(page) else page.widgets() or []:
         value = str(w.field_value or "").strip()
         if value and value not in ("Off", "None") and w.field_type_string not in ("Button", "Signature"):
             out.append(f"[Feld {w.field_label or w.field_name}: {value}]")

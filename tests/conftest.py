@@ -135,3 +135,10 @@ BUDGET = {"Budget": [["Monat", "Ausgaben", "Kategorie"], ["Jan", 1200, "Miete"],
 
 def dumps(x):
     return json.dumps(x, ensure_ascii=False)
+
+
+@pytest.fixture
+def read_here(monkeypatch):
+    """Dateien im Testprozess lesen statt im Helfer: Was der Test ersetzt, gilt nur hier."""
+    from stan.documents import apart
+    monkeypatch.setattr(apart, "HERE", True)

@@ -12,6 +12,8 @@ import itertools
 import re
 from collections import Counter
 
+from . import apart
+
 DATE = re.compile(r"\b\d{1,2}\.\s?(\d{1,2}\.|januar|februar|märz|april|mai|juni|juli|august|september|oktober|november|dezember)\s?\d{2,4}\b", re.I)
 MARGINS = (72.0, 72.0, 72.0, 78.0)  # oben, rechts, unten, links in Punkt
 UNITS = {"pt": 1.0, "mm": 72 / 25.4, "cm": 72 / 2.54, "in": 72.0, "px": 0.75, "": 1.0}
@@ -57,6 +59,13 @@ def rules(css: str) -> dict[str, dict[str, str]]:
 
 def read(data: bytes, filename: str) -> str:
     """CSS aus einer Vorlage. Wirft NoLook, wenn die Datei keine Gestaltung hat."""
+    try:
+        return apart.run(_measured, data, filename)
+    except apart.GaveUp as exc:
+        raise NoLook(str(exc)) from exc
+
+
+def _measured(data: bytes, filename: str) -> str:
     import pymupdf
     doc = pymupdf.open("pdf", _as_pdf(data, filename))
     lines = [ln for no in range(min(4, len(doc))) for ln in _lines(doc[no], no)]

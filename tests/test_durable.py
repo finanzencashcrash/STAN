@@ -546,7 +546,7 @@ def test_briefing_names_a_full_disk_and_a_missing_backup(e, monkeypatch):
     assert "vor 5 Tagen" in build_briefing(app)
 
 
-def test_old_office_formats_are_converted(monkeypatch):
+def test_old_office_formats_are_converted(monkeypatch, read_here):
     from stan.documents import office
     from stan.documents.make import make
     from stan.documents.parsers import ParseError, parse

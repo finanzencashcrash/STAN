@@ -317,8 +317,8 @@ class Web:
         links: list[dict] = []
         data, ctype, final = self.fetch(url)
         if "pdf" in ctype or data[:5] == b"%PDF-":
-            from ..documents.parsers import parse_pdf
-            parsed = parse_pdf(data, "web.pdf")
+            from ..documents.parsers import parse
+            parsed = parse(data, "web.pdf", "pdf")
             text = "\n".join(s.text for s in parsed.segments)
             title = final
         else:

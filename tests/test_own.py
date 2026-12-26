@@ -329,7 +329,7 @@ def eyes(e, *says):
     return asked
 
 
-def test_a_photo_without_text_is_no_problem_case(e, monkeypatch):
+def test_a_photo_without_text_is_no_problem_case(e, monkeypatch, read_here):
     monkeypatch.setattr(ocr, "engine", lambda: "da")
     monkeypatch.setattr(ocr, "read", lambda img: "")
     did = add_document(e.app, "foto.png", PNG)

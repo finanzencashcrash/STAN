@@ -127,7 +127,7 @@ def test_long_text_without_blank_lines_is_readable_to_the_end(e):
     assert len(e.app.documents.read_locator("owner", big, None, 2000)["text"]) > 1500
 
 
-def test_scan_with_header_line_goes_through_ocr_and_old_scans_are_retried(e, monkeypatch):
+def test_scan_with_header_line_goes_through_ocr_and_old_scans_are_retried(e, monkeypatch, read_here):
     import pymupdf
     from PIL import Image
     from stan.documents import ocr

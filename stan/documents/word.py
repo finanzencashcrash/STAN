@@ -29,6 +29,13 @@ def plain(node) -> str:
     return " ".join("".join(t.text or "" for t in p.iter(f"{W}t")).strip() for p in node.iter(f"{W}p")).strip()
 
 
+def _span(cell) -> int:
+    """Über so viele Spalten geht eine verbundene Zelle."""
+    n = cell.find(f"{W}tcPr/{W}gridSpan")
+    n = n.get(f"{W}val", "") if n is not None else ""
+    return min(int(n), 60) if n.isdecimal() and int(n) else 1
+
+
 class _Word:
     def __init__(self, z):
         self.z, self.names = z, set(z.namelist())
@@ -111,7 +118,7 @@ class _Word:
 
     def table(self, el) -> None:
         no = len(self.p.tables) + 1
-        rows = [["\n".join(x for x in (self.para(q) for q in tc.iter(f"{W}p")) if x) for tc in tr.findall(f"{W}tc")] for tr in el.iter(f"{W}tr")]
+        rows = [[c for tc in tr.findall(f"{W}tc") for c in ("\n".join(x for x in (self.para(q) for q in tc.iter(f"{W}p")) if x), *[""] * (_span(tc) - 1))] for tr in el.iter(f"{W}tr")]
         if len(rows) > 1:
             self.p.tables.append(Table(f"Tabelle {no}", rows[0], rows[1:], f"table:{no}"))
         for r in rows[:MAX_ROWS]:  # Inhalt auch als Text: Lebensläufe und Briefe sind oft mit Tabellen gesetzt

@@ -147,7 +147,8 @@ Wer sonst mit STAN sprechen darf:
 - Alle anderen werden ignoriert und protokolliert.
 
 Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder) werden wie Uploads
-verarbeitet, auch ältere Formate (.doc, .xls, .odt, .rtf …) über das vorhandene LibreOffice. Standort, Kontaktkarte und Umfrage kommen als Text an.
+verarbeitet, auch ältere Formate (.doc, .xls, .odt, .rtf …) über das vorhandene LibreOffice. Gelesen wird in einem eigenen Prozess: Hängt oder stürzt eine beschädigte Datei
+das Leseprogramm ab, meldet STAN sie nach spätestens vier Minuten als nicht lesbar und läuft selbst weiter. Standort, Kontaktkarte und Umfrage kommen als Text an.
 
 Komfort im Chat:
 
@@ -473,7 +474,7 @@ Die Tabelle zeigt pro Fall kalt (neues Gespräch) und warm (Folgefrage): Zeit, M
 Cache-Anteil, Einlese- und Schreibtempo. Richtwerte: Einlesen 100–250 t/s, Schreiben 20–35 t/s,
 warm über 80 % Cache. Sprachnachrichten schneller: `voice.whisper_model: base`.
 
-Zum Vergleichen von Fassungen gibt es Messungen, die kein Modell brauchen. Welche das sind und was sie ergeben haben, steht oben in jeder Datei unter `bench/`.
+Zum Vergleichen von Fassungen gibt es Messungen, die kein Modell brauchen. Welche das sind und was sie ergeben haben, steht in [MESSEN.md](MESSEN.md).
 
 ## Skills: eigene Abläufe
 

@@ -219,7 +219,7 @@ def test_search_rebuild_is_reproducible(app):
     assert app.search().search("Apfelkuchen")[0].chunk_id == before
 
 
-def test_scanned_page_goes_through_ocr_not_the_model(app, monkeypatch):
+def test_scanned_page_goes_through_ocr_not_the_model(app, monkeypatch, read_here):
     import pymupdf
     from stan.documents import ocr
     d = pymupdf.open()

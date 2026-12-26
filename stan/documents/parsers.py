@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import ocr, office
+from . import apart, ocr, office
 
 log = logging.getLogger("stan.documents")
 MAX_PDF_PAGES = 2000
@@ -51,6 +51,10 @@ class Table:
     header_row: int = 1
     formulas: dict[str, str] = field(default_factory=dict)  # Zelle -> Formel
     lines: list[int] = field(default_factory=list)  # in welcher Zeile der Datei jede Datenzeile steht (leere dazwischen zählen dort mit)
+
+    def __post_init__(self):
+        wide = max(map(len, self.rows), default=0)  # Zeilen mit mehr Zellen als Überschriften gibt es in echten Dateien
+        self.columns = [*self.columns, *(f"spalte_{j}" for j in range(len(self.columns) + 1, wide + 1))]
 
 
 @dataclass
@@ -219,6 +223,7 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
     p = Parsed("pdf", "pymupdf", pymupdf.VersionBind)
     without, spent = 0, 0.0
     for i, page in enumerate(doc, start=1):
+        apart.alive()
         text, heading = page.get_text("text").strip(), ""
         if len(text) < 20 or _is_scan(page, text):
             seen = _ocr_page(page) or ""
@@ -239,6 +244,12 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
     elif without:
         p.warnings.append(f"{without} Seite(n) ohne Textlayer")
     return p
+
+
+def pdf_contents(data: bytes) -> list[tuple[int, str, int]]:
+    """Inhaltsverzeichnis: (Ebene, Überschrift, Seite)."""
+    import pymupdf
+    return [(level, " ".join(t.split())[:120], page) for level, t, page in pymupdf.open(stream=data, filetype="pdf").get_toc() if page > 0 and t.strip()]
 
 
 def _page_tables(page, no: int, quick: bool = False) -> list[Table]:
@@ -560,7 +571,16 @@ def _otherwise(data: bytes, ext: str) -> Parsed | None:
 
 
 def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
+    """Text und Tabellen einer Datei. ParseError mit einem verständlichen Grund, wenn es nicht geht. Alles außer schlichtem Text liest ein eigener Prozess, siehe apart.py."""
     kind = kind or sniff_kind(data, filename)
+    try:
+        return read_here(data, filename, kind) if kind in ("text", "html", "csv", "calendar", "contacts") else apart.run(read_here, data, filename, kind)
+    except apart.GaveUp as exc:
+        raise ParseError(str(exc)) from exc
+
+
+def read_here(data: bytes, filename: str, kind: str) -> Parsed:
+    apart.alive()
     if kind in ("office", "ole") and office.encrypted(data):
         raise ParseError("Die Datei ist mit einem Passwort geschützt")
     if kind == "office":
