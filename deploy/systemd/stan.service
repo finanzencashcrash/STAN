@@ -10,6 +10,8 @@ WorkingDirectory=%h
 ExecStart=%h/.local/share/stan/venv/bin/stan serve
 Restart=always
 RestartSec=5
+# Wird der Speicher knapp, trifft es zuerst den Prozess, der fremde Dateien liest. STAN selbst läuft dann weiter
+OOMPolicy=continue
 UMask=0077
 
 [Install]
