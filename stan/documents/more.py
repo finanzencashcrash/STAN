@@ -7,7 +7,6 @@ import gzip
 import io
 import posixpath
 import re
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -18,6 +17,7 @@ from email import policy
 from pathlib import Path
 from urllib.parse import unquote
 
+from .. import procs
 from . import store
 from .outlook import parse_msg, parse_onenote
 from .parsers import MAX_ZIP_EXPANSION, Parsed, ParseError, Segment, _safe_zip, parse, parse_html, sniff_kind
@@ -233,13 +233,13 @@ def _unpacked(data: bytes, filename: str) -> list[tuple[str, bytes]]:
         Path(d, "unpack.py").write_bytes(Path(__file__).with_name("unpack.py").read_bytes())
         try:
             # das ursprüngliche Python: Das aus der eigenen Umgebung liegt im Benutzerordner, und der ist im abgeschirmten Prozess leer
-            r = subprocess.run([*office.boxed(d, sys.base_prefix), getattr(sys, "_base_executable", "") or sys.executable, "-I", f"{d}/unpack.py", f"{d}/datei", Path(filename).stem or "inhalt", str(MAX_ZIP_EXPANSION), str(MAX_MEMBERS)],
-                               capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
-        except subprocess.TimeoutExpired:
+            code, out, why = procs.run([*office.boxed(d, sys.base_prefix), getattr(sys, "_base_executable", "") or sys.executable, "-I", f"{d}/unpack.py", f"{d}/datei", Path(filename).stem or "inhalt", str(MAX_ZIP_EXPANSION), str(MAX_MEMBERS)],
+                                       120)
+        except TimeoutError:
             raise ParseError("Das Auspacken dauert zu lange") from None
-    if r.returncode:
-        raise ParseError(UNPACK.get(r.stderr.decode("utf-8", "replace").strip(), "Das Archiv ist beschädigt oder in einem unbekannten Format"))
-    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+    if code:
+        raise ParseError(UNPACK.get(why.decode("utf-8", "replace").strip(), "Das Archiv ist beschädigt oder in einem unbekannten Format"))
+    with tarfile.open(fileobj=io.BytesIO(out)) as t:
         return [(i.name, t.extractfile(i).read()) for i in t]
 
 

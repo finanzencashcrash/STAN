@@ -22,6 +22,7 @@ from collections import Counter
 
 import jsonschema
 
+from ..procs import finish
 from ..schemas import fits
 from ..util import addresses, clip
 
@@ -179,9 +180,7 @@ class Run:
                 else:
                     self._say(p, self._answer(m))
         finally:
-            if p.poll() is None:
-                p.kill()
-            p.wait()
+            finish(p)
             p.errors.close()
 
     @staticmethod

@@ -20,6 +20,8 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from .. import procs
+
 log = logging.getLogger("stan.browser")
 
 NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser")
@@ -93,14 +95,9 @@ def render(url: str, addresses: Callable[[str], list[str]], *, binary: str | Non
                f"--user-data-dir={profile}", f"--proxy-server=http://127.0.0.1:{srv.server_address[1]}", "--proxy-bypass-list=<-loopback>",
                "--blink-settings=imagesEnabled=false", "--virtual-time-budget=10000", *extra, "--dump-dom", url]
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
-            try:
-                out, _ = proc.communicate(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                import signal
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
-                return None
+            out = procs.run(cmd, timeout_s, stderr=subprocess.DEVNULL)[1]
+        except TimeoutError:
+            return None
         except OSError as exc:
             log.info("Browser startet nicht: %s", exc)
             return None

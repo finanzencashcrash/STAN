@@ -224,6 +224,12 @@ def test_every_finished_text_can_be_made_now(e, was):
 
 
 # ---------------- Dienste, Backup, Suche ----------------
+def test_status_works_without_git(e, tmp_path, monkeypatch):
+    from stan.services import update
+    monkeypatch.setattr(update, "repo", lambda: tmp_path)
+    assert me(ctx(e), "status")["fassung"] == "unbekannt"
+
+
 def test_status_tells_everything(e):
     s = me(ctx(e), "status")
     assert "stan.yaml" in s["einstellungen"] and "letzte_antworten" in s and s["überblick"]

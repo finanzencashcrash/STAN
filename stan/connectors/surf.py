@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -24,6 +23,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .. import procs
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from . import browser
 from .extensions import ExtensionError, Lost, node_path, unpack
@@ -172,9 +172,12 @@ class Surf:
         path = node_path()
         if not (npm := shutil.which("npm", path=path)):
             raise ExtensionError("Zum Bedienen von Webseiten fehlt Node.js (Version 20 oder neuer). Lesen geht mit web_open.")
-        r = subprocess.run([npm, *args], cwd=self.base, env={**{k: v for k, v in os.environ.items() if not k.startswith("STAN_")}, "PATH": path}, capture_output=True, text=True, timeout=timeout)
-        if r.returncode:
-            raise ExtensionError(f"Browser-Steuerung ließ sich nicht einrichten: {(r.stderr or r.stdout).strip()[-300:]}")
+        try:
+            code, out, err = procs.run([npm, *args], timeout, cwd=self.base, env={**{k: v for k, v in os.environ.items() if not k.startswith("STAN_")}, "PATH": path})
+        except TimeoutError as exc:
+            raise ExtensionError(f"Browser-Steuerung ließ sich nicht einrichten: {exc}") from exc
+        if code:
+            raise ExtensionError(f"Browser-Steuerung ließ sich nicht einrichten: {(err or out).decode('utf-8', 'replace').strip()[-300:]}")
 
     def program(self) -> tuple[str, str]:
         """(Steuerprogramm, Browser). Beim ersten Mal wird beides eingerichtet, ohne Rechte am System."""

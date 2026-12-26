@@ -116,6 +116,7 @@ def words(q: str) -> list[str]:
 
 LOOK_AT = 60            # so viele Stellen je Weg werden genau angesehen
 NOWHERE = 0.5           # ein Wort der Frage, das in keiner Unterlage steht, sagt wenig darüber, welche Stelle passt
+EVERYWHERE = 500        # steht ein Wort so oft und in jeder vierten Stelle, unterscheidet es nichts: Dann lohnt die Suche mitten in anderen Wörtern nicht
 INSIDE, PIECE = 0.6, 0.5  # was ein Treffer mitten im Wort und ein Teil eines zusammengesetzten Worts gegenüber dem Wort selbst zählt
 
 
@@ -126,6 +127,7 @@ class Term:
     fts: str = ""
     inside: bool = False    # zählt auch mitten im Wort
     pieces: list[str] = field(default_factory=list)
+    common: bool = False    # steht fast überall
     literal: bool = False
     seen: float = 1         # in so vielen Stellen kommt es vor
 
@@ -293,7 +295,7 @@ class SearchService:
         real = [[x for x in part if any(x + end in known for end in ("", "e", "en", "n", "er", "s"))] for part in (heads, tails)]
         return [part[0] for part in real if part]
 
-    def _terms(self, query: str) -> list[Term]:
+    def _terms(self, query: str, total: int) -> list[Term]:
         out = []
         for w in words(query)[:24]:
             flexible = len(w) >= 4 and not w.isdigit()
@@ -302,8 +304,8 @@ class SearchService:
             with self.conn.lock:
                 n = self._count("chunks_fts", t.fts)
                 if flexible and len(s) >= 4:
-                    t.inside = True
-                    if self._inside:
+                    t.inside, t.common = True, n > max(EVERYWHERE, total / 4)
+                    if self._inside and not t.common:
                         n += INSIDE * max(0, self._count("chunks_tri", inside_query(s)) - n)
                     t.pieces = self._pieces(s)
             t.seen = n
@@ -321,7 +323,7 @@ class SearchService:
         begin = [t.fts for t in terms if t.fts] + [f'"{p}"*' for t in terms for p in t.pieces]
         if begin:
             add(f"SELECT c.rowid FROM chunks_fts c WHERE chunks_fts MATCH ? AND {where} ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT {LOOK_AT}", [" OR ".join(begin)])
-        inside = [t.stem for t in terms if t.inside][:8]
+        inside = [t.stem for t in terms if t.inside and not t.common][:8]
         if inside and self._inside:
             add(f"SELECT c.i FROM (SELECT i, i AS rowid, COUNT(*) AS n FROM ({' UNION ALL '.join(['SELECT rowid AS i FROM chunks_tri WHERE chunks_tri MATCH ?'] * len(inside))}) GROUP BY i) c "
                 f"WHERE {where} ORDER BY c.n DESC, c.i LIMIT {LOOK_AT // 2}", [inside_query(p) for p in inside])
@@ -355,11 +357,10 @@ class SearchService:
             filt.append(f"c.rowid IN (SELECT rowid FROM chunks WHERE source_type IN ({','.join('?' * len(source_types))}))")
             params += source_types
         where = " AND ".join(filt)
-        terms = self._terms(query)
         with self.conn.lock:
-            found = self._candidates(terms, where, params)
-            rows = self._rows(found)
             total = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            terms = self._terms(query, total)
+            rows = self._rows(self._candidates(terms, where, params))
         rows_by_id: dict[str, sqlite3.Row] = {r["chunk_id"]: r for r in rows}
         rated = ranking(terms, {r["chunk_id"]: (r["title"], r["text"]) for r in rows}, total)
         ranked = {cid: points for cid, (points, _, _) in rated.items()}

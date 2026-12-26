@@ -35,8 +35,11 @@ def _git(root: Path, *args: str, timeout: int = 60) -> str:
 
 
 def stand() -> str:
-    root = repo()
-    return _git(root, "log", "-1", "--format=%h") if root else "unbekannt"
+    """Kennung der laufenden Fassung. Ohne git ist sie unbekannt, mehr nicht."""
+    try:
+        return _git(repo(), "log", "-1", "--format=%h") if repo() else "unbekannt"
+    except UpdateError:
+        return "unbekannt"
 
 
 def _root() -> Path:

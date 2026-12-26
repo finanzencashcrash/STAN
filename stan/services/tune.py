@@ -21,6 +21,8 @@ from pathlib import Path
 
 import httpx
 
+from ..procs import finish
+
 UNIT = "stan-llm"
 GAIN = 1.03  # darunter ist es Messrauschen
 # Eine übliche Nachricht an STAN: so viel ist neu zu lesen und zu schreiben, und so viel vom Geschriebenen stand vorher schon da (Kennungen, Zitate, Felder)
@@ -158,8 +160,7 @@ class Server:
             try:
                 self.p.wait(20)
             except subprocess.TimeoutExpired:
-                self.p.kill()
-                self.p.wait()
+                finish(self.p)
 
     def ask(self, prompt: str, n: int) -> dict:
         r = self.http.post("/completion", json={"prompt": prompt, "n_predict": n, "temperature": 0, "ignore_eos": True, "cache_prompt": False})

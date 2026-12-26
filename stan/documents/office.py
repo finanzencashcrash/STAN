@@ -8,12 +8,13 @@ from __future__ import annotations
 import io
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
 import zipfile
 from pathlib import Path
+
+from .. import procs
 
 TARGET = {ext: to for to, group in {
     "docx": ".doc .dot .odt .ott .fodt .sxw .rtf .wps .wpd .wp .wri .hwp .abw .pages",
@@ -93,13 +94,7 @@ def convert(data: bytes, ext: str, to: str | None = None, timeout_s: int = 180) 
         Path(d, "datei" + ext).write_bytes(data)
         cmd = [exe, f"-env:UserInstallation=file://{d}/profil", "--headless", "--norestore", "--convert-to", to, "--outdir", f"{d}/aus", f"{d}/datei{ext}"]
         cmd = cmd if snap else [*boxed(d), *cmd]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "HOME": d})
-        try:
-            _, err = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            raise OSError("LibreOffice antwortet nicht") from None
+        _, _, err = procs.run(cmd, timeout_s, stdout=subprocess.DEVNULL, env={**os.environ, "HOME": d})
         out = Path(d, "aus", f"datei.{to}")
         if not out.exists():
             raise OSError(f"LibreOffice konnte die Datei nicht umwandeln {err.decode('utf-8', 'replace')[-200:]}".strip())

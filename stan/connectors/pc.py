@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -29,6 +28,7 @@ from pathlib import Path
 from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, LEVEL
+from ..procs import finish
 from ..util import iso, sha256_bytes
 
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
@@ -135,10 +135,7 @@ class PC:
                 break
             time.sleep(0.05)
         if note or not change or area:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            finish(p)
         code = p.wait()
         reader.join(1 if change else 5)  # ein im Hintergrund gestartetes Programm darf weiterlaufen und hält die Ausgabe offen
         out = b"".join(got)[:MAX_OUTPUT].decode("utf-8", "replace").strip()
