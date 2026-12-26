@@ -89,8 +89,8 @@ class Applications:
         text = f"{info['from']} {info.get('to', '')} {info['subject']} {info.get('body', '')[:6000]}".lower()
         return bool(re.search(r"bewerb|applica|praktik|vorstellungsgespr|interview", text)) or any(len(f) > 2 and f in " ".join(re.findall(r"\w+", text)) for f in (_plain(a["firma"]) for a in self.list()))
 
-    def from_mail(self, info: dict, sent: bool = False) -> str:
-        """Stand aus einer Mail übernehmen. Ergebnis: Satz für den Owner oder leer."""
+    def from_mail(self, info: dict, sent: bool = False, talk: list[dict] | None = None) -> str:
+        """Stand aus einer Mail übernehmen. Ergebnis: Satz für den Owner oder leer. talk: Gespräch, in dem das Modell diese Mail schon gelesen hat."""
         from .checks import _words, literal
         if not self.concerns(info):
             return ""
@@ -100,9 +100,10 @@ class Applications:
                  "stand": {"enum": STATES[1:]}, "beleg": {"type": "string", "maxLength": 300}}
         listing = "\n".join(f"{a['id']}: {a['firma']}, {a['stelle'] or 'Stelle unbekannt'} ({a['stand']})" for a in have) or "(leer)"
         text = f"{info['subject']}\n{info['body']}"
-        d = self.app.llm.json([{"role": "system", "content": SYSTEM.format(owner=self.app.cfg.owner_name, kind="sent" if sent else "received")},
-                               {"role": "user", "content": f"<liste>\n{listing}\n</liste>\n<mail>\nVon: {info['from']}\nAn: {info['to']}\nBetreff: {info['subject']}\n\n{clip(info['body'], 7000)}\n</mail>"}],
-                              {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}, max_tokens=400, priority="background", wait_s=300)
+        rules, listed = SYSTEM.format(owner=self.app.cfg.owner_name, kind="sent" if sent else "received"), f"<liste>\n{listing}\n</liste>"
+        ask = [*talk, {"role": "user", "content": f"Now about the same mail, not your reply. {rules}\n\n{listed}"}] if talk else [{"role": "system", "content": rules}, {
+            "role": "user", "content": f"{listed}\n<mail>\nVon: {info['from']}\nAn: {info['to']}\nBetreff: {info['subject']}\n\n{clip(info['body'], 7000)}\n</mail>"}]
+        d = self.app.llm.json(ask, {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}, max_tokens=400, priority="background", wait_s=300)
         if d["art"] == "keine" or not literal(d["beleg"], _words(text)):
             return ""
         if sent and d["stand"] not in ("beworben", "antwort"):

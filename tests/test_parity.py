@@ -163,14 +163,6 @@ def test_a_step_can_be_changed_to_a_fixed_value_and_a_document(e):
     assert not res["error"] and res["files"][0][0].endswith(".docx")
 
 
-def test_existing_application_workflow_gets_a_file_name_per_job(e):
-    from stan.services import application as A
-    sk = A.build(e.app, A.find_documents(e.app))
-    sk["steps"][5]["bind"] = dict(A.OLD_PDF_BIND)
-    e.app.skills.save(sk)
-    assert A.upgrade(e.app) and e.app.skills.get("bewerbung")["steps"][5]["bind"] == A.PDF_BIND and A.upgrade(e.app) is False
-
-
 # ---------------- Gestaltung ----------------
 def test_look_of_a_pdf_is_measured_and_applied(e):
     did = ingest(e.app, "Muster.pdf", make("pdf", LETTER, CSS))

@@ -144,6 +144,7 @@ def test_posting_triggers_skill_and_runs_to_mail_draft(gapp, docs):
     def chat_step(n, out):
         def f(msgs):
             seen[n] = msgs[-1]["content"]
+            seen["alles"] = "\n".join(m["content"] for m in msgs)
             return out
         return f
 
@@ -154,10 +155,10 @@ def test_posting_triggers_skill_and_runs_to_mail_draft(gapp, docs):
     app.llm.steps = [lambda msgs: {"to": "jobs@muster.de", "subject": "Bewerbung Werkstudent Projektmanagement"}]
     task = app.ledger.acquire("t", kinds=["skill_run"])
     Worker(app).run_task(*task)
-    # jeder Schritt sieht nur seine Daten
-    assert "Muster GmbH" in seen[1] and "Bewerbungsworkflow" in seen[1] and "Lebenslauf" not in seen[1]
-    assert "Werkstudent Controlling" in seen[2]
-    assert "Humanizer" in seen[3] and "Lebenslauf" not in seen[3]
+    # jeder Schritt nennt seine Daten, jedes Dokument steht genau einmal im Gespräch
+    assert "Muster GmbH" in seen[1] and f"Daten für diesen Schritt: Eingabe des Nutzers, {docs['wf']}\n" in seen[1]
+    assert f"schritt1, {docs['cv']}, {docs['wf']}" in seen[2] and f"schritt2, {docs['hum']}" in seen[3] and "Muster GmbH" not in seen[3]
+    assert all(seen["alles"].count(f'<daten name="{d}">') == 1 for d in docs.values())
     # Werkzeugschritt: body fest aus Schritt 3, das Modell füllt nur Empfänger/Betreff
     tool_schema = [c for c in app.llm.calls if c[0] == "json"][0][2]
     assert "body" not in tool_schema["properties"]

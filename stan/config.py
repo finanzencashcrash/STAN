@@ -219,7 +219,7 @@ class ResearchConfig:
 
 @dataclass
 class SkillsConfig:
-    """Selbst gebaute Abläufe (Skills): mehrstufig, im Hintergrund, jeder Schritt mit eigenem, kleinem Kontext."""
+    """Selbst gebaute Abläufe (Skills): mehrstufig, im Hintergrund, alles wird nur einmal gelesen."""
     enabled: bool = True
     max_steps: int = 20               # Schritte pro Skill (mindestens 20)
     doc_chars: int = 24000            # je Dokument (Lebenslauf, Vorlagen) im Schritt-Kontext

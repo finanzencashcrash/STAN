@@ -1487,20 +1487,22 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("skill_delete", "Skill löschen (alte Fassung bleibt im Archiv).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": _have(_skill_names(c))}}, t_skill_delete, owner_only=True),
-    Tool("skill_save", "Festen Hintergrund-Ablauf anlegen oder ersetzen (immer gleiche Schrittkette auf eine Eingabe). Schritte: instruction + optional EIN tool; "
-                       "uses = Daten des Schritts (eingabe, schrittN, Dokument-IDs); bind = Werkzeug-Argument fest aus "
-                       "eingabe/schrittN (z. B. body=schritt3, attachments=schritt6,D3). show=true: Ergebnis dem Owner zeigen. Lange Vorlagen NICHT "
-                       "abschreiben, sondern als Dokument in documents + uses.",
+    Tool("skill_save", "Festen Hintergrund-Ablauf anlegen oder ersetzen. Schritte: instruction + optional EIN tool; "
+                       "uses = Daten des Schritts (eingabe, schrittN, Dokument-IDs); bind = Argument fest daraus "
+                       "(body=schritt3, attachments=schritt6,D3). Schnell: fields {name: was} (dann "
+                       "schritt1.name), revise=schrittN nur Änderungen, text fest mit {schritt1.name}. show=true: dem Owner zeigen. Lange Vorlagen "
+                       "als Dokument in documents + uses.",
          _skill_def_schema, t_skill_save, owner_only=True, arg_tokens=2600),
-    Tool("skill_edit_step", "Einen Schritt eines Ablaufs ändern, einfügen oder löschen; vorher skill_show. uses/bind wie bei skill_save, "
-         "bind auch fest (format \"=pdf\") oder auf ein Dokument (vorlage \"D9\"). Nicht Genanntes bleibt.",
+    Tool("skill_edit_step", "Schritt eines Ablaufs ändern, einfügen, löschen; vorher skill_show. Felder wie skill_save, "
+         "bind auch fest (format \"=pdf\") oder Dokument (vorlage \"D9\"). Nicht Genanntes bleibt.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name", "step"], "properties": {
              "name": _have(_skill_names(c)), "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS},
              "action": {"enum": ["replace", "insert", "delete"]}, "title": {"type": "string", "maxLength": 80},
              "instruction": {"type": "string", "maxLength": 2500},
              "tool": _have(SKILL_TOOLS + [""]),
              "uses": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": REF_RE}},
-             "show": {"type": "boolean"}, "bind": {"type": "object", "additionalProperties": {"type": "string", "pattern": BIND_RE}}}},
+             "show": {"type": "boolean"}, "bind": {"type": "object", "additionalProperties": {"type": "string", "pattern": BIND_RE}},
+             "fields": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 300}}, "revise": {"type": "string", "maxLength": 9}, "text": {"type": "string", "maxLength": 6000}}},
          t_skill_edit_step, owner_only=True, arg_tokens=1200),
     Tool("skill_run", "Ablauf im Hintergrund ausführen, wenn der Owner genau dessen Ergebnis will (nicht bei Fragen dazu). input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
          "documents = mitgeschickte Dateien.",

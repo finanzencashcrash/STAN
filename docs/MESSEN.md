@@ -10,6 +10,8 @@ gerechnet (Qwen4 35B-A3B Q4: 128 Token/s lesen, 14,2 schreiben, `bench/sim.py`).
 | | einmal 300 Mails zusammenrechnen | 2.708 s | 18,2 s | 149 |
 | | PDF mit Text lesen (24 Seiten) | 3,6 s | 0,06 s | 59 |
 | | 300 Mails einzeln beurteilen | 2.707 s | 562 s | 4,8 |
+| | eine Bewerbung (die erste / jede weitere hintereinander) | 167 s / 166 s | 104 s / 84 s | 1,6 / 2,0 |
+| | Mail einordnen, beantworten, Bewerbungsliste nachtragen | 37 s | 26 s | 1,5 |
 | | Suche in 10.000 Textstellen | 43,8 ms | 24,7 ms | 1,8 |
 | | ein Tag mit 28 normalen Nachrichten | 274 s | 257 s | 1,07 |
 | **effizienter** | Token für die tägliche Auswertung | 142.075 | 0 | entfällt ganz |
@@ -33,6 +35,9 @@ gerechnet (Qwen4 35B-A3B Q4: 128 Token/s lesen, 14,2 schreiben, `bench/sim.py`).
 
 - **Normale Nachrichten** sind kaum schneller. Fast die ganze Zeit schreibt das Modell, und das kann der Prozessor nicht schneller. Der große Sprung kommt nur dort, wo ein
   kleines Programm die Arbeit macht, die sonst das Modell Mail für Mail erledigt.
+- **Bewerbungen** schreibt das Modell selbst, deshalb ist dort kein großer Sprung möglich: Allein der Brieftext dauert gut 35 Sekunden. Weggefallen ist, was doppelt war: Lebenslauf und
+  Anzeige mehrfach lesen, den Brief zweimal schreiben, Briefkopf und Begleitmail schreiben. Gerechnet ist mit vier Änderungen beim Prüfen und einem kurzen Lebenslauf.
+  Ob die Briefe so gut sind wie vorher, ist nicht gemessen, das zeigt nur das Modell selbst.
 - **Die 111.461 Funktionen** stehen in öffentlichen Beschreibungen, zum Teil von 2023. Geprüft ist, dass STAN sie versteht und die Anfrage richtig aufbaut, nicht dass jeder Dienst
   heute noch antwortet. Ohne Anmeldung nutzbar sind 523 Dienste, für die übrigen braucht es einen Schlüssel.
 - **Büroaufgaben:** Geprüft wird, ob STAN die Handlungen ausführen kann und danach alles richtig dasteht. Ob das Modell den richtigen Weg wählt, misst das nicht. Die Lücken wurden mit
@@ -45,7 +50,7 @@ gerechnet (Qwen4 35B-A3B Q4: 128 Token/s lesen, 14,2 schreiben, `bench/sim.py`).
 
 | Ziel | Befehl |
 |---|---|
-| schneller, effizienter | `python bench/tempo.py`, `python bench/menge.py --mails 300`, `python bench/programm.py` |
+| schneller, effizienter | `python bench/tempo.py`, `python bench/menge.py --mails 300`, `python bench/programm.py`, `python bench/bewerbung.py` |
 | umfangreicher | `python bench/umfang.py --apis ORDNER`, `python bench/formate.py --dateien ORDNER` |
 | fehlerfreier | `python bench/beschuss.py --sekunden 600` |
 | funktionaler, hilfreicher | `python bench/buero.py --daten ORDNER` |

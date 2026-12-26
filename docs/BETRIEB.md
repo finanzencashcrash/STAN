@@ -487,6 +487,10 @@ bis zum Mailentwurf“. Ein Skill ist kein Programmcode. Er ist eine geprüfte K
   Liegt eine neue Version des Lebenslaufs vor, nimmt STAN automatisch die aktuelle.
 - **bind:** ein Werkzeug-Argument kommt unverändert aus einem Schritt, z. B. `body = schritt3`. Der Mailtext ist dann
   genau der überarbeitete Text, und das Modell füllt nur Empfänger und Betreff. Anhänge: `attachments = schritt6,D3`.
+  Stehen alle Argumente in bind, braucht der Schritt keine Anweisung und kein Modell.
+- **fields:** mehrere benannte Angaben in einem Schritt holen (`mail: Adresse, sonst leer`). Später einzeln nutzbar als `schritt1.mail`.
+- **revise:** einen früheren Text prüfen (`revise = schritt2`). STAN schreibt nur die Änderungen, der Rest bleibt Buchstabe für Buchstabe stehen.
+- **text:** fester Text mit Platzhaltern wie `{schritt1.anrede}`, `{schritt3}`, `{heute}`. Den setzt das Programm ein, ohne Modell. Zeilen ohne Angabe fallen weg.
 
 Passt die Eingabe nicht zum Ablauf (Bewerbung ohne Stellenanzeige), bricht er ab und sagt, was fehlt, bevor ein Entwurf oder Dokument entsteht. Nimmt STAN eine frühere Nachricht als Eingabe,
 sagt er, welche.
@@ -499,8 +503,8 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
 ```
 
 - Danach genügt eine Nachricht mit „Stellenanzeige: …“ (Text, Link oder PDF), oder `/skill bewerbung …`.
-  Der Ablauf läuft im Hintergrund. Jeder Schritt bekommt nur seine Daten, so passt auch ein langer Ablauf
-  in den 16k-Slot. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
+  Der Ablauf läuft im Hintergrund als ein Gespräch: Jedes Dokument wird nur einmal gelesen, bei mehreren Läufen
+  hintereinander auch über den Lauf hinaus. Wird es zu lang, beginnt es neu mit den Daten des Schritts. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
 - „optimiere/ergänze die fehlenden Schritte“, „nimm den Humanizer auch in Schritt 2“: STAN ändert den Skill direkt.
   Jede Fassung wird unter `ROOT/skills/.history/` gesichert. „Nimm wieder die alte Fassung“ holt sie zurück, auch von gelöschten Skills.
 - Ändern heißt nicht neu schreiben: Name, Titel, Zweck, Dokumente und einzelne Textstellen ändert STAN direkt (`skill_edit`), auch in langen Anleitungen.
@@ -520,9 +524,10 @@ eine Aufgabe dazu passt. Er führt nichts aus dem Repository aus: Eine Anleitung
 hilft ihm nur teilweise. Eigene Vorgehensweisen: „Merk dir als Skill, wie ich meine Wochenberichte haben will: …“.
 Löschen: „Lösch den Skill NAME“ (Kopie bleibt in `.history`).
 
-**Bewerbung:** Der fertige Ablauf wertet die Anzeige aus, gleicht mit dem Lebenslauf ab, schreibt das Anschreiben als
-PDF und legt einen Gmail-Entwurf mit Anschreiben und Lebenslauf im Anhang an. Ältere Fassungen ergänzt STAN beim
-Start selbst; eigene Änderungen an den ersten fünf Schritten bleiben. Ist nur ein Link da und die Seite gesperrt, bricht er
+**Bewerbung:** Der fertige Ablauf wertet die Anzeige aus und gleicht sie mit dem Lebenslauf ab, schreibt den Brieftext, prüft ihn Satz für Satz
+gegen Lebenslauf, Bewerbungsregeln und Humanizer und nennt dabei nur die Änderungen. Briefkopf, Datum, Betreff, Gruß und Begleitmail setzt das
+Programm ein. Heraus kommen das Anschreiben als PDF und ein Gmail-Entwurf mit Anschreiben und Lebenslauf im Anhang. Ältere Fassungen erneuert STAN beim
+Start selbst; hast du Schritte selbst geändert, bleiben sie. Die vorige Fassung liegt in `.history`. Ist nur ein Link da und die Seite gesperrt, bricht er
 ab und bittet um Text oder PDF, statt etwas zu erfinden.
 
 **GitHub als Vorbild:** „Such auf GitHub nach Umsetzungen für Anschreiben-Generatoren und bau das als Skill nach“.

@@ -604,7 +604,7 @@ def test_mail_draft_reads_attachment_and_never_contains_notes(gapp):
     gapp.channels.notify_owner = lambda *a, **k: True
     res = triage(gapp, "M1")
     assert "entwurf" not in res and not g.drafts
-    assert "<anhang name=\"anhang.pdf\">" in gapp.llm.calls[-1][1][-1]["content"]
+    assert "<anhang name=\"anhang.pdf\">" in gapp.llm.calls[-1][1][1]["content"] and sum("<mail>" in m["content"] for m in gapp.llm.calls[-1][1]) == 1  # einmal gelesen, Antwort im selben Gespräch
 
 
 def test_busy_model_never_blocks_and_old_blocks_are_revived(app):

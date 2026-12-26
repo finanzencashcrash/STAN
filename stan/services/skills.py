@@ -6,9 +6,10 @@ Ein Ablauf ist eine geprüfte Kette aus vorhandenen Bausteinen:
   Schritt = Anweisung + (optional) genau ein Werkzeug + ausgewählte Eingaben (Nutzereingabe, frühere Schritte,
   Dokumente wie Lebenslauf oder Vorlagen).
 
-Ausführung im Hintergrund (Ledger-Task „skill_run“). Jeder Schritt bekommt einen eigenen, kleinen Kontext mit nur
-den Daten, die er nennt – so passen auch lange Abläufe (Anzeige lesen → Anschreiben → Humanizer → Mailentwurf)
-in 16k-Slots. Werkzeuge laufen wie im Chat über den Executor: Audit, STOP und Freigaben (Senden nur mit ok CODE)
+  Drei Arten Textschritt sparen dem Modell Arbeit: „fields“ holt mehrere benannte Angaben auf einmal, „revise“ nennt nur die Änderungen
+  an einem früheren Text, „text“ setzt das Programm aus Vorhandenem zusammen, ganz ohne Modell.
+
+Ausführung im Hintergrund (Ledger-Task „skill_run“), siehe flow.py. Werkzeuge laufen wie im Chat über den Executor: Audit, STOP und Freigaben (Senden nur mit ok CODE)
 gelten unverändert. Jede Änderung am Skill wird versioniert (skills/.history), nichts geht verloren.
 """
 
@@ -48,18 +49,25 @@ NOT_A_STEP = {
     **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter")}
 REF_RE = r"^(eingabe|schritt[1-9]\d?|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“
-BIND_RE = r"^((eingabe|schritt[1-9]\d?|D\d{1,6})(,(schritt[1-9]\d?|D\d{1,6})){0,5}|=.{1,80})$"
+BIND_RE = r"^((eingabe|schritt[1-9]\d?(\.[a-z][a-z0-9_]{0,29})?|D\d{1,6})(,(schritt[1-9]\d?|D\d{1,6})){0,5}|=.{1,80})$"
+# Platzhalter in einem festen Text
+SLOT_RE = re.compile(r"\{(eingabe|heute|schritt([1-9]\d?)(?:\.([a-z][a-z0-9_]{0,29}))?)\}")
 MAX_STEPS = 20
+
+
 class SkillError(Exception):
     pass
 
 
 def step_schema(doc_ids: list[str] | None = None) -> dict:
-    return {"type": "object", "additionalProperties": False, "required": ["title", "instruction"], "properties": {
+    return {"type": "object", "additionalProperties": False, "required": ["title"], "properties": {
         "title": {"type": "string", "minLength": 2, "maxLength": 80},
         "instruction": {"type": "string", "minLength": 5, "maxLength": 2500},
         "tool": {"enum": SKILL_TOOLS, "vorhanden": True},
         "uses": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": REF_RE}},
+        "fields": {"type": "object", "minProperties": 1, "maxProperties": 15, "additionalProperties": {"type": "string", "maxLength": 300}},
+        "revise": {"type": "string", "pattern": r"^schritt[1-9]\d?$"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 6000},
         # Ergebnis dieses Schritts gehört in die Meldung an den Owner (sonst der letzte Textschritt)
         "show": {"type": "boolean"},
         "bind": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "pattern": BIND_RE}}}}
@@ -92,17 +100,32 @@ def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
         if missing:
             raise SkillError(f"Dokument(e) {', '.join(missing)} gibt es nicht")
     for i, st in enumerate(skill["steps"], 1):
+        _check_kind(i, st)
         bound = [x for v in (st.get("bind") or {}).values() if not v.startswith("=") for x in v.split(",")]
-        for ref in (st.get("uses") or []) + bound:
-            m = re.match(r"schritt(\d+)", ref)
+        for ref in [*(st.get("uses") or []), *bound, *([st["revise"]] if st.get("revise") else []), *(m[1] for m in SLOT_RE.finditer(st.get("text") or ""))]:
+            m = re.match(r"schritt(\d+)(?:\.(\w+))?$", ref)
             if m and int(m.group(1)) >= i:
                 raise SkillError(f"Schritt {i} nutzt {ref} – nur frühere Schritte möglich")
+            if m and m[2] and m[2] not in (skill["steps"][int(m[1]) - 1].get("fields") or {}):
+                raise SkillError(f"Schritt {i} nutzt {ref}, aber Schritt {m[1]} hat in fields kein „{m[2]}“")
+        if st.get("revise") and skill["steps"][int(st["revise"][7:]) - 1].get("tool"):
+            raise SkillError(f"Schritt {i}: revise geht nur bei einem Schritt mit Text, {st['revise']} ist ein Werkzeug")
         if st.get("bind") and not st.get("tool"):
             raise SkillError(f"Schritt {i}: bind nur zusammen mit tool")
     skill = {k: v for k, v in skill.items()}
     skill["documents"] = docs
     skill["trigger"] = [t.lower().strip() for t in skill.get("trigger") or []]
     return skill
+
+
+def _check_kind(i: int, st: dict) -> None:
+    kinds = [k for k in ("tool", "fields", "revise", "text") if st.get(k)]
+    if len(kinds) > 1:
+        raise SkillError(f"Schritt {i}: {' und '.join(kinds)} gehen nicht zusammen, daraus zwei Schritte machen")
+    if not st.get("instruction") and not (st.get("text") or st.get("fields") or st.get("tool") and st.get("bind")):
+        raise SkillError(f"Schritt {i} braucht instruction (ohne geht es nur mit text, fields oder einem tool, dessen Argumente alle in bind stehen)")
+    if bad := [k for k in st.get("fields") or {} if not re.fullmatch(r"[a-z][a-z0-9_]{0,29}", k)]:
+        raise SkillError(f"Schritt {i}: Name {bad[0]!r} in fields nur aus kleinen Buchstaben, Ziffern und _")
 
 
 def render(skill: dict) -> str:
@@ -129,10 +152,14 @@ def render(skill: dict) -> str:
             extra.append("nutzt " + ", ".join(st["uses"]))
         if st.get("bind"):
             extra.append("fest: " + ", ".join(f"{k}={v}" for k, v in st["bind"].items()))
+        if st.get("revise"):
+            extra.append(f"ändert nur Stellen in {st['revise']}")
+        if st.get("text"):
+            extra.append("fester Text, ohne Modell")
         if st.get("show"):
             extra.append("wird gezeigt")
         lines.append(f"{i}. {st['title']}" + (f" ({'; '.join(extra)})" if extra else ""))
-        lines.append(f"   {st['instruction'][:400]}")
+        lines += [f"   {x[:400]}" for x in (st.get("instruction"), st.get("text"), "; ".join(f"{k}: {v}" for k, v in (st.get("fields") or {}).items())) if x]
     return "\n".join(lines)
 
 
@@ -273,7 +300,7 @@ class SkillStore:
         if a.get("anhaengen"):
             raise SkillError("Ein Ablauf besteht aus Schritten: neuen Schritt mit skill_edit_step action=insert einfügen")
         sk["steps"] = [dict(st) for st in sk["steps"]]
-        places = [(sk, k) for k in ("title", "goal", "input")] + [(st, k) for st in sk["steps"] for k in ("title", "instruction")]
+        places = [(sk, k) for k in ("title", "goal", "input")] + [(st, k) for st in sk["steps"] for k in ("title", "instruction", "text")]
         for e in a["ersetzen"]:
             spots = [(d, k) for d, k in places if e["alt"] in d.get(k, "")]
             if not spots:
@@ -339,7 +366,7 @@ def register(ex) -> None:
         return run
 
     _save = told(lambda skills, a: skills.save(a["skill"]))
-    _edit = told(lambda skills, a: skills.edit_step(a["name"], a["step"], a.get("action", "replace"), {k: a[k] for k in ("title", "instruction", "tool", "uses", "bind", "show") if k in a}))
+    _edit = told(lambda skills, a: skills.edit_step(a["name"], a["step"], a.get("action", "replace"), {k: a[k] for k in ("title", "instruction", "tool", "uses", "bind", "show", "fields", "revise", "text") if k in a}))
     _change = told(lambda skills, a: skills.edit(a["name"], a))
     _save_guide = told(lambda skills, a: skills.save_guide(a["guide"]), nutzen="Sag mir einfach die Aufgabe, ich lade die Anleitung dann selbst.")
     _save_program = told(lambda skills, a: skills.save_program(a["program"]))
@@ -398,5 +425,6 @@ def register(ex) -> None:
         "properties": {"name": {"type": "string", "pattern": NAME_RE}, "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS},
                        "action": {"enum": ["replace", "insert", "delete"]},
                        "title": {"type": "string", "maxLength": 80}, "instruction": {"type": "string", "maxLength": 2500},
-                       "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"]}},
+                       "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"],
+                       "fields": {k: v for k, v in ss["fields"].items() if k != "minProperties"}, "revise": {"type": "string", "pattern": r"^(schritt[1-9]\d?)?$"}, "text": {"type": "string", "maxLength": 6000}}},
         _edit, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))

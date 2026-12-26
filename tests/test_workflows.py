@@ -15,6 +15,7 @@ from stan.agent.tools import ALL_TOOLS, NOT_OFFERED, TOOLS, TurnContext, run_too
 from stan.documents.make import make
 from stan.documents.parsers import parse
 from stan.sandbox import add_document
+from stan.services import flow
 from stan.services.worker import Worker
 from stan.util import BERLIN
 
@@ -190,10 +191,13 @@ def test_series_and_multi_day_events(e):
 LETTER = "Timo Beispiel\n\nSehr geehrte Frau Petersen,\n\nseit 2024 arbeite ich im Controlling."
 
 
+FACTS = {"fehlt": "", "name": "Timo Beispiel", "absender": "", "ort": "", "firma": "Hansewind Energie GmbH\nFrau Petersen", "betreff": "Bewerbung als Werkstudent", "anrede": "Sehr geehrte Frau Petersen,",
+         "mail": "keine Mailadresse", "passungen": "Controlling", "luecken": ""}
+
+
 def run_application(e):
-    e.app.llm.answers = ["Hansewind Energie GmbH, Frau Petersen, keine Mailadresse", "Passt: Controlling", "Bewerbung als Werkstudent",
-                         "Entwurf", LETTER, "Sehr geehrte Frau Petersen,\n\nanbei meine Unterlagen."]
-    e.app.llm.steps = [{}, {}]  # PDF: alles fest vorgegeben; Entwurf: keine Adresse gefunden
+    e.app.llm.steps = [FACTS, {"aenderungen": [{"alt": "leite ich", "neu": "arbeite ich im"}]}]
+    e.app.llm.answers = ["seit 2024 leite ich Controlling."]
     e.work()
 
 
@@ -211,44 +215,146 @@ def test_application_after_rating_uses_the_ad_from_before(e):
     assert "Anhang: Bewerbung als Werkstudent.pdf, Lebenslauf.docx" in e.wa.texts[-1] and "create_file" not in e.wa.texts[-1]
     d = e.g.mail(next(iter(e.g.drafts)))
     assert [a.get_filename() for a in d.iter_attachments()] == ["Bewerbung als Werkstudent.pdf", "Lebenslauf.docx"]
-    assert "anbei meine Unterlagen" in d.get_body(("plain",)).get_content() and not d["To"]
+    assert "anbei sende ich Ihnen meine Bewerbung" in d.get_body(("plain",)).get_content() and not d["To"]
     assert e.wa.files[0][0] == "Bewerbung als Werkstudent.pdf" and "im Controlling" in e.wa.texts[-1] and "abgebrochen" not in e.wa.texts[-1]
     assert e.app.sessions.history(e.conv().conv_id)[-1]["content"] == e.wa.texts[-1]
 
 
-def test_old_application_skill_is_upgraded_once(e):
+def test_the_application_reads_everything_once_and_writes_the_letter_once(e):
+    from stan.services.application import install
+    install(e.app)
+    e.app.ledger.add("skill_run", {"name": "bewerbung", "input": evaluate.AD, "conv_id": None}, max_attempts=1)
+    run_application(e)
+    asked = [c[1] for c in e.app.llm.calls]
+    assert len(asked) == 3 and all(b[:len(a)] == a for a, b in zip(asked, asked[1:]))  # jeder Schritt hängt nur an
+    whole = "\n".join(m["content"] for m in asked[-1])
+    assert whole.count(evaluate.AD.strip()[:60]) == 1 and all(whole.count(f'<daten name="{d}">') == 1 for d in e.app.skills.get("bewerbung")["documents"])
+    d = e.g.mail(next(iter(e.g.drafts)))
+    assert "meine Bewerbung als Werkstudent." in d.get_body(("plain",)).get_content() and not d["To"]
+    out = e.app.skills.get("bewerbung"), e.wa.texts[-1]
+    assert "Timo Beispiel\n\nHansewind Energie GmbH\nFrau Petersen" in out[1] and "seit 2024 arbeite ich im Controlling." in out[1] and "Mit freundlichen Grüßen" in out[1]
+
+
+def _old_application(e, five_only=True):
     from stan.services import application as A
     docs = A.find_documents(e.app)
-    sk = A.build(e.app, docs)
-    sk["steps"] = [{**s} for s in sk["steps"][:5]] + [{"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"],
-                                                       "bind": {"subject": "schritt3", "body": "schritt5"}, "instruction": "Fülle nur to aus."}]
-    sk["steps"][3]["instruction"] = "Meine eigene Vorgabe."
+    sk, old = A.build(e.app, docs), {new: o for o, new in A.OLD_TEXTS.items()}
+    steps = A._former(docs)
+    if five_only:
+        steps = [{k: v for k, v in s.items() if k != "show"} | {"instruction": old.get(s["instruction"], s["instruction"])} for s in steps[:5]] + [
+            {"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"], "bind": {"subject": "schritt3", "body": "schritt5"}, "instruction": "Fülle nur to aus."}]
+    return A, docs, {**sk, "steps": steps}
+
+
+@pytest.mark.parametrize("five_only", [True, False])
+def test_an_untouched_old_application_becomes_the_new_one(e, five_only):
+    A, docs, sk = _old_application(e, five_only)
+    if not five_only:
+        sk["steps"][5]["bind"] = dict(A.OLD_PDF_BIND)
     e.app.skills.save(sk)
     Worker(e.app).migrate()
     new = e.app.skills.get("bewerbung")
-    assert new["version"] == 2 and len(new["steps"]) == 8 and new["steps"][3]["instruction"] == "Meine eigene Vorgabe."
-    assert A.upgrade(e.app) is False
+    assert new["version"] == 2 and new["steps"] == A.build(e.app, docs)["steps"] and A.upgrade(e.app) is False
 
 
-def test_untouched_old_instructions_are_renewed(e):
-    from stan.services import application as A
-    sk = A.build(e.app, A.find_documents(e.app))
-    old = {new: o for o, new in A.OLD_TEXTS.items()}
-    sk["steps"] = [{**s, "instruction": old.get(s["instruction"], s["instruction"])} for s in sk["steps"][:5]] + [
-        {"title": "Gmail-Entwurf", "tool": "mail_draft", "uses": ["schritt1"], "bind": {"subject": "schritt3", "body": "schritt5"},
-         "instruction": "Fülle nur to aus."}]
+def test_a_run_interrupted_by_the_update_ends_the_way_it_began(e):
+    from stan.llm.client import LLMBusy
+    A, _, sk = _old_application(e, five_only=False)
     e.app.skills.save(sk)
-    assert A.upgrade(e.app) and [s["instruction"] for s in e.app.skills.get("bewerbung")["steps"][2:5]] == [A.SUBJECT, A.DRAFT, A.FINAL]
+    state = {}
+    e.app.llm.answers = ["Hansewind", "Passt", "Bewerbung als Werkstudent", lambda m: (_ for _ in ()).throw(LLMBusy("belegt"))]
+    with pytest.raises(LLMBusy):
+        flow.run_skill(e.app, "owner", "bewerbung", evaluate.AD, state=state)
+    assert A.upgrade(e.app) and len(e.app.skills.get("bewerbung")["steps"]) == 7
+    e.app.llm.answers, e.app.llm.steps = ["Entwurf", LETTER, "Sehr geehrte Frau Petersen, anbei meine Unterlagen."], [{"to": ""}]
+    r = flow.run_skill(e.app, "owner", "bewerbung", evaluate.AD, state=state)
+    assert not r["error"] and len(r["outputs"]) == r["steps_total"] == 8 and len(e.g.drafts) == 1
+
+
+def test_own_steps_survive_the_upgrade(e):
+    A, _, sk = _old_application(e)
+    sk["steps"][3]["instruction"] = "Meine eigene Vorgabe."
+    e.app.skills.save(sk)
+    assert A.upgrade(e.app) and A.upgrade(e.app) is False
+    steps = e.app.skills.get("bewerbung")["steps"]
+    assert len(steps) == 8 and steps[3]["instruction"] == "Meine eigene Vorgabe." and steps[4]["revise"] == "schritt4" and steps[5]["bind"] == A.PDF_BIND
 
 
 def test_invented_reference_number_is_removed_from_the_subject(e):
     from stan.services.application import install
     install(e.app)
     e.app.ledger.add("skill_run", {"name": "bewerbung", "input": evaluate.AD, "conv_id": None}, max_attempts=1)
-    e.app.llm.answers = ["Hansewind", "Passt", "Bewerbung, Referenznummer 12345", "Bewerbung als Werkstudent", "Entwurf", LETTER, "Hallo Frau Petersen"]
-    e.app.llm.steps = [{}, {}]
+    e.app.llm.steps = [{**FACTS, "betreff": "Bewerbung, Referenznummer 12345"}, FACTS, {"aenderungen": []}]
+    e.app.llm.answers = ["Seit 2024 arbeite ich im Controlling."]
     e.work()
     assert e.g.mail(next(iter(e.g.drafts)))["Subject"] == "Bewerbung als Werkstudent" and "nicht belegt" not in e.wa.texts[-1]
+
+
+def test_wrong_input_stops_the_application_before_anything_is_made(e):
+    from stan.services.application import install
+    install(e.app)
+    e.app.llm.steps = [{**dict.fromkeys(FACTS, ""), "name": "Timo", "fehlt": "eine Stellenanzeige"}]
+    r = flow.run_skill(e.app, "owner", "bewerbung", "Guten Morgen")
+    assert "Es fehlt eine Stellenanzeige" in r["error"] and not r["files"] and not e.g.drafts
+
+
+# ---------------- Abläufe allgemein ----------------
+def _flow(e, steps, **more):
+    e.app.skills.save({"name": "probe", "title": "Probe", "goal": "Etwas prüfen", "input": "Text", "steps": steps, **more})
+
+
+def test_changes_are_set_in_and_the_rest_stays_untouched(e):
+    text = "Erster Satz.  Zweiter\nSatz, der weg soll. Dritter Satz. Dritter Satz."
+    assert flow._changed(text, [{"alt": "Zweiter Satz, der weg soll.", "neu": ""}, {"alt": "Erster", "neu": "Neuer"}]) == ("Neuer Satz. Dritter Satz. Dritter Satz.", [])
+    assert flow._changed(text, [{"alt": "Dritter Satz.", "neu": "x"}, {"alt": "gibt es nicht", "neu": "x"}]) == (text, ["Dritter Satz.", "gibt es nicht"])
+    _flow(e, [{"title": "Text", "instruction": "Schreib."}, {"title": "Prüfen", "instruction": "Prüf.", "revise": "schritt1"}, {"title": "Fazit", "instruction": "Fazit.", "uses": ["schritt2"]}])
+    e.app.llm.answers, e.app.llm.steps = ["Ich habe zehn Jahre geleitet. Gern mehr.", "Fertig."], [{"aenderungen": [{"alt": "zehn Jahren", "neu": "zwei Jahre"}]}, {"aenderungen": [{"alt": "zehn Jahre", "neu": "zwei Jahre"}]}]
+    r = flow.run_skill(e.app, "owner", "probe", "Los")
+    assert r["outputs"][1]["text"] == "Ich habe zwei Jahre geleitet. Gern mehr." and not r["doubt"] and "zwei Jahre geleitet" in e.app.llm.calls[-1][1][-1]["content"]
+    e.app.llm.answers, e.app.llm.steps = ["Kurz.", "Fertig."], [{"aenderungen": [{"alt": "lang", "neu": ""}]}] * 2
+    assert "Stelle nicht eindeutig" in flow.report(flow.run_skill(e.app, "owner", "probe", "Los"))
+
+
+def test_fixed_text_needs_no_model_and_drops_empty_lines(e):
+    _flow(e, [{"title": "Lesen", "uses": ["eingabe"], "fields": {"wer": "Name", "ort": "Ort", "tel": "Telefon"}}, {"title": "Brief", "text": "{schritt1.ort}, {heute}\nTel. {schritt1.tel}\nHallo {schritt1.wer} {bleibt}"}])
+    e.app.llm.steps = [{"fehlt": "", "wer": "Kim", "ort": "", "tel": ""}]
+    n = len(e.app.llm.calls)
+    r = flow.run_skill(e.app, "owner", "probe", "Kim schreibt")
+    first, last = r["final"].split("\n")
+    assert first[0].isdigit() and first.endswith(str(datetime.now(BERLIN).year)) and last == "Hallo Kim {bleibt}" and len(e.app.llm.calls) == n + 1
+
+
+def test_named_values_survive_a_restart(e):
+    from stan.llm.client import LLMBusy
+    _flow(e, [{"title": "Lesen", "uses": ["eingabe"], "fields": {"wer": "Name"}}, {"title": "Satz", "instruction": "Schreib.", "uses": ["schritt1"]}, {"title": "Brief", "text": "Hallo {schritt1.wer}: {schritt2}"}])
+    state = {}
+    e.app.llm.steps, e.app.llm.answers = [{"fehlt": "", "wer": "Kim"}], [lambda m: (_ for _ in ()).throw(LLMBusy("belegt"))]
+    with pytest.raises(LLMBusy):
+        flow.run_skill(e.app, "owner", "probe", "Kim", state=state)
+    state = json.loads(json.dumps(state))
+    e.app.llm.answers = ["Ja."]
+    r = flow.run_skill(e.app, "owner", "probe", "Kim", state=state)
+    assert r["final"] == "Hallo Kim: Ja." and "wer: Kim" in e.app.llm.calls[-1][1][-1]["content"]  # neues Gespräch, der Schritt bringt mit, was er braucht
+
+
+def test_a_long_workflow_starts_a_new_conversation_when_the_room_is_gone(e):
+    e.app.cfg.llm.context_tokens = 8000
+    _flow(e, [{"title": f"Teil {i}", "instruction": "Schreib.", "uses": [f"schritt{i - 1}"] if i > 1 else ["eingabe"]} for i in range(1, 7)])
+    e.app.llm.answers = [f"T{i} " + "Wort " * 1000 for i in range(1, 7)]
+    n = len(e.app.llm.calls)
+    r = flow.run_skill(e.app, "owner", "probe", "Los")
+    sizes = [sum(len(m["content"]) for m in c[1]) for c in e.app.llm.calls[n:]]
+    assert not r["error"] and max(sizes) < 3 * 8000 and any(b < a for a, b in zip(sizes, sizes[1:]))
+    assert all(f"T{i} Wort" in "\n".join(m["content"] for m in c[1]) for i, c in enumerate(e.app.llm.calls[n + 1:], 1))
+
+
+def test_steps_that_cannot_work_are_refused_with_a_reason(e):
+    from stan.services.skills import SkillError
+    one = {"title": "Lesen", "fields": {"wer": "Name"}}
+    for bad, why in (({"title": "Brief", "text": "{schritt1.was}"}, "kein „was“"), ({"title": "Brief", "text": "{schritt2}"}, "nur frühere"), ({"title": "Leer"}, "braucht instruction"),
+                     ({"title": "Beides", "text": "x", "fields": {"a": "b"}}, "gehen nicht zusammen"), ({"title": "Brief", "instruction": "Prüf.", "revise": "schritt3"}, "nur frühere")):
+        with pytest.raises(SkillError, match=why):
+            _flow(e, [one, bad])
 
 
 def test_unreadable_link_stops_instead_of_inventing(e):

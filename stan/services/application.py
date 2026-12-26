@@ -32,6 +32,27 @@ OLD_TEXTS = {
 OLD_PDF_BIND = {"content": "schritt5", "format": "=pdf", "filename": "=Anschreiben"}
 PDF_BIND = {**OLD_PDF_BIND, "filename": "schritt3"}  # Betreff als Name: Bei mehreren Bewerbungen hießen sonst alle Dateien gleich
 
+# ---------------- Heutige Fassung ----------------
+# Das Modell liest alles einmal, schreibt den Brieftext einmal und nennt beim Prüfen nur Änderungen. Was in jeder Bewerbung gleich gebaut ist, setzt das Programm ein.
+READ = "Werte die Stellenanzeige aus und gleiche sie mit dem Lebenslauf ab. Angaben zur Person nur aus dem Lebenslauf, zur Stelle nur aus der Anzeige. Was nicht dasteht, bleibt leer."
+FIELDS = {
+    "name": "Vor- und Nachname der sich bewerbenden Person",
+    "absender": "deren Anschrift, Telefon und Mailadresse, je eine Zeile, ohne den Namen",
+    "ort": "deren Wohnort, nur der Ort",
+    "firma": "Name der Firma, darunter Ansprechperson und Anschrift, soweit genannt, je eine Zeile",
+    "betreff": "Bewerbung als … (Stelle wie in der Anzeige), Referenznummer nur, wenn sie wörtlich dasteht",
+    "anrede": "Sehr geehrte Frau … / Sehr geehrter Herr … mit Komma am Ende. Ohne genannte Person: Sehr geehrte Damen und Herren,",
+    "mail": "Mailadresse für die Bewerbung, leer, wenn keine genannt ist",
+    "passungen": "die 4 stärksten Passungen zwischen Anforderung und Lebenslauf, je eine kurze Zeile",
+    "luecken": "ehrlich, was fehlt",
+}
+BODY = ("Schreibe den Text des Anschreibens: 3–4 Absätze, Sie-Form, höchstens eine Seite. Nur diese Absätze: Briefkopf, Datum, Betreff, Anrede, Gruß und Name setzt das Programm "
+        "davor und dahinter. Halte dich an die Bewerbungsregeln und die Humanizer-Regeln, soweit sie vorliegen. Fehlt eine Angabe, lass sie weg, keine Platzhalter." + RULE)
+CHECK = "Prüfe den Entwurf Satz für Satz: Was der Lebenslauf nicht belegt, streichen oder berichtigen. Was gegen die Bewerbungsregeln oder die Humanizer-Regeln verstößt, umformulieren."
+LETTER = "{schritt1.name}\n{schritt1.absender}\n\n{schritt1.firma}\n\n{schritt1.ort}, {heute}\n\n**{schritt1.betreff}**\n\n{schritt1.anrede}\n\n{schritt3}\n\nMit freundlichen Grüßen\n\n{schritt1.name}"
+MAIL = ("{schritt1.anrede}\n\nanbei sende ich Ihnen meine {schritt1.betreff}. Anschreiben und Lebenslauf finden Sie im Anhang.\n\nÜber Ihre Rückmeldung freue ich mich.\n\n"
+        "Mit freundlichen Grüßen\n{schritt1.name}")
+
 
 def find_documents(app, scope: str = "owner") -> dict:
     found: dict[str, str] = {}
@@ -43,7 +64,7 @@ def find_documents(app, scope: str = "owner") -> dict:
     return found
 
 
-def _delivery(cv: str) -> list[dict]:
+def _old_delivery(cv: str) -> list[dict]:
     """Anschreiben als PDF, kurze Begleitmail, Gmail-Entwurf mit PDF und Lebenslauf im Anhang."""
     return [
         {"title": "PDF", "tool": "create_file", "uses": ["schritt1"],
@@ -60,50 +81,71 @@ def _delivery(cv: str) -> list[dict]:
 
 
 def upgrade(app) -> bool:
-    """Früher angelegten Ablauf (ohne PDF und Anhänge) ergänzen. Eigene Änderungen an den ersten fünf Schritten bleiben."""
+    """Früher angelegten Ablauf erneuern. Hat der Owner Schritte selbst geändert, bleiben sie, und es kommt nur dazu, was sie nicht berührt."""
     sk = app.skills.get(NAME) if app.cfg.skills.enabled else None
-    if not sk or sk.get("kind"):
+    if not sk or sk.get("kind") or [s["title"] for s in sk["steps"][:5]] != OLD_TITLES[:5]:
         return False
-    if [s["title"] for s in sk["steps"]] != OLD_TITLES:
-        pdf = [s for s in sk["steps"] if s.get("tool") == "create_file" and s.get("bind") == OLD_PDF_BIND]
-        if not pdf or len(sk["steps"]) < 3 or sk["steps"][2]["title"] != "Betreff":
-            return False
-        pdf[0]["bind"] = PDF_BIND
-        return app.executor.run("skill.save", {"skill": {k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}}, role="owner").ok
-    docs = find_documents(app)
-    cv = docs.get("lebenslauf")
-    if not cv or (sk["steps"][5].get("bind") or {}) != {"subject": "schritt3", "body": "schritt5"}:
+    docs = _documents_of(sk["steps"])
+    if "lebenslauf" not in docs:
         return False
-    steps = [{**s, "instruction": OLD_TEXTS.get(s["instruction"], s["instruction"])} for s in sk["steps"][:5]]
-    steps[4]["show"] = True
-    sk = {**sk, "steps": steps + _delivery(cv), "documents": list(dict.fromkeys([*(sk.get("documents") or []), cv]))}
-    return app.executor.run("skill.save", {"skill": {k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}},
-                            role="owner").ok
+    steps = [{**s, "instruction": OLD_TEXTS.get(s.get("instruction"), s.get("instruction"))} for s in sk["steps"]]
+    if len(steps) == 6 and (steps[5].get("bind") or {}) == {"subject": "schritt3", "body": "schritt5"}:
+        steps[4]["show"] = True
+        steps[5:] = _old_delivery(docs["lebenslauf"])
+    for s in steps:
+        if s.get("tool") == "create_file" and s.get("bind") == OLD_PDF_BIND:
+            s["bind"] = PDF_BIND
+    if [{**s, "show": True} for s in steps] == [{**s, "show": True} for s in _former(docs)]:
+        steps = build(app, docs)["steps"]
+    elif steps[4]["instruction"] == FINAL and "schritt4" in (steps[4].get("uses") or []) and not steps[4].get("tool"):
+        steps[4] |= {"revise": "schritt4", "instruction": REVISE}
+    if steps == sk["steps"]:
+        return False
+    new = {**{k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}, "steps": steps, "documents": list(dict.fromkeys([*(sk.get("documents") or []), docs["lebenslauf"]]))}
+    return app.executor.run("skill.save", {"skill": new}, role="owner").ok
 
 
 OLD_TITLES = ["Anzeige auswerten", "Abgleich", "Betreff", "Entwurf", "Anschreiben", "Gmail-Entwurf"]
+REVISE = "Prüfe den Entwurf gegen den Lebenslauf und streiche Unbelegtes. Überarbeite den Stil nach den Humanizer-Regeln, soweit sie vorliegen."
+
+
+def _documents_of(steps: list[dict]) -> dict:
+    """Welche Dokumente die frühere Fassung benutzt, nach ihrer Aufgabe."""
+    cv = next((r for r in steps[1].get("uses") or [] if r.startswith("D")), None)
+    out = {"lebenslauf": cv} if cv else {}
+    for key, step in (("regeln", steps[3]), ("stil", steps[4])):
+        if d := next((r for r in step.get("uses") or [] if r.startswith("D") and r != cv), None):
+            out[key] = d
+    return out
+
+
+def _former(docs: dict) -> list[dict]:
+    """Die Schritte, wie sie bis Dezember 2026 angelegt wurden."""
+    cv, rules, style = docs["lebenslauf"], [docs["regeln"]] if "regeln" in docs else [], [docs["stil"]] if "stil" in docs else []
+    return [
+        {"title": "Anzeige auswerten", "uses": ["eingabe"], "instruction": "Nenne knapp: Firma, Stelle, Ansprechperson, Bewerbungs-Mailadresse, wichtigste Anforderungen."},
+        {"title": "Abgleich", "uses": ["schritt1", cv], "instruction": "Liste die 4 stärksten belegten Passungen und ehrlich die Lücken." + RULE},
+        {"title": "Betreff", "uses": ["schritt1"], "instruction": SUBJECT},
+        {"title": "Entwurf", "uses": ["schritt1", "schritt2", cv, *rules], "instruction": DRAFT},
+        {"title": "Anschreiben", "uses": ["schritt4", cv, *style], "show": True, "instruction": FINAL},
+        *_old_delivery(cv)]
 
 
 def build(app, docs: dict) -> dict:
     cv = docs["lebenslauf"]
-    rules = [docs["regeln"]] if "regeln" in docs else []
-    style = [docs["stil"]] if "stil" in docs else []
+    more = [docs[k] for k in ("regeln", "stil") if k in docs]
     steps = [
-        {"title": "Anzeige auswerten", "uses": ["eingabe"],
-         "instruction": "Nenne knapp: Firma, Stelle, Ansprechperson, Bewerbungs-Mailadresse, wichtigste Anforderungen."},
-        {"title": "Abgleich", "uses": ["schritt1", cv],
-         "instruction": "Liste die 4 stärksten belegten Passungen und ehrlich die Lücken." + RULE},
-        {"title": "Betreff", "uses": ["schritt1"],
-         "instruction": SUBJECT},
-        {"title": "Entwurf", "uses": ["schritt1", "schritt2", cv, *rules],
-         "instruction": DRAFT},
-        {"title": "Anschreiben", "uses": ["schritt4", cv, *style], "show": True,
-         "instruction": FINAL},
-        *_delivery(cv),
+        {"title": "Anzeige und Abgleich", "uses": ["eingabe", cv], "instruction": READ, "fields": FIELDS},
+        {"title": "Entwurf", "uses": ["schritt1", cv, *more], "instruction": BODY},
+        {"title": "Prüfung", "uses": [cv, *more], "revise": "schritt2", "instruction": CHECK},
+        {"title": "Anschreiben", "text": LETTER, "show": True},
+        {"title": "PDF", "tool": "create_file", "bind": {"content": "schritt4", "format": "=pdf", "filename": "schritt1.betreff"}},
+        {"title": "Begleitmail", "text": MAIL},
+        {"title": "Gmail-Entwurf", "tool": "mail_draft", "bind": {"to": "schritt1.mail", "subject": "schritt1.betreff", "body": "schritt6", "attachments": f"schritt5,{cv}"}},
     ]
     return {"name": NAME, "title": TITLE, "goal": "Aus einer Stellenanzeige ein belegtes "
             "Anschreiben als PDF erstellen und mit Lebenslauf als Entwurf in Gmail ablegen.", "input": "Text oder Link der Stellenanzeige",
-            "trigger": ["stellenanzeige", "stellenausschreibung"], "documents": list(dict.fromkeys([cv, *rules, *style])),
+            "trigger": ["stellenanzeige", "stellenausschreibung"], "documents": list(dict.fromkeys([cv, *more])),
             "steps": steps}
 
 
