@@ -18,7 +18,7 @@ from typing import Any, Callable
 import jsonschema
 
 from ..schemas import fits
-from ..util import iso, new_id, payload_hash
+from ..util import iso, new_id, payload_hash, reason
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
 from .ledger import Lease, LeaseLost
@@ -125,8 +125,7 @@ class Executor:
             else:
                 summary = None
         except Exception as exc:  # Ziel/Vorschau nicht ermittelbar -> nichts ausführen, nichts freigeben
-            msg = str(exc) if isinstance(exc, OperationError) else f"{type(exc).__name__}: {exc}"
-            return ExecResult("failed", message=f"Vorprüfung fehlgeschlagen: {msg}")
+            return ExecResult("failed", message=reason(exc))
 
         if summary is not None:
             appr = app.approvals.request(operation=name, args=args, scope=scope, summary=summary, preview=preview,
@@ -190,7 +189,7 @@ class Executor:
             self._set_state(execution_id, state, f"{type(exc).__name__}: {exc}")
             self._audit_safe(role, name, scope, state, task_id, execution_id, target_ref, before, None,
                              approval_id, type(exc).__name__)
-            return ExecResult(state, message=f"{type(exc).__name__}: {exc}", execution_id=execution_id)
+            return ExecResult(state, message=reason(exc), execution_id=execution_id)
 
         self._set_state(execution_id, "committed", None, res.after_hash, res.data if task_id else None)
         self._overtaken(op, args, scope)

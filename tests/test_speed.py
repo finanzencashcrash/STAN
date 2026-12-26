@@ -216,3 +216,37 @@ def test_changed_prompt_is_read_before_the_next_message(app):
     warm.save_all(app)
     llm.chats.clear()
     assert warm.startup(app, wait_s=1)["geladen"] == [0, 1] and len(llm.chats) == 1  # nach einem Neustart: prüfen, ob die Sicherung noch passt
+
+
+# ---------------- Eine Änderung, ein Durchgang ----------------
+def remind(**more):
+    return {"action": "set_reminder", "args": {"text": "Wäsche", "date": "2027-01-15", "time": "09:00", **more.pop("args", {})}, **more}
+
+
+def test_reply_that_came_with_the_change_saves_a_call(app):
+    app.llm.steps = [remind(antwort="Mach ich, am 15. Januar um 9 Uhr.")]
+    r = app.agent.handle(owner_conv(app), "Erinner mich am 15.1. um 9 an die Wäsche")
+    assert r.text == "Mach ich, am 15. Januar um 9 Uhr." and len(app.llm.calls) == 1 and app.reminders.list("owner")
+    assert "[Aktionen: set_reminder: erledigt" in str(app.sessions.history(owner_conv(app).conv_id)[-1])  or app.sessions.history(owner_conv(app).conv_id)[-1]["content"] == r.text
+
+
+def test_early_reply_only_counts_when_it_is_true(app):
+    c = owner_conv(app)
+    wrong = [remind(args={"date": "2027-02-31"}, antwort="Steht."),            # ging schief
+             remind(args={"weekday": "Sa"}, antwort="Am Freitag, dem 15."),     # Wochentag und Datum passten nicht, berichtigt
+             remind(antwort="Steht, kostet 12,50 Euro.")]                       # Zahl aus dem Nichts
+    for step in wrong:
+        app.llm.calls.clear()
+        app.llm.steps = [step, {"action": "answer", "text": "Berichtigt.", "stand": "auskunft"}]
+        assert app.agent.handle(c, "Erinner mich").text == "Berichtigt." and len(app.llm.calls) == 2
+
+
+def test_early_reply_is_only_offered_where_the_result_holds_no_news(app):
+    app.agent.handle(owner_conv(app), "Hallo")
+    with_reply = {v["properties"]["action"]["const"] for v in app.llm.calls[0][2]["oneOf"] if "antwort" in v["properties"]}
+    assert "set_reminder" in with_reply and not with_reply & {"mail_search", "search", "mail_send", "programm", "pc_shell"}
+
+
+def test_shared_arguments_stand_only_once(app):
+    p = app.agent.static_prompt(owner_conv(app))
+    assert "change_reminder(id, … wie set_reminder)" in p and p.count("Mo|Di|Mi") == 0

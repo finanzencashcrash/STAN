@@ -79,7 +79,7 @@ class MemoryStore:
 
     def project_path(self, project_id: str) -> Path:
         if not ID_RE.match(project_id):
-            raise ValueError("ungültige project_id")
+            raise ValueError(f"Ein Projekt „{project_id}“ gibt es nicht. Kennungen sind klein geschrieben, ohne Leerzeichen und Umlaute")
         return self.L.projects / f"{project_id}.md"
 
     # ---------- Events ----------

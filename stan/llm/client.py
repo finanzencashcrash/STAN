@@ -39,9 +39,9 @@ def open_choice(node: dict) -> dict | None:
     if node.get("vorhanden") and "" in values:  # leer = weglassen
         return {"type": "string", "maxLength": 80}
     words = [v for v in values if v == "keine"]  # „keine Anhänge“ steht neben den Kennungen
-    ids = [re.fullmatch(r"([A-Z]{1,3})\d+", str(v)) for v in values if v not in words]
-    if ids and all(ids) and len({m[1] for m in ids}) == 1:
-        number = f"{ids[0][1]}[0-9]{{1,7}}"
+    rest = ",".join(str(v) for v in values if v != "keine") if words else ",".join(map(str, values))
+    if m := re.fullmatch(r"([A-Z]{1,3})\d+(?:,\1\d+)*", rest):  # in einem Zug: Bei 1.000 Dokumenten steht dieselbe Liste in über 40 Werkzeugen
+        number = f"{m[1]}[0-9]{{1,7}}"
         return {"type": "string", "pattern": f"^({'|'.join([*words, number])})$" if words else f"^{number}$"}
     if node.get("vorhanden"):
         return {"type": "integer"} if all(isinstance(v, int) for v in values) else {"type": "string", "minLength": 1, "maxLength": 80}
@@ -217,7 +217,8 @@ class LLMClient:
     def chat(self, messages: list[dict], *, slot: int | None = None, max_tokens: int | None = None,
              temperature: float | None = None, json_schema: dict | None = None,
              on_token: Callable[[str], None] | None = None, stop: list[str] | None = None,
-             priority: str = "interactive", wait_s: float | None = None, preempt: bool = True) -> Completion:
+             priority: str = "interactive", wait_s: float | None = None, preempt: bool = True, think: int = 0) -> Completion:
+        """think: So viele Token darf das Modell vorher überlegen (0 = gar nicht). Der Gesprächsanfang im Zwischenspeicher bleibt dabei gültig."""
         if slot is None and priority != "interactive":
             slot = background_slot(self.cfg.slots)  # sonst verdrängt Hintergrundarbeit den Prompt-Cache des Chats
         body: dict = {
@@ -232,7 +233,9 @@ class LLMClient:
             body["id_slot"] = slot
         if stop:
             body["stop"] = stop
-        if self.cfg.disable_thinking:
+        if think:
+            body |= {"chat_template_kwargs": {"enable_thinking": True}, "thinking_budget_tokens": think, "reasoning_budget_message": "\n\nGenug überlegt, jetzt das Ergebnis.\n"}
+        elif self.cfg.disable_thinking:
             body["chat_template_kwargs"] = {"enable_thinking": False}
         if json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
@@ -265,7 +268,11 @@ class LLMClient:
             return self._stream(body, on_token, t0)
         data = self._post(body, background).json()
         choice = (data.get("choices") or [{}])[0]
-        return self._completion((choice.get("message") or {}).get("content") or "", data, choice.get("finish_reason"), t0)
+        said = choice.get("message") or {}
+        text = said.get("content") or ""
+        if not THINK_RE.sub("", text).strip() and "thinking_budget_tokens" in body:  # der Platz ging fürs Überlegen drauf: Dessen Ende ist der Stand der Dinge
+            text = (said.get("reasoning_content") or text).replace("<think>", "")[-2000:]
+        return self._completion(text, data, choice.get("finish_reason"), t0)
 
     def _steady(self, run: Callable[[], Completion], on_token) -> Completion:
         """Eine Anfrage ändert nichts, sie darf also wiederholt werden: Ein Neustart oder Ausrutscher des Modells kostet Zeit, nicht die Antwort."""

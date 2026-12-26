@@ -22,7 +22,8 @@ from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, MAX_STEPS, REF_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
-from ..util import MAIL, clip, first, mail_in, phone, phone_in
+from ..util import MAIL, clip, first, mail_in, phone, phone_in, reason
+from .inputs import check_dates, clean, date_fields
 
 
 @dataclass
@@ -58,6 +59,14 @@ class TurnContext:
     proof: str = ""
     # Adressen, die das Modell nannte, ohne dass sie irgendwo stehen
     unproven: list[str] = field(default_factory=list)
+    # Das Datum passte nicht zum genannten Wochentag und wurde berichtigt: Was das Modell vorher dazu schrieb, stimmt nicht mehr
+    corrected: bool = False
+    # Dasselbe aus Programmen: Was sie lesen, steht nicht im Gespräch
+    read: str = ""
+    # Für Programme im Hintergrund: Grund, warum ein Aufruf nicht geht (vorher), und was er ergab (danach)
+    guard: Callable | None = None
+    # Mit Bedenkzeit über eine Frage nachdenken, mit allem, was im Gespräch steht
+    think: Callable[[str], str] | None = None
     # Kann in diesem Ablauf mit read_more weitergelesen werden?
     can_continue: bool = True
     # Ohne Gespräch (Prüfung, Liste) sind nur Ergebnisse dieses Laufs lesbar: Privates aus dem Chat soll nicht in einen Lauf mit Webzugriff geraten
@@ -98,6 +107,10 @@ class Tool:
     owner_only: bool = False
     # große Argumente (z. B. ganzer Skill): Schrittentscheidung braucht dann mehr Ausgabetoken
     arg_tokens: int = 0
+    # Nimmt dieselben Angaben wie dieses Werkzeug (und noch eigene)
+    like: str = ""
+    # Felder mit einem Datum, beim ersten Aufruf aus dem Schema gelesen
+    dates: frozenset[str] | None = None
 
 
 def _fmt(obj) -> str:
@@ -167,11 +180,11 @@ def t_search(ctx, a):
         return _fmt({"treffer": [], "hinweis": "Keine Belege gefunden. Andere Begriffe versuchen oder das Dokument direkt mit "
                                                "read_document lesen; sonst die Lücke benennen, nicht raten. " + only})
     out = []
-    from .broker import excerpt
+    hits = [h for h in hits if h.score >= 0.35 * hits[0].score]  # weit abgeschlagen heißt: hat mit der Frage nichts zu tun
     for n, h in enumerate(hits):  # die besten ausführlich, von den übrigen die Stelle um den Treffer: Jedes Stück zu viel kostet Lesezeit
         ctx.touch(h.document_id)
         out.append({"beleg": h.cite(), "titel": h.title, **({"status": h.status} if h.status != "active" else {}),
-                    "text": clip(h.text, 900) if n < 2 else excerpt(h.text, a["query"], 420)})
+                    "text": h.excerpt(900 if n < 2 else 420)})
     return _fmt({"treffer": out, **({"hinweis": only} if only else {})})
 
 
@@ -350,6 +363,24 @@ def _attach(ctx, document_id: str) -> str:
     ctx.files = (ctx.files or []) + [(name, data, mime_of(name))]
     ctx.touch(document_id)
     return name
+
+
+def keep_file(ctx, name: str, data: bytes) -> dict:
+    """Eine fertige Datei aus einem Programm (Bild, Tabelle …) ablegen und mitschicken."""
+    from ..documents.make import mime_of
+    from ..documents.pipeline import safe_filename
+    name = safe_filename(name)
+    try:
+        ref = ctx.app.documents.receive(ctx.scope, name, data, {"channel": "erstellt"})
+        r = json.loads(_exec(ctx, "document.ingest", {"quarantine_ref": ref}))
+        if r.get("status") == "erledigt":
+            return {"document_id": r["ergebnis"]["document_id"], "datei": _attach(ctx, r["ergebnis"]["document_id"])}
+    except Exception as exc:  # eine Art Datei, die STAN nicht liest: schicken geht trotzdem
+        logging.getLogger("stan.tools").info("%s nicht als Dokument abgelegt: %s", name, exc)
+    if ctx.conv is None and ctx.app.cfg.pc.enabled:
+        return {"datei": name, "liegt_unter": str(ctx.app.pc.keep(name, data))}
+    ctx.files = (ctx.files or []) + [(name, data, mime_of(name))]
+    return {"datei": name}
 
 
 def _old_copies(ctx, r: dict) -> str:
@@ -677,7 +708,7 @@ WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 WEEKDAY = {"enum": WEEKDAYS}
 
 
-def _on_weekday(a: dict) -> dict:
+def _on_weekday(a: dict, ctx=None) -> dict:
     """Modelle verrechnen sich bei Wochentagen: genannter Tag gewinnt, das Datum rückt auf den nächstgelegenen (nie vergangenen)."""
     from datetime import date, datetime, timedelta
     from ..util import BERLIN
@@ -691,6 +722,8 @@ def _on_weekday(a: dict) -> dict:
         return a  # die Operation meldet das ungültige Datum
     off = (WEEKDAYS.index(wd) - d.weekday() + 3) % 7 - 3
     new = d + timedelta(days=off)
+    if off and ctx:
+        ctx.corrected = True
     if off and new < datetime.now(BERLIN).date():
         new += timedelta(days=7)
     if off and len(str(a.get("end", ""))) == 10:  # mehrtägig: Ende wandert mit
@@ -699,11 +732,11 @@ def _on_weekday(a: dict) -> dict:
 
 
 def t_cal_add(ctx, a):
-    return _exec(ctx, "calendar.create", _on_weekday(a))
+    return _exec(ctx, "calendar.create", _on_weekday(a, ctx))
 
 
 def t_cal_change(ctx, a):
-    return _exec(ctx, "calendar.update", _on_weekday(a))
+    return _exec(ctx, "calendar.update", _on_weekday(a, ctx))
 
 
 def t_cal_delete(ctx, a):
@@ -884,11 +917,11 @@ def t_learning_stats(ctx, a):
 
 # ---------------- Erinnerungen / Chatverlauf ----------------
 def t_set_reminder(ctx, a):
-    return _exec(ctx, "reminder.create", _on_weekday(a))
+    return _exec(ctx, "reminder.create", _on_weekday(a, ctx))
 
 
 def t_change_reminder(ctx, a):
-    return _exec(ctx, "reminder.change", _on_weekday(a))
+    return _exec(ctx, "reminder.change", _on_weekday(a, ctx))
 
 
 def t_cards_delete(ctx, a):
@@ -942,7 +975,12 @@ def _skill_names(ctx) -> list[str]:
 def t_skill_list(ctx, a):
     sks = ctx.app.skills.list()
     guides = [s for s in sks if s.get("kind") == "anleitung"]
-    sks = [s for s in sks if s not in guides]
+    programs = [{"name": s["name"], "zweck": s["goal"], "args": s["input"]} for s in sks if s.get("kind") == "programm"]
+    sks = [s for s in sks if not s.get("kind")]
+    if programs:
+        return _fmt({"programme": programs, "anleitungen": [{"name": s["name"], "zweck": s["goal"][:200]} for s in guides],
+                     "abläufe": [{"name": s["name"], "titel": s["title"], "eingabe": s["input"]} for s in sks], "eingebaut": BUILT_IN,
+                     "hinweis": "Programm mit programm(name, args) laufen lassen, Anleitung mit skill_show laden, Ablauf mit skill_run starten."})
     if guides:
         return _fmt({"anleitungen": [{"name": s["name"], "zweck": s["goal"][:200], "quelle": (s.get("source") or {}).get("repo")
                                       or "selbst geschrieben"} for s in guides],
@@ -1027,6 +1065,8 @@ def t_skill_run(ctx, a):
         return _fmt({"fehler": f"Skill {a['name']} gibt es nicht"})
     if sk.get("kind") == "anleitung":  # keine Schrittkette: das Modell arbeitet selbst danach
         return _guide(ctx, sk, a)
+    if sk.get("kind") == "programm":
+        return t_program(ctx, {"name": a["name"], "args": {"eingabe": a.get("input") or ""}})
     given = (a.get("input") or "").strip()
     if why := invented(ctx, given):
         return _fmt({"fehler": why})
@@ -1130,7 +1170,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["dataset_id", "profit_column"],
                     "properties": {"dataset_id": {"enum": _ds_ids(c)}, "profit_column": S,
                                    "symbol_column": {"type": "string"}}}, t_trading, owner_only=True),
-    Tool("memory", "Gespeicherten Kontext lesen: active (nur die notierte Liste, ohne Termine und Mails), projects, events, decisions, contacts, identity.",
+    Tool("memory", "Gespeicherten Kontext lesen. active = nur die notierte Liste, ohne Termine und Mails.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["what"], "properties": {
              "what": {"enum": ["active", "projects", "events", "decisions", "contacts", "identity"]}}}, t_memory, owner_only=True),
     Tool("add_task", "Aufgabe/Deadline/Fokus/Notiz auf die Liste des Owners setzen. due nur, wenn ein Datum genannt wurde; due_words = die Worte dafür („bis Freitag“), sonst beides null.",
@@ -1201,7 +1241,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id", "text"], "properties": {
              "project_id": _have(list(c.app.memory.projects()) or ["allgemein"]), "text": S}}, t_project_note,
          owner_only=True),
-    Tool("name_document", "Einem Dokument einen Alias/Titel geben (z. B. „Notenübersicht“), damit es eindeutig gefunden wird.",
+    Tool("name_document", "Einem Dokument einen Alias/Titel geben, damit es gefunden wird.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
              "document_id": {"enum": _doc_ids(c)}, "alias": {"type": "string", "minLength": 2},
              "alias_weg": {"type": "string", "minLength": 2}, "title": {"type": "string", "minLength": 2}}}, t_doc_meta),
@@ -1267,10 +1307,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("mail_attachment", "Anhang einer Mail als Dokument importieren. Was sich nicht lesen lässt (ZIP …), liegt danach auf dem PC.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail", "filename"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "filename": S}}, t_mail_attachment, owner_only=True),
-    Tool("calendar_list", "Google-Kalender lesen. from/to als Datum (Standard: heute + 7 Tage).",
+    Tool("calendar_list", "Google-Kalender lesen (sonst: heute + 7 Tage).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
-    Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen (sofort, wenn der Owner es verlangt). Ohne start = ganztägig, "
+    Tool("calendar_add", "Neuen Termin in den Google Kalender eintragen. Ohne start = ganztägig, "
          "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until (alle 3 Wochen: weekly, alle=3), date = erster Termin; nie einzeln eintragen. Nennt der Owner einen Wochentag, weekday mitgeben.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
              "title": S, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
@@ -1285,11 +1325,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "event": {"enum": _handles(c, "event")}, "title": {"type": "string"}, "date": DATE, "weekday": WEEKDAY, "start": HHMM,
              "end": {"type": "string", "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|\d{4}-\d{2}-\d{2})$"},
              "duration_min": {"type": "integer", "minimum": 5}, "location": {"type": "string"},
-             "description": {"type": "string"}, "reminder_min": {"type": "integer", "minimum": 0}, "serie": {"type": "boolean"}}}, t_cal_change, owner_only=True),
+             "description": {"type": "string"}, "reminder_min": {"type": "integer", "minimum": 0}, "serie": {"type": "boolean"}}}, t_cal_change, owner_only=True, like="calendar_add"),
     Tool("calendar_delete", "Termin löschen (K…). serie=true löscht die ganze Serie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["event"], "properties": {
              "event": {"enum": _handles(c, "event")}, "serie": {"type": "boolean"}}}, t_cal_delete, owner_only=True),
-    Tool("web_search", "Im Internet suchen (SearXNG). Liefert Titel, URL und kurze Auszüge; Einzelheiten danach mit web_open lesen.",
+    Tool("web_search", "Im Internet suchen. Liefert kurze Auszüge, Einzelheiten danach mit web_open lesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": {"type": "string", "minLength": 2, "maxLength": 300}, "max": {"type": "integer", "minimum": 1, "maximum": 20},
              "seite": {"type": "integer", "minimum": 1, "maximum": 10}}}, t_web_search),
@@ -1332,7 +1372,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
              "id": {"enum": [r["id"] for r in c.app.reminders.list(c.scope)] or ["R0"]}, "text": {"type": "string", "minLength": 1, "maxLength": 500}, "date": DATE,
              "weekday": WEEKDAY, "time": HHMM, "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
-             "recur": {"enum": ["once", *RECUR]}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": DATE}}, t_change_reminder, owner_only=True),
+             "recur": {"enum": ["once", *RECUR]}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": DATE}}, t_change_reminder, owner_only=True, like="set_reminder"),
     Tool("cards_delete", "Lernkarten eines Dokuments löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_cards_delete, owner_only=True),
@@ -1462,19 +1502,62 @@ def _check_schema(required, extra=None):
 
 TOOLS.update({t.name: t for t in [
     Tool("check_create", "Wiederkehrende Prüfaufgabe anlegen, die STAN selbst ausführt (Mail, Kalender, Web, Kairos …). "
-         "instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. kind: daily|weekdays|weekly|biweekly|monthly|interval, "
-         "dazu time HH:MM, weekday (mehrere: tage), day oder every_minutes; alle=N für jedes N-te Mal (alle 3 Tage: daily, alle=3). notify=always nur, wenn auch „nichts“ gemeldet werden soll. "
-         "Reine Texterinnerungen gehören in set_reminder.", _check_schema(["title", "instruction", "kind"]),
+         "instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. Zu kind "
+         "gehört time, weekday (mehrere: tage), day oder every_minutes; alle=N für jedes N-te Mal (alle 3 Tage: daily, alle=3). notify=always nur, wenn auch „nichts“ gemeldet werden soll.", _check_schema(["title", "instruction", "kind"]),
          t_check_create, owner_only=True, arg_tokens=900),
     Tool("check_list", "Vorhandene Prüfaufgaben mit Nummer, Zeitplan und letztem Ergebnis.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_check_list, owner_only=True),
     Tool("check_change", "Prüfaufgabe ändern (action=change), pausieren, fortsetzen oder löschen. instruction immer ganz (check_list zeigt die bisherige); skill=keine löst den Ablauf davon.",
          _check_schema(["id", "action"], {"id": lambda c: _have(_check_ids(c)),
                                           "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}}),
-         t_check_change, owner_only=True, arg_tokens=900),
+         t_check_change, owner_only=True, arg_tokens=900, like="check_create"),
     Tool("check_run", "Eine Prüfaufgabe sofort ausführen (zum Testen).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"],
                     "properties": {"id": _have(_check_ids(c))}}, t_check_run, owner_only=True),
+]})
+
+
+# ---------------- Programme und Bedenkzeit ----------------
+def t_program(ctx, a):
+    from . import program
+    name, code = a.get("name") or "", a.get("code") or ""
+    if not code:
+        sk = ctx.app.skills.get(name) if name else None
+        if not sk or sk.get("kind") != "programm":
+            have = [s["name"] for s in ctx.app.skills.list() if s.get("kind") == "programm"]
+            return _fmt({"fehler": f"Ein Programm „{name}“ gibt es nicht. Vorhanden: {', '.join(have) or 'keines'}. Mit code ein neues schreiben."})
+        code = sk["text"]
+    before = len(ctx.actions or [])
+    out, why = program.run(ctx, code, a.get("args") or {})
+    did = any(x["status"] == "erledigt" for x in (ctx.actions or [])[before:])
+    if why:
+        ctx.record("programm", "fehler", text=why)
+        return _fmt({"fehler": why, "ausgabe": out[-4000:], "hinweis": ("Was bis dahin geändert wurde, bleibt: nur noch den Rest machen. " if did else "") + "Programm berichtigen und noch einmal."})
+    note = ""
+    if a.get("code") and name and a.get("zweck"):
+        r = json.loads(_exec(ctx, "skill.save_program", {"program": {"name": name, "title": name, "goal": a["zweck"], "input": a.get("angaben") or "keine", "text": code}}))
+        note = f"\n[Als „{name}“ behalten]" if r.get("status") == "erledigt" else f"\n[Nicht behalten: {r.get('fehler') or r.get('zusammenfassung')}]"
+    ctx.record("programm", "erledigt" if did else "gelesen", text=name)
+    return (out or "(keine Ausgabe: mit print() ausgeben, was du wissen willst)") + note
+
+
+def t_think(ctx, a):
+    if ctx.think is None:
+        return _fmt({"fehler": "Hier nicht möglich, antworte direkt"})
+    out = ctx.think(a["worueber"])
+    ctx.record("nachdenken", "gelesen")
+    return out
+
+
+TOOLS.update({t.name: t for t in [
+    Tool("programm", "Python-Programm schreiben und ausführen: wenn viele Einträge durchzugehen, genau zu zählen, zu rechnen, zu vergleichen oder umzuformen sind, statt Werkzeuge einzeln aufzurufen. "
+         "Darin geht jedes Werkzeug: for m in stan.mail_search(query='in:inbox', max=100)['mails']: … stan.frage(text, wahl=['ja','nein']) oder felder={'betrag':'zahl'} lässt dich je Eintrag urteilen, "
+         "stan.datei('x.png', bytes) schickt eine Datei. print() ist das Ergebnis. Dateien und Netz sonst nur über Werkzeuge. name + zweck + angaben: als eigenes Werkzeug behalten, später nur name und args.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {
+             "code": {"type": "string", "minLength": 3, "maxLength": 12000}, "name": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{1,39}$"},
+             "zweck": {"type": "string", "minLength": 5, "maxLength": 200}, "angaben": {"type": "string", "maxLength": 200}, "args": {"type": "object"}}}, t_program, owner_only=True, arg_tokens=3000),
+    Tool("nachdenken", "Vor einer schwierigen Antwort oder einem großen Vorhaben gründlich überlegen (abwägen, planen, knifflige Logik). Dauert ein bis zwei Minuten.",
+         lambda c: {"type": "object", "additionalProperties": False, "required": ["worueber"], "properties": {"worueber": {"type": "string", "minLength": 5, "maxLength": 400}}}, t_think, owner_only=True),
 ]})
 
 
@@ -1604,9 +1687,9 @@ TOOLS.update({t.name: t for t in [
     Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
-    Tool("lernkurs", "Lernkurse: STAN bringt dem Owner ein Buch oder ein Thema bei (Lehrbuch D…, oder ohne Buch z. B. Spanisch), stellt von selbst regelmäßig Fragen, erklärt, wiederholt Schwaches und plant bis zur Prüfung. "
-         "was=anlegen (titel, document_id wenn es ein Buch gibt, ziel = Vorwissen und Ziel, pruefung = Datum), zeigen (Stand, Schwächen, Kapitel), aendern (kurs + was neu ist; kapitel = nur diese Kapitel, [] = wieder alle; "
-         "gewicht = kommt öfter dran; status), nur (kurse = laufen ab jetzt abwechselnd, alle anderen pausieren), alle (wieder alles abwechselnd), takt (für alle Kurse zusammen: alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
+    Tool("lernkurs", "Lernkurse: dem Owner ein Buch (D…) oder ein Thema (z. B. Spanisch) beibringen: fragt von selbst regelmäßig ab, erklärt, wiederholt Schwaches, plant bis zur Prüfung. "
+         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen (Stand, Schwächen, Kapitel), aendern (kurs + was neu ist; kapitel = nur diese, [] = wieder alle; "
+         "gewicht = kommt öfter dran; status), nur (kurse = nur diese laufen), alle (wieder alles abwechselnd), takt (für alle Kurse: alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
          "von, bis, tage, an, pause_bis; 10 Minuten Lernen sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (letzte Bewertung war zu streng), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
     Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
@@ -1619,7 +1702,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_delet
               "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_drafts", "mail_draft_delete", "mail_send", "mail_mark", "ads_scan", "mail_trash_senders", "mail_trash",
               "set_reminder", "list_reminders", "change_reminder", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
               "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
-              "table_query", "describe_table", "edit_table", "trading_stats", "calc",
+              "table_query", "describe_table", "edit_table", "trading_stats", "calc", "programm", "nachdenken",
               "remember", "forget", "memory", "add_task", "task_done", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
               "chat_search", "send_message",
               "web_search", "web_open", "browser", "job_search", "weather", "news", "erweiterung",
@@ -1744,7 +1827,7 @@ def _with_was(options: list[str], props: dict) -> dict:
 
 
 TOOLS["bewerbungen"] = Tool(
-    "bewerbungen", "Liste der Bewerbungen mit Stand (gefunden, beworben, antwort, gespräch, zusage, absage): zeigen, eintragen (firma, stelle, link, stand, datum), aendern (nr), loeschen (nr). "
+    "bewerbungen", "Liste der Bewerbungen mit Stand: zeigen, eintragen, aendern (nr), loeschen (nr). "
     "Gesendete und eingehende Mails ändern den Stand von selbst. Passende Stellen, die du für den Owner findest, als „gefunden“ eintragen, vorher hier nachsehen, worauf er sich schon beworben hat.",
     lambda c: _with_was(["zeigen", "eintragen", "aendern", "loeschen"], APPLICATION), t_applications, owner_only=True)
 
@@ -1754,7 +1837,7 @@ TOOLS["vertraege"] = Tool(
     lambda c: _with_was(["zeigen", "ausgaben", "auswerten", "eintragen", "aendern", "loeschen"], CONTRACT), t_contracts, owner_only=True)
 
 TOOLS["selbstkontrolle"] = Tool(
-    "selbstkontrolle", "Dich selbst verwalten. was: briefing, woche, rueckblick (fertige Texte); status (Dienste, Backup, Einrichtung, Antwortzeiten); zeigen (was klemmt, was du gelernt hast); "
+    "selbstkontrolle", "Dich selbst verwalten: briefing, woche, rueckblick (fertige Texte); status (Dienste, Backup, Einrichtung, Antwortzeiten); zeigen (was klemmt, was du gelernt hast); "
     "freigaben (offene im Wortlaut), zurueckziehen (codes: hat sich erledigt); neustart (dienst); backup (pruefen=true: zur Probe zurückholen); suche_neu (neu aufbauen); "
     "tempo (Modell schneller einstellen, 10–20 Minuten Pause); anhalten (STOP, hebt nur der Owner auf); neues_gespraech; bericht (Fehlerbericht ohne private Inhalte; anlass); "
     "lehre_loeschen (nr); update (neue Fassung holen, wenn der Owner es will).",
@@ -1763,8 +1846,7 @@ TOOLS["selbstkontrolle"] = Tool(
         "dienst": {"enum": list(own.UNITS)}, "pruefen": {"type": "boolean"}, "anlass": {"type": "string", "maxLength": 200}, "nr": {"type": "integer", "minimum": 1}}}, t_self, owner_only=True)
 
 TOOLS["background_tasks"] = Tool(
-    "background_tasks", "Deine eigenen Hintergrundaufgaben (Dokumente aufbereiten, Recherchen, Lernkarten, Prüfungen, Abläufe): was=zeigen, was läuft, "
-    "wartet oder hängt; nachholen; verwerfen. Ohne aufgaben (A…) gilt es für alles, was hängt.",
+    "background_tasks", "Deine Hintergrundaufgaben: zeigen, was läuft, wartet oder hängt; nachholen; verwerfen. Ohne aufgaben (A…) gilt es für alles, was hängt.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"],
                "properties": {"was": {"enum": ["zeigen", "nachholen", "verwerfen"]},
                               "aufgaben": {"type": "array", "maxItems": 40, "items": {"enum": list(c.app.ledger.unfinished()) or ["A0"]}}}},
@@ -1777,18 +1859,21 @@ def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
         return _fmt({"fehler": f"Werkzeug {name} nicht verfügbar"})
     before = len(ctx.actions or [])
     try:
+        args = clean(args)
+        if tool.dates is None:
+            tool.dates = date_fields(tool.schema(ctx))
+        check_dates(args, tool.dates)
         out = tool.run(ctx, args)
     except Exception as exc:  # Werkzeugfehler sind Daten für das Modell, kein Absturz
-        own = type(exc).__module__.startswith("stan.")  # eigene Fehler sind schon lesbar
-        why = str(exc) if own else f"Es fehlt die Angabe {exc}" if isinstance(exc, KeyError) else f"{type(exc).__name__}: {exc}"
-        if not own:
+        why = reason(exc)
+        if not type(exc).__module__.startswith("stan."):
             logging.getLogger("stan.tools").exception("Werkzeug %s", name)
         out = _fmt({"fehler": why})
         ctx.record(name, "fehler", text=why)
     new = (ctx.actions or [])[before:]
     if not new:
         ctx.record(name, "gelesen")
-    for a in new:
+    for a in new if name != "programm" else ():  # was ein Programm aufruft, trägt schon seinen Namen
         a["op"] = name  # Werkzeugname statt interner Operation: so ruft das Modell es später auch auf
     return _first_part(ctx, name, out)
 
@@ -1798,7 +1883,7 @@ KEEP, OFFERED = 300, 60  # so viele Ergebnisse je Bereich bleiben liegen; so vie
 RESULTS_SQL = """CREATE TABLE IF NOT EXISTS tool_results (
   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, tool TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)"""
 # Nachgeschlagenes: Ohne Ablage wäre es nach der Antwort weg, und auf „gib mir die Links“ wüsste STAN nichts mehr davon
-LOOKED_UP = {"web_search", "web_open", "job_search", "mail_search", "mail_read", "search", "github_search", "github_read", "news", "kairos_read", "chat_search", "pc_shell", "pc_read", "browser", "erweiterung"}
+LOOKED_UP = {"web_search", "web_open", "job_search", "mail_search", "mail_read", "search", "github_search", "github_read", "news", "kairos_read", "chat_search", "pc_shell", "pc_read", "browser", "erweiterung", "programm"}
 
 
 FOREIGN = " (fremd)"  # Dokument, das nicht vom Owner stammt
@@ -1934,7 +2019,7 @@ def t_work_list(ctx, a):
 
 
 def _chains(ctx) -> list[str]:
-    return ["keiner"] + ([s["name"] for s in ctx.app.skills.list() if s.get("kind") != "anleitung"] if ctx.app.cfg.skills.enabled else [])
+    return ["keiner"] + ([s["name"] for s in ctx.app.skills.list() if not s.get("kind")] if ctx.app.cfg.skills.enabled else [])
 
 
 TOOLS["work_list"] = Tool(
@@ -1975,7 +2060,7 @@ TOOLS["keep_working"] = Tool(
         "zu": {"enum": [h for h, t in c.app.ledger.unfinished().items() if t.kind == "job"] or ["A0"]}}}, t_keep_working, owner_only=True, arg_tokens=1200)
 
 TOOLS["job_search"] = Tool(
-    "job_search", "Stellenangebote suchen (Datenbank der Bundesagentur für Arbeit, die größte in Deutschland), mit Link je Stelle. Geht auch, wenn Jobportale oder deren Webseite blocken. was = Berufsbezeichnung oder Stichwort.",
+    "job_search", "Stellenangebote suchen (Bundesagentur für Arbeit), mit Link je Stelle. Geht auch, wenn Jobportale blocken. was = Berufsbezeichnung oder Stichwort.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
         "was": {"type": "string", "minLength": 2, "maxLength": 100}, "ort": {"type": "string", "maxLength": 60},
         "umkreis_km": {"type": "integer", "minimum": 0, "maximum": 200}, "seit_tagen": {"type": "integer", "minimum": 0, "maximum": 100},

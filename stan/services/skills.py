@@ -1,7 +1,7 @@
 """Skills: eigene, mehrstufige Abläufe, die STAN selbst anlegt, verbessert und ausführt.
 
-Warum so und nicht als Code: STAN schreibt keinen Programmcode für sich selbst (keine Operation „führe Python
-aus“, Blueprint §8.2). Ein Skill ist eine geprüfte Kette aus vorhandenen Bausteinen:
+Drei Arten liegen im selben Speicher: Anleitungen (Text, danach arbeitet das Modell selbst), Programme (agent/program.py) und Abläufe.
+Ein Ablauf ist eine geprüfte Kette aus vorhandenen Bausteinen:
 
   Schritt = Anweisung + (optional) genau ein Werkzeug + ausgewählte Eingaben (Nutzereingabe, frühere Schritte,
   Dokumente wie Lebenslauf oder Vorlagen).
@@ -37,7 +37,7 @@ SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search
                "github_read", "create_file", "table_query", "kairos_read", "kairos_capture", "weather", "ads_scan",
                "job_search", "edit_document", "list_documents", "describe_table", "edit_table", "trading_stats", "pc_shell", "pc_read", "pc_write", "chat_search",
                "mail_attachment", "mail_drafts", "calendar_change", "list_reminders", "add_event", "project_note", "save_contact", "send_message", "remember", "news",
-               "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards", "bewerbungen", "vertraege", "erweiterung"]
+               "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards", "bewerbungen", "vertraege", "erweiterung", "programm"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
 NOT_A_STEP = {
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
@@ -45,6 +45,7 @@ NOT_A_STEP = {
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
                      "keep_working", "work_list", "background_tasks", "selbstkontrolle", "research", "quiz_start", "lernkurs", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
     "browser": "braucht mehrere Handgriffe hintereinander, je nachdem, was die Seite zeigt: gehört in einen Auftrag",
+    "nachdenken": "gehört in ein Gespräch oder einen Auftrag, dort liegt das Ganze vor",
     **dict.fromkeys(["read_more", "send_file"], "Ergebnisse und Dateien reicht der Ablauf selbst weiter")}
 REF_RE = r"^(eingabe|schritt[1-9]\d?|D\d{1,6})$"
 # Werkzeug-Argument fest vorgeben: Text eines Schritts, bei Dokumenten auch mehrere („schritt6,D3“), oder „=fester Wert“
@@ -125,6 +126,8 @@ def render(skill: dict) -> str:
                 f"Quelle: {src.get('repo', 'selbst geschrieben')} {src.get('path', '')}\n"
                 + (f"Fehlt hier: {'; '.join(skill['missing'])}\n" if skill.get("missing") else "")
                 + f"\n{skill['text'][:1500]}" + ("\n…" if len(skill["text"]) > 1500 else ""))
+    if skill.get("kind") == "programm":
+        return f"Programm „{skill['name']}“ (v{skill.get('version', 1)})\nZweck: {skill['goal']}\nAngaben (args): {skill['input']}\n\n{skill['text']}"
     lines = [f"Skill „{skill['name']}“ (v{skill.get('version', 1)}): {skill['title']}", f"Ziel: {skill['goal']}",
              f"Eingabe: {skill['input']}"]
     if skill.get("trigger"):
@@ -144,6 +147,11 @@ def render(skill: dict) -> str:
         lines.append(f"{i}. {st['title']}" + (f" ({'; '.join(extra)})" if extra else ""))
         lines.append(f"   {st['instruction'][:400]}")
     return "\n".join(lines)
+
+
+PROGRAM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["name", "title", "goal", "input", "text"], "properties": {
+    "name": {"type": "string", "pattern": NAME_RE}, "title": {"type": "string", "minLength": 2, "maxLength": 120}, "goal": {"type": "string", "minLength": 5, "maxLength": 1200},
+    "input": {"type": "string", "maxLength": 300}, "text": {"type": "string", "minLength": 3, "maxLength": 20000}}}
 
 
 class SkillStore:
@@ -196,11 +204,20 @@ class SkillStore:
                              "Soll wirklich eine Anleitung daraus werden: erst skill_delete (eine Kopie bleibt), dann skill_write")
         return self._store({**guide, "kind": "anleitung", "input": "Auftrag", "steps": [], "trigger": [], "documents": []})
 
+    def save_program(self, program: dict) -> dict:
+        try:
+            fits(program, PROGRAM_SCHEMA)
+        except jsonschema.ValidationError as exc:
+            raise SkillError(f"Programm ungültig: {exc.message[:200]}") from exc
+        if (old := self.get(program["name"])) and old.get("kind") != "programm":
+            raise SkillError(f"{program['name']} gibt es schon als {'Anleitung' if old.get('kind') else 'Ablauf'}, einen anderen Namen nehmen")
+        return self._store({**program, "kind": "programm", "steps": [], "trigger": [], "documents": []})
+
     def save(self, skill: dict) -> dict:
         skill = {k: v for k, v in skill.items() if k not in ("version", "updated_at", "created_at")}
         skill = check(skill, self.app, max(MAX_STEPS, self.app.cfg.skills.max_steps))
-        if (self.get(skill["name"]) or {}).get("kind") == "anleitung":
-            raise SkillError(f"{skill['name']} ist eine Anleitung. Ändern: skill_edit. Soll wirklich ein Ablauf daraus werden: erst skill_delete (eine Kopie bleibt), dann skill_save")
+        if kind := (self.get(skill["name"]) or {}).get("kind"):
+            raise SkillError(f"{skill['name']} ist {'eine Anleitung' if kind == 'anleitung' else 'ein Programm'}. Ändern: skill_edit. Soll wirklich ein Ablauf daraus werden: erst skill_delete (eine Kopie bleibt), dann skill_save")
         return self._store(skill)
 
     def _store(self, skill: dict) -> dict:
@@ -236,9 +253,9 @@ class SkillStore:
             sk = dict(old)
         else:
             raise SkillError(f"Skill {name} gibt es nicht" + (f". Gelöscht, frühere Fassungen: {', '.join(map(str, was))} (zurückholen mit version)" if was else ""))
-        guide = sk.get("kind") == "anleitung"
+        guide = bool(sk.get("kind"))  # Anleitung und Programm bestehen aus einem Text, ein Ablauf aus Schritten
         for k in ("title", "goal", "input", "trigger", "documents"):
-            if a.get(k) not in (None, "") and not (guide and k in ("input", "trigger", "documents")):
+            if a.get(k) not in (None, "") and not (guide and k in ("trigger", "documents") or sk.get("kind") == "anleitung" and k == "input"):
                 sk[k] = a[k]
         if a.get("ersetzen") or a.get("anhaengen"):
             if guide:
@@ -259,7 +276,10 @@ class SkillStore:
         sk["name"] = new_name
         if old and new_name == name and all(sk.get(k) == old.get(k) for k in ("title", "goal", "input", "trigger", "documents", "text", "steps", "kind")):
             raise SkillError("Keine Änderung angegeben")
-        if guide:
+        if sk.get("kind") == "programm":
+            self._store(sk) if new_name == name else self.save_program({k: sk[k] for k in PROGRAM_SCHEMA["properties"]})
+            out = self.get(new_name)
+        elif guide:
             from .learn import GUIDE_SCHEMA
             try:
                 fits({k: v for k, v in sk.items() if k in GUIDE_SCHEMA["properties"]}, GUIDE_SCHEMA)
@@ -278,8 +298,8 @@ class SkillStore:
         sk = self.get(name)
         if not sk:
             raise SkillError(f"Skill {name} gibt es nicht")
-        if sk.get("kind") == "anleitung":
-            raise SkillError(f"{name} ist eine Anleitung ohne Schritte, ihren Text ändert skill_edit")
+        if sk.get("kind"):
+            raise SkillError(f"{name} hat keine Schritte, ihren Text ändert skill_edit")
         steps = list(sk["steps"])
         if not 1 <= step <= len(steps) + (1 if action == "insert" else 0):
             raise SkillError(f"Schritt {step} gibt es nicht (1–{len(steps)})")
@@ -377,8 +397,8 @@ def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] 
     sk = app.skills.get(name)
     if not sk:
         raise SkillError(f"Skill {name} gibt es nicht")
-    if sk.get("kind") == "anleitung":
-        raise SkillError(f"{name} ist eine Anleitung, kein Ablauf")
+    if sk.get("kind"):
+        raise SkillError(f"{name} ist {'eine Anleitung' if sk['kind'] == 'anleitung' else 'ein Programm'}, kein Ablauf")
     n_ctx = app.cfg.llm.context_tokens
     ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False, separate=True, ordered=scope == "owner")
     st_, save = state if state is not None else {}, save or (lambda: None)
@@ -633,6 +653,18 @@ def register(ex) -> None:
             raise OperationError(str(exc)) from exc
         return OpResult({"skill": sk["name"], "version": sk["version"], "nutzen": "Sag mir einfach die Aufgabe, ich lade die Anleitung dann selbst."},
                         target_ref=f"skills/{sk['name']}.json")
+
+    def _save_program(app, a, scope):
+        try:
+            sk = app.skills.save_program(a["program"])
+        except SkillError as exc:
+            raise OperationError(str(exc)) from exc
+        return OpResult({"programm": sk["name"], "version": sk["version"]}, target_ref=f"skills/{sk['name']}.json")
+
+    ex.register(Operation("skill.save_program", {"type": "object", "additionalProperties": False, "required": ["program"], "properties": {"program": {"type": "object"}}},
+                          _save_program, roles={"owner", "runtime"}, approval=below(OWN), about=lambda a: f"skill:{a['program'].get('name')}",
+                          describe=lambda app, a, scope: (f"Programm „{a['program']['name']}“ behalten", f"Zweck: {a['program']['goal']}\n\n{a['program']['text'][:1500]}"),
+                          side_effects=["Skill-Datei (versioniert)"]))
 
     def _guide_describe(app, a, scope):
         g = a["guide"]

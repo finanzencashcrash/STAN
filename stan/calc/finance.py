@@ -193,3 +193,5 @@ def run(function: str, args: dict) -> dict:
         return fn(args)
     except KeyError as exc:
         raise CalcError(f"Parameter fehlt: {exc.args[0]}") from exc
+    except (TypeError, ValueError, AttributeError, ArithmeticError) as exc:
+        raise CalcError(f"Die Angaben passen nicht zu {function}: {', '.join(f'{k}={v!r}' for k, v in args.items())[:200] or 'keine'}") from exc

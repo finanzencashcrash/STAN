@@ -202,9 +202,37 @@ def compact_ids(ids: list[str], keep: int = 4) -> str:
     return ", ".join(ids[:keep]) + f" … {ids[-1]} ({len(ids)})"
 
 
+OS_WORDS = {"ENOSPC": "Der Speicher ist voll", "EACCES": "Keine Berechtigung", "EPERM": "Keine Berechtigung", "ENOENT": "Gibt es nicht", "EEXIST": "Gibt es schon", "ENAMETOOLONG": "Der Name ist zu lang (höchstens 255 Zeichen je Ordner oder Datei)",
+            "EISDIR": "Das ist ein Ordner", "ENOTDIR": "Das ist kein Ordner", "EROFS": "Dort lässt sich nichts schreiben", "ENOTEMPTY": "Der Ordner ist nicht leer", "EMFILE": "Zu viele offene Dateien"}
+
+
+def reason(exc: BaseException) -> str:
+    """Woran es lag, in Worten, mit denen Modell und Owner etwas anfangen können. Eigene Meldungen sind schon lesbar, fremde bekommen ihre Art dazu."""
+    import errno
+    if isinstance(exc, OSError) and (word := OS_WORDS.get(errno.errorcode.get(exc.errno or 0, ""))):
+        name = str(exc.filename or "")
+        return word + (f": {name if len(name) < 200 else name[:80] + ' … ' + name[-40:]}" if name else "")
+    tb = exc.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    ours = type(exc).__module__.startswith("stan.") or (type(exc) in (ValueError, RuntimeError) and tb is not None and str(tb.tb_frame.f_globals.get("__name__", "")).startswith("stan."))
+    if ours and str(exc):
+        return str(exc)
+    if isinstance(exc, KeyError):
+        return f"Es fehlt die Angabe {exc}"
+    return f"Unerwarteter Fehler im Programm ({type(exc).__name__}): {str(exc)[:300]}"
+
+
 def fold(s: str | None) -> str:
     """Kleinschreibung ohne Akzente und Umlautpunkte, zum Vergleichen."""
-    return "".join(c for c in unicodedata.normalize("NFD", (s or "").lower().replace("ß", "ss")) if not unicodedata.combining(c))
+    s = (s or "").lower().replace("ß", "ss")
+    if s.isascii():
+        return s
+    s = unicodedata.normalize("NFD", s)
+    for c in set(s):
+        if unicodedata.combining(c):
+            s = s.replace(c, "")
+    return s
 
 
 def substring_index(conn, name: str, table: str, expr: str) -> bool:

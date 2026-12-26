@@ -574,6 +574,9 @@ def test_a_file_stan_cannot_read_is_kept_and_the_model_knows_where(e):
     e.app.agent.handle(e.conv(), "Pack das bitte aus", [("Scans.zip", b.getvalue())])
     path = e.app.pc.home / "Downloads" / "STAN" / "Scans.zip"
     assert path.read_bytes() == b.getvalue() and str(path) in seen[0]
+    e.app.llm.steps = [lambda m: seen.append(m[-1]["content"]) or {"action": "answer", "text": "Liegt bereit.", "stand": "auskunft"}]
+    e.app.agent.handle(e.conv(), "Und das?", [("setup.exe", b"MZ\x90\0\3" + b"\0\xff" * 200)])
+    assert str(e.app.pc.home / "Downloads" / "STAN" / "setup.exe") in seen[1]
     assert e.app.pc.keep("Scans.zip", b"anders").name == "Scans (2).zip" and e.app.pc.keep("Scans.zip", b"anders").name == "Scans (2).zip"
 
 

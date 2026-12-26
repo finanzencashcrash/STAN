@@ -12,6 +12,7 @@ import datetime as _dt
 import html
 import io
 import re
+import struct
 import zipfile
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -59,6 +60,9 @@ class Parsed:
 
 
 # ---------------- Typerkennung über Inhalt ----------------
+BY_NAME = {".eml": "mail", ".ics": "calendar", ".vcf": "contacts"}
+
+
 def sniff_kind(data: bytes, filename: str) -> str:
     ext = Path(filename).suffix.lower()
     head = data[:16]
@@ -67,15 +71,12 @@ def sniff_kind(data: bytes, filename: str) -> str:
     if head.startswith(b"PK\x03\x04"):
         try:
             names = zipfile.ZipFile(io.BytesIO(data)).namelist()
-        except zipfile.BadZipFile as exc:
-            raise ParseError("defektes ZIP/Office-Dokument") from exc
-        if any(n.startswith("xl/") for n in names):
-            return "xlsx"
-        if any(n.startswith("word/") for n in names):
-            return "docx"
-        if any(n.startswith("ppt/") for n in names):
-            return "pptx"
-        return "office" if ext in office.TARGET else "zip"
+        except (zipfile.BadZipFile, ValueError, NotImplementedError, struct.error):  # beschädigt: parse holt heraus, was geht
+            names = [m[1].decode("latin-1") for m in re.finditer(rb"PK\x03\x04.{26}([\w\[][ -~]{0,200})", data, re.S)]
+        for folder, kind in (("xl/", "xlsx"), ("word/", "docx"), ("ppt/", "pptx")):
+            if any(n.startswith(folder) for n in names):
+                return kind
+        return "office" if ext in office.TARGET else "epub" if ext == ".epub" or any(n.startswith("META-INF/container.xml") for n in names) else "archive"
     if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         return "office" if office.old_kind(data) else "ole"
     if head.startswith(b"{\\rtf"):
@@ -83,13 +84,17 @@ def sniff_kind(data: bytes, filename: str) -> str:
     if head.startswith(b"\x89PNG") or head[:3] == b"\xff\xd8\xff" or head[:4] in (b"II*\x00", b"MM\x00*") \
             or head[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image"
-    if head[:4] in (b"OggS", b"fLaC", b"RIFF") or head[:3] == b"ID3" or head[4:8] == b"ftyp" \
+    if head[:2] == b"\x1f\x8b" or data[257:262] == b"ustar":
+        return "archive"
+    if head[:4] in (b"OggS", b"fLaC", b"RIFF", b"\x1aE\xdf\xa3") or head[:3] == b"ID3" or head[4:8] == b"ftyp" \
             or ext in (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac"):
         return "audio"
     if ext in (".csv", ".tsv"):
         return "csv"
     if ext in (".html", ".htm"):
         return "html"
+    if ext in BY_NAME or head.startswith((b"BEGIN:VCALENDAR", b"BEGIN:VCARD")):
+        return BY_NAME.get(ext) or ("calendar" if head.startswith(b"BEGIN:VCAL") else "contacts")
     try:
         data[:65536].decode("utf-8")
         return "text"
@@ -318,6 +323,11 @@ def parse_pptx(data: bytes, filename: str) -> Parsed:
             t = "".join(x.text or "" for x in para.iter(f"{A}t")).strip()
             if t:
                 paras.append(t)
+        rels = f"ppt/slides/_rels/slide{num}.xml.rels"
+        if rels in z.namelist() and (m := re.search(rb"notesSlides/(notesSlide\d+\.xml)", z.read(rels))) and (note := f"ppt/notesSlides/{m[1].decode()}") in z.namelist():
+            said = [t for para in ET.fromstring(z.read(note)).iter(f"{A}p") if len(t := "".join(x.text or "" for x in para.iter(f"{A}t")).strip()) > 3]
+            if said:
+                paras.append("Sprechernotiz: " + "\n".join(said))
         if paras:
             p.segments.append(Segment(f"slide:{num}", "\n".join(paras), paras[0][:80]))
             if p.title_hint is None:
@@ -415,7 +425,8 @@ def parse_csv(data: bytes, filename: str) -> Parsed:
     except csv.Error:
         class dialect(csv.excel):  # noqa: N801 – lokale Variante, globales csv.excel bleibt unverändert
             delimiter = ";" if text.count(";") > text.count(",") else ","
-    rows = list(csv.reader(io.StringIO(text), dialect))
+    csv.field_size_limit(10**9)
+    rows = list(csv.reader(io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")), dialect))
     rows = [r for r in rows if any(c.strip() for c in r)]
     if not rows:
         raise ParseError("leere CSV")
@@ -494,7 +505,21 @@ def parse(data: bytes, filename: str, kind: str | None = None) -> Parsed:
         return p
     if kind == "ole":
         raise ParseError("Format nicht unterstützt oder Datei beschädigt: keine Word-, Excel- oder PowerPoint-Datei darin")
-    fn = PARSERS.get(kind)
+    from .more import MORE
+    fn = PARSERS.get(kind) or MORE.get(kind)
     if not fn:
         raise ParseError(f"Format nicht unterstützt: {kind}")
-    return fn(data, filename)
+    try:
+        return fn(data, filename)
+    except ParseError as exc:
+        why = exc
+    except Exception as exc:  # Die Bibliotheken werfen bei kaputten Dateien alles Mögliche. Nach außen gibt es nur „gelesen“ oder einen verständlichen Grund
+        why = ParseError("Die Datei ist beschädigt oder unvollständig (vielleicht brach das Übertragen ab)")
+        why.__cause__ = exc
+    from .rescue import office as rescued
+    left = rescued(data, kind)
+    if not left:
+        raise why
+    segments = _split_markdown(left[0][1]) if kind == "docx" else [Segment(at, text) for at, text in left]
+    return Parsed(kind, "stan-rettung", "1", segments, needs_review=True,
+                  warnings=["Die Datei ist beschädigt: Das hier ist der noch lesbare Teil, es kann etwas fehlen"])

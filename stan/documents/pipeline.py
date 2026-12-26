@@ -30,7 +30,7 @@ OWN_CHANNELS = {"skill", "erstellt", "bearbeitet"}
 OWNER_CHANNELS = {"whatsapp", "web", "cli", "inbox", "pc"}  # vom Owner selbst geschickt oder abgelegt
 UNREADABLE = ("needs_review", "failed")
 PICTURE = "image:beschreibung"  # was auf einem Bild zu sehen ist, steht als Abschnitt beim Bild
-ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio"}
+ALLOWED_KINDS = {"office", "text", "html", "pdf", "docx", "pptx", "xlsx", "csv", "image", "audio", "mail", "calendar", "contacts", "epub", "archive"}
 
 
 def safe_filename(name: str) -> str:
@@ -322,7 +322,7 @@ class DocumentService:
         """Dateiname und Originalbytes (zum Verschicken oder Anhängen)."""
         m = self.manifest(scope, document_id)
         if not m:
-            raise ValueError(f"Dokument {document_id} gibt es nicht")
+            raise ParseError(f"Dokument {document_id} gibt es nicht")
         return m["filename"], safe_read_bytes(self.L.scope_root(scope), Path(m["original_path"]), max_bytes=MAX_BYTES)
 
     def reparse(self, scope: str, document_id: str) -> dict:

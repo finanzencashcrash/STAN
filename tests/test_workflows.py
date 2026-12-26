@@ -47,7 +47,7 @@ def test_model_sees_arguments_and_prompt_start_stays_stable(e):
     e.app.llm.steps = [{"action": "answer", "text": "a"}]
     e.say("Hallo")
     a = e.app.llm.calls[-1][1][0]["content"]
-    assert "calendar_add(title, date=YYYY-MM-DD, weekday?=Mo|Di" in a and "bind?" in a
+    assert "calendar_add(title, date=Datum, weekday?=Mo…So" in a and "bind?" in a
     e.app.google.mail_list("in:inbox")  # neue Kennungen dürfen den Cache-Anfang nicht ändern
     e.app.llm.steps = [{"action": "answer", "text": "b"}]
     e.say("Und jetzt?")

@@ -53,6 +53,7 @@ def _update(app, a, scope):
 
 
 def _forget_lesson(app, a, scope):
+    app.selfcheck  # legt die Tabelle an, falls noch nie etwas gelernt wurde
     with app.db.tx() as c:
         if not c.execute("DELETE FROM lessons WHERE id=?", (a["nr"],)).rowcount:
             raise OperationError(f"Lehre {a['nr']} gibt es nicht")

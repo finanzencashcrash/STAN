@@ -7,9 +7,10 @@ abgeleiteten Segmenten und Knowledge-Dateien neu.
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -36,6 +37,7 @@ CREATE INDEX IF NOT EXISTS chunks_type ON chunks(source_type);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   title, text, content='chunks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_voc USING fts5vocab(chunks_fts, row);
 CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
   INSERT INTO chunks_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
 END;
@@ -50,7 +52,8 @@ END;
 
 STOPWORDS = set("""der die das und oder ein eine einen einem einer ist sind war mit von zu im in am an auf für was wie
 wo wer welche welcher welches mir mich ich du mein meine meinen bitte zeig zeige gib sag sage den dem des nicht auch
-es sie er wir ihr noch nur schon mal hat habe haben kann können soll sollen the a an of to is are what how""".split())
+es sie er wir ihr noch nur schon mal hat habe haben kann können soll sollen the a an of to is are what how
+wann woher wohin warum wieso weshalb welchen welchem wieviel viele viel wem wen wurde wurden waren hatte""".split())
 
 CHUNK_CHARS = 1400
 OVERLAP = 200
@@ -67,6 +70,25 @@ class Hit:
     text: str
     status: str
     score: float
+    covers: float = 0.0  # Anteil der Frage, den die Stelle abdeckt
+    places: list = field(default_factory=list)  # wo im Text welches Wort der Frage steht: (Zeichen, Nummer des Worts, Gewicht)
+
+    def excerpt(self, room: int) -> str:
+        """Der Ausschnitt, in dem am meisten von der Frage steht, mit etwas Text davor: Die Antwort steht oft im selben Satz."""
+        if len(self.text) <= room:
+            return self.text.strip()
+        lead, best, start = room // 4, 0.0, 0
+        for at, _, _ in self.places:
+            begin, seen = max(0, at - lead), {}
+            for p, i, g in self.places:
+                if begin <= p < begin + room - 20:
+                    seen[i] = max(seen.get(i, 0), g)
+            if (worth := sum(seen.values())) > best * 1.001:
+                best, start = worth, begin
+        start = max(0, min(start, len(self.text) - room))
+        if start and 0 < (cut := self.text.find(" ", start)) < start + 25:
+            start = cut + 1
+        return ("…" if start else "") + self.text[start:start + room].strip() + ("…" if start + room < len(self.text) else "")
 
     def cite(self) -> str:
         return f"{self.document_id or self.ref_id}@{self.locator}"
@@ -92,9 +114,76 @@ def words(q: str) -> list[str]:
     return list(dict.fromkeys(t for t in re.findall(r"[\wäöüÄÖÜß]+", q.lower()) if t not in STOPWORDS and (len(t) > 1 or t.isdigit())))
 
 
-def fts_query(q: str) -> str | None:
-    parts = [f'"{stem(t)}"*' if len(t) >= 4 and not t.isdigit() else f'"{t}"' for t in words(q)]
-    return " OR ".join(parts) or None
+LOOK_AT = 60            # so viele Stellen je Weg werden genau angesehen
+NOWHERE = 0.5           # ein Wort der Frage, das in keiner Unterlage steht, sagt wenig darüber, welche Stelle passt
+INSIDE, PIECE = 0.6, 0.5  # was ein Treffer mitten im Wort und ein Teil eines zusammengesetzten Worts gegenüber dem Wort selbst zählt
+
+
+@dataclass
+class Term:
+    stem: str
+    flexible: bool          # darf Endungen haben
+    fts: str = ""
+    inside: bool = False    # zählt auch mitten im Wort
+    pieces: list[str] = field(default_factory=list)
+    literal: bool = False
+    seen: float = 1         # in so vielen Stellen kommt es vor
+
+    def hits(self, text: str) -> list[tuple[int, float]]:
+        """Fundstellen mit ihrem Gewicht."""
+        out, at, size = [], text.find(self.stem), len(self.stem)
+        while at >= 0:
+            starts, end = at == 0 or not text[at - 1].isalnum(), at + size
+            if self.literal or not self.flexible:
+                if starts and (end == len(text) or not text[end].isalnum()):
+                    out.append((at, 1.0))
+            elif starts or self.inside and (size > 4 or end == len(text) or not text[end].isalnum()):  # kurze Wörter nur am Ende: „Bahn“ in Schmalspurbahn, nicht „Rate“ in Beratung
+                out.append((at, 1.0 if starts else INSIDE))
+            at = text.find(self.stem, end)
+        for p in self.pieces:
+            at = text.find(p)
+            while at >= 0:
+                if (at == 0 or not text[at - 1].isalnum()) and not text.startswith(self.stem, at):
+                    out.append((at, PIECE))
+                at = text.find(p, at + len(p))
+        return out
+
+
+def ranking(terms: list[Term], texts: dict[str, tuple[str, str]], total: int) -> dict[str, tuple[float, float, list]]:
+    """Punkte und wie viel der Frage eine Stelle abdeckt (0 bis 1, seltene Wörter zählen mehr). BM25 mit Rücksicht auf Deutsch: Es zählt, wie selten ein Wort ist, wie viel der Frage eine Stelle abdeckt und ob die Wörter beieinander stehen."""
+    texts = {k: (fold(title), fold(text)) for k, (title, text) in texts.items()}
+    usual = sum(len(t) for _, t in texts.values()) / max(1, len(texts)) or 1
+    worth = [math.log(1 + (max(total, t.seen) - t.seen + 0.5) / (t.seen + 0.5)) for t in terms]
+    whole, out = sum(w if t.seen >= 1 or t.pieces else NOWHERE * w for w, t in zip(worth, terms)) or 1, {}
+    for key, (title, text) in texts.items():
+        points = covered = 0.0
+        places: list[tuple[int, int, float]] = []
+        for i, t in enumerate(terms):
+            hits = t.hits(text)
+            named = max((g for _, g in t.hits(title)), default=0)
+            if not hits and not named:
+                continue
+            best, n = max(named, max((g for _, g in hits), default=0)), sum(g for _, g in hits) + 2 * named
+            points += worth[i] * 2.2 * n / (n + 1.2 * (0.4 + 0.6 * len(text) / usual)) * best ** 0.5
+            covered += worth[i] * best
+            places += [(at, i, worth[i] * g) for at, g in hits[:30]]
+        if points:
+            out[key] = points * (0.5 + 0.5 * covered / whole) * (1 + _together(places) / whole), min(1.0, covered / whole), places
+    return out
+
+
+def _together(places: list[tuple[int, int, float]], room: int = 90) -> float:
+    """Wie viel der Frage auf engem Raum steht (in Zeichen, etwa ein Satzteil)."""
+    places.sort()
+    best = 0.0
+    for a, (start, _, _) in enumerate(places):
+        seen: dict[int, float] = {}
+        for at, i, g in places[a:]:
+            if at - start > room:
+                break
+            seen[i] = max(seen.get(i, 0), g)
+        best = max(best, sum(seen.values()))
+    return best
 
 
 class SearchService:
@@ -191,6 +280,61 @@ class SearchService:
         return {"chunks": r["n"], "embedded": r["e"] or 0}
 
     # ---------- Suche ----------
+    def _count(self, table: str, match: str) -> int:
+        return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?", (match,)).fetchone()[0]
+
+    def _pieces(self, word: str) -> list[str]:
+        """„schmalspurbahn“ -> „schmalspur“, „bahn“: die längsten Wörter aus dem eigenen Bestand am Anfang und am Ende eines zusammengesetzten Worts."""
+        if len(word) < 9:
+            return []
+        heads, tails = [word[:i] for i in range(len(word) - 3, 4, -1)], [word[i:] for i in range(3, len(word) - 4)]
+        tries = {x + end for x in heads + tails for end in ("", "e", "en", "n", "er", "s")}
+        known = {r[0] for r in self.conn.execute(f"SELECT term FROM chunks_voc WHERE term IN ({','.join('?' * len(tries))})", list(tries))}
+        real = [[x for x in part if any(x + end in known for end in ("", "e", "en", "n", "er", "s"))] for part in (heads, tails)]
+        return [part[0] for part in real if part]
+
+    def _terms(self, query: str) -> list[Term]:
+        out = []
+        for w in words(query)[:24]:
+            flexible = len(w) >= 4 and not w.isdigit()
+            s = fold(stem(w)) if flexible else fold(w)
+            t = Term(s, flexible, fts=f'"{stem(w)}"*' if flexible else f'"{w}"')
+            with self.conn.lock:
+                n = self._count("chunks_fts", t.fts)
+                if flexible and len(s) >= 4:
+                    t.inside = True
+                    if self._inside:
+                        n += INSIDE * max(0, self._count("chunks_tri", inside_query(s)) - n)
+                    t.pieces = self._pieces(s)
+            t.seen = n
+            out.append(t)
+        for lit in dict.fromkeys(re.findall(r"[\w-]*\d[\w-]*[.,/][\w.,/-]*\w|\w+-[\w-]*\d[\w-]*", query)):  # „1,7“, „BWL-201“: genau so
+            out.append(Term(fold(lit), False, literal=True))
+        return out
+
+    def _candidates(self, terms: list[Term], where: str, params: list) -> list[int]:
+        """Nummern der Stellen, die genau anzusehen sich lohnt. Deutsch setzt Wörter zusammen: „Vertrag“ soll auch den „Mietvertrag“ finden."""
+        got: dict[int, None] = {}
+
+        def add(sql: str, args: list) -> None:
+            got.update(dict.fromkeys(r[0] for r in self.conn.execute(sql, args + params)))
+        begin = [t.fts for t in terms if t.fts] + [f'"{p}"*' for t in terms for p in t.pieces]
+        if begin:
+            add(f"SELECT c.rowid FROM chunks_fts c WHERE chunks_fts MATCH ? AND {where} ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT {LOOK_AT}", [" OR ".join(begin)])
+        inside = [t.stem for t in terms if t.inside][:8]
+        if inside and self._inside:
+            add(f"SELECT c.i FROM (SELECT i, i AS rowid, COUNT(*) AS n FROM ({' UNION ALL '.join(['SELECT rowid AS i FROM chunks_tri WHERE chunks_tri MATCH ?'] * len(inside))}) GROUP BY i) c "
+                f"WHERE {where} ORDER BY c.n DESC, c.i LIMIT {LOOK_AT // 2}", [inside_query(p) for p in inside])
+        elif inside:
+            score = " + ".join(["(instr(t, ?) > 0)"] * len(inside))
+            add(f"SELECT rowid FROM (SELECT rowid, {score} AS r FROM (SELECT c.rowid, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where})) WHERE r > 0 ORDER BY r DESC LIMIT {LOOK_AT // 2}", inside)
+        for t in [t for t in terms if t.literal][:3]:
+            near, first = ("c.rowid IN (SELECT rowid FROM chunks_tri WHERE chunks_tri MATCH ?) AND ", [inside_query(t.stem)]) if self._inside and len(t.stem) >= 3 else ("", [])
+            before = len(got)
+            add(f"SELECT c.rowid FROM chunks c WHERE {near}instr(fold(c.text), ?) > 0 AND {where} LIMIT 20", first + [t.stem])
+            t.seen = max(1, len(got) - before)
+        return list(got)
+
     def _rows(self, numbers: list[int]) -> list[sqlite3.Row]:
         """Die Textstellen zu diesen Nummern, in derselben Reihenfolge."""
         got = {r["nr"]: r for r in self.conn.execute(f"SELECT rowid AS nr, * FROM chunks WHERE rowid IN ({','.join('?' * len(numbers))})", numbers)} if numbers else {}
@@ -211,38 +355,14 @@ class SearchService:
             filt.append(f"c.rowid IN (SELECT rowid FROM chunks WHERE source_type IN ({','.join('?' * len(source_types))}))")
             params += source_types
         where = " AND ".join(filt)
-        ranked: dict[str, float] = {}
-        rows_by_id: dict[str, sqlite3.Row] = {}
-
-        fq = fts_query(query)
-        if fq:
-            with self.conn.lock:
-                rows = self._rows([r[0] for r in self.conn.execute(
-                    f"SELECT c.rowid FROM chunks_fts c WHERE chunks_fts MATCH ? AND {where} ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT 40", [fq] + params)])
-            for rank, r in enumerate(rows):
-                ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 1.0 / (60 + rank)
-                rows_by_id[r["chunk_id"]] = r
-        # Deutsch setzt Wörter zusammen: „Vertrag“ soll auch den „Mietvertrag“ finden. Zählt schwächer als ein Treffer am Wortanfang.
-        parts = [fold(stem(t)) for t in words(query) if len(t) >= 5 and not t.isdigit()][:6]
-        if parts:
-            score = " + ".join(["(instr(t, ?) > 0)"] * len(parts))
-            hits = " UNION ALL ".join(["SELECT rowid AS i FROM chunks_tri WHERE chunks_tri MATCH ?"] * len(parts))
-            with self.conn.lock:
-                rows = self._rows([r[0] for r in self.conn.execute(f"SELECT c.i FROM (SELECT i, i AS rowid, COUNT(*) AS n FROM ({hits}) GROUP BY i) c WHERE {where} ORDER BY c.n DESC, c.i LIMIT 40",
-                                                                   [inside_query(p) for p in parts] + params)]) if self._inside else \
-                    self.conn.execute(f"SELECT *, {score} AS r FROM (SELECT c.*, fold(c.title || ' ' || c.text) AS t FROM chunks c WHERE {where}) "
-                                      "WHERE r > 0 ORDER BY r DESC LIMIT 40", parts + params).fetchall()
-            for rank, r in enumerate(rows):
-                ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 0.5 / (60 + rank)
-                rows_by_id.setdefault(r["chunk_id"], r)
-        # exakte Zahlen/Codes zusätzlich wörtlich suchen (z. B. „1,7“, „BWL-201“)
-        for lit in re.findall(r"\b[\w-]*\d[\w.,/-]*\b", query)[:3]:
-            with self.conn.lock:
-                near, first = ("c.rowid IN (SELECT rowid FROM chunks_tri WHERE chunks_tri MATCH ?) AND ", [inside_query(fold(lit))]) if self._inside and len(fold(lit)) >= 3 else ("", [])
-                rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE {near}instr(c.text, ?) > 0 AND {where} LIMIT 20", first + [lit] + params).fetchall()
-            for rank, r in enumerate(rows):
-                ranked[r["chunk_id"]] = ranked.get(r["chunk_id"], 0) + 1.0 / (60 + rank)
-                rows_by_id[r["chunk_id"]] = r
+        terms = self._terms(query)
+        with self.conn.lock:
+            found = self._candidates(terms, where, params)
+            rows = self._rows(found)
+            total = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        rows_by_id: dict[str, sqlite3.Row] = {r["chunk_id"]: r for r in rows}
+        rated = ranking(terms, {r["chunk_id"]: (r["title"], r["text"]) for r in rows}, total)
+        ranked = {cid: points for cid, (points, _, _) in rated.items()}
         if self.app.embedder:
             try:
                 qv = self.app.embedder.embed_query(query)
@@ -250,6 +370,7 @@ class SearchService:
                     rows = self.conn.execute(f"SELECT c.* FROM chunks c WHERE c.embedding IS NOT NULL AND {where}",
                                              params).fetchall()
                 if rows:
+                    ranked = {cid: 1.0 / (60 + n) for n, (cid, _) in enumerate(sorted(ranked.items(), key=lambda x: -x[1]))}
                     mat = np.frombuffer(b"".join(r["embedding"] for r in rows), dtype=np.float32).reshape(len(rows), -1)
                     sims = mat @ qv
                     for rank, idx in enumerate(np.argsort(-sims)[:40]):
@@ -261,4 +382,4 @@ class SearchService:
         order = sorted(ranked.items(), key=lambda x: -x[1])[:k]
         return [Hit(cid, rows_by_id[cid]["source_type"], rows_by_id[cid]["ref_id"], rows_by_id[cid]["document_id"],
                     rows_by_id[cid]["locator"], rows_by_id[cid]["title"], rows_by_id[cid]["text"],
-                    rows_by_id[cid]["status"], score) for cid, score in order]
+                    rows_by_id[cid]["status"], score, *rated.get(cid, (0, 0, []))[1:]) for cid, score in order]

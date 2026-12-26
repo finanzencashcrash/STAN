@@ -62,7 +62,7 @@ def _delivery(cv: str) -> list[dict]:
 def upgrade(app) -> bool:
     """Früher angelegten Ablauf (ohne PDF und Anhänge) ergänzen. Eigene Änderungen an den ersten fünf Schritten bleiben."""
     sk = app.skills.get(NAME) if app.cfg.skills.enabled else None
-    if not sk or sk.get("kind") == "anleitung":
+    if not sk or sk.get("kind"):
         return False
     if [s["title"] for s in sk["steps"]] != OLD_TITLES:
         pdf = [s for s in sk["steps"] if s.get("tool") == "create_file" and s.get("bind") == OLD_PDF_BIND]

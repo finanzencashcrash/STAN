@@ -138,6 +138,8 @@ class FakeGoogle:
         if "/calendar/v3/" in path:
             cal = path.split("/calendars/")[1].split("/")[0]
             m = re.search(r"/events/(\w+)$", path)
+            if m and m.group(1) not in self.events:  # wie Google: gelöscht heißt 410
+                return httpx.Response(410, json={"error": {"code": 410, "message": "Resource has been deleted"}})
             if req.method == "POST":
                 eid = f"neu{len(self.events) + 1}"
                 self.events[eid] = {**body, "id": eid, "etag": "1"}

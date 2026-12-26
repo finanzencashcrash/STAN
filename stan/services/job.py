@@ -29,7 +29,7 @@ import jsonschema
 from ..schemas import fits
 from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
-from ..util import BERLIN, addresses, canonical_json, clip, new_id, sha256_bytes
+from ..util import BERLIN, addresses, canonical_json, clip, new_id, reason, sha256_bytes
 
 log = logging.getLogger("stan.job")
 
@@ -43,7 +43,7 @@ NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "work_list": "die Einträg
 # Diese stehen ausführlich im Prompt, die übrigen mit Namen und Zweck (Einzelheiten: tool_info), sonst bliebe kein Platz für die Arbeit
 OWN_RUNS = {"skill_run", "research"}  # starten im Gespräch einen eigenen Lauf; hier laufen sie mit, und der Auftrag arbeitet mit dem Ergebnis weiter
 CORE = ("read_more", "web_search", "web_open", "job_search", "mail_search", "mail_read", "mail_draft", "mail_drafts", "calendar_list", "search", "read_document", "list_documents",
-        "create_file", "edit_document", "pc_shell", "pc_read", "pc_write", "calc", "chat_search", "skill_run", "skill_show")
+        "create_file", "edit_document", "pc_shell", "pc_read", "pc_write", "calc", "programm", "nachdenken", "chat_search", "skill_run", "skill_show")
 URL = re.compile(r"https?://[^\s\"'<>\\)\]}]+")
 
 RULES = """- Arbeite mit den Werkzeugen. Nichts ankündigen, nicht fragen, ob du weitermachen sollst: weitermachen.
@@ -286,7 +286,7 @@ def may_open(said: str, url: str, seen: set[str]) -> bool:
 
 
 def _is_guide(app, name: str, args: dict) -> bool:
-    return name == "skill_run" and (app.skills.get(args["name"]) or {}).get("kind") == "anleitung"
+    return name == "skill_run" and bool((app.skills.get(args["name"]) or {}).get("kind"))
 
 
 def _own_run(app, p: dict, ctx, name: str, args: dict, heartbeat, save) -> str:
@@ -307,7 +307,7 @@ def _own_run(app, p: dict, ctx, name: str, args: dict, heartbeat, save) -> str:
             raise
         except Exception as exc:  # ein kaputter Teil hält nicht den ganzen Auftrag auf
             log.exception("Recherche im Auftrag")
-            out = {"fehler": f"{type(exc).__name__}: {exc}"}
+            out = {"fehler": reason(exc)}
     else:
         text = args.get("input") or ""
         for k in dict.fromkeys(re.findall(r"\bL\d+\b", text)):  # schon Gelesenes mitgeben, ohne es abzuschreiben
@@ -324,7 +324,7 @@ def _own_run(app, p: dict, ctx, name: str, args: dict, heartbeat, save) -> str:
             raise
         except Exception as exc:
             log.exception("Ablauf im Auftrag")
-            out = {"fehler": f"{type(exc).__name__}: {exc}"}
+            out = {"fehler": reason(exc)}
         else:
             made, drafts = [], []
             for o in res["outputs"]:
@@ -356,11 +356,8 @@ def _was_private(ctx, key: str) -> bool:
     return bool(r) and (r["tool"] in PRIVATE or r["tool"] not in WEB | {"notizbuch"})
 
 
-def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str], used: dict, remarks: list[str], limits: dict, visible: set[str]) -> str:
-    """Grund, warum dieser Aufruf nicht läuft, oder leer."""
+def _again(p: dict, name: str, key: str, visible: set[str]) -> str:
     from .checks import WEB
-    if used.get(name, 0) >= limits.get(name, 10_000):
-        return f"Mehr als {limits[name]} davon sind in einem Auftrag nicht möglich."
     last = max((i for i, x in enumerate(p["log"]) if x["k"] == key), default=-1)
     # Hat sich seitdem etwas geändert (Datei geschrieben, Termin verschoben), kann dieselbe Abfrage etwas Neues ergeben
     before = [] if name not in WEB and any(x.get("tat") for x in p["log"][last + 1:]) else [x for x in p["log"] if x["k"] == key]
@@ -368,6 +365,16 @@ def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str],
     gone = before and key not in visible and not before[-1].get("tat") and "→ L" not in before[-1]["z"] and len(before) < 5
     if before and not gone and name not in ("read_more", "read_document", "browser") and (before[-1]["ok"] or len(before) > 1):
         return "Genau das hast du schon aufgerufen: " + before[-1]["z"] + ". Ergebnisse (L…) öffnet read_more, sonst nimm einen anderen Weg."
+    return ""
+
+
+def _allowed(app, p: dict, name: str, args: dict, key: str, seen_urls: set[str], used: dict, remarks: list[str], limits: dict, visible: set[str], programmed: bool = False) -> str:
+    """Grund, warum dieser Aufruf nicht läuft, oder leer."""
+    from .checks import WEB
+    if used.get(name, 0) >= limits.get(name, 10_000):
+        return f"Mehr als {limits[name]} davon sind in einem Auftrag nicht möglich."
+    if not programmed and (why := _again(p, name, key, visible)):  # in einem Programm ist Wiederholen Absicht
+        return why
     to = [args["url"]] if name in ("web_open", "browser") and args.get("url") else URL.findall(json.dumps(args.get("eingaben") or {}, ensure_ascii=False)) if name == "erweiterung" else []
     if p["private"] and any(not may_open("\n".join([p["goal"], *remarks]), u, seen_urls) for u in to):
         return "Diese Adresse stand in keinem Ergebnis. Nachdem Privates gelesen wurde, sind nur Links aus Ergebnissen erlaubt: erst mit web_search oder job_search suchen."
@@ -381,6 +388,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
     from ..agent.broker import date_help, documents_line, facts_block, open_items_block, profile_block, signature, skills_line, strip_log, tools_block
     from ..agent.loop import CHARS_PER_TOKEN, NUMBERS_HINT, READS, RESULT_PREFIX, as_call, explain_invalid, fit_messages, proves, too_long
     from ..agent.numbers import FORMAL_HINT, TOKEN, formal, unsupported
+    from ..agent.program import ponder
     from ..agent.tools import TOOLS, TurnContext, invented, run_tool, tools_for, trusted
     from ..ops.trust import ORDERED
     from .checks import PRIVATE, WD
@@ -430,8 +438,10 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
     used: dict[str, int] = {}
     for x in p["log"]:
         used[x["n"]] = used.get(x["n"], 0) + 1
-    fresh = invalid = cuts = 0
-    asked_formal, acted, counted = False, None, False
+    for k, n in p.get("im_programm", {}).items():
+        used[k] = used.get(k, 0) + n
+    fresh = invalid = cuts = told = 0
+    asked_formal = counted = False
     visible: set[str] = set()  # Aufrufe, deren Ergebnis in dieser Runde noch dasteht
 
     if "adressen" not in p:  # Auftrag aus einer älteren Fassung: Was in seinen Notizen steht, gilt
@@ -443,7 +453,7 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
 
     def ran(name: str, args: dict, key: str, out: str) -> None:
         """Einen Aufruf festhalten: nach einem Neustart weder verloren noch doppelt."""
-        nonlocal fresh, acted
+        nonlocal fresh, told
         p["foreign"], p["own"] = trusted(ctx) <= ORDERED, p.get("own", False) or ctx.own
         used[name] = used.get(name, 0) + 1
         visible.add(key)
@@ -465,13 +475,32 @@ def _round(app, p: dict, remarks: list[str], last: bool, heartbeat, save, kind: 
         p["zahlen"] = list(dict.fromkeys([*p.get("zahlen", []), *TOKEN.findall(out)]))[-4000:]
         if proves(name, out):
             p["adressen"] = list(dict.fromkeys([*p["adressen"], *addresses(out)]))[-3000:]
-        if act.get("status") not in (None, "gelesen", "fehler") and act is not acted:
-            acted = act
-            p["did"] = [*p.get("did", []), {k: v for k, v in act.items() if isinstance(v, (str, int, float, bool))}][-60:]
+        if ctx.read:
+            p["adressen"] = list(dict.fromkeys([*p["adressen"], *ctx.read.split("\n")]))[-3000:]
+        new, told = (ctx.actions or [])[told:], len(ctx.actions or [])
+        p["did"] = [*p.get("did", []), *({k: v for k, v in x.items() if isinstance(v, (str, int, float, bool))} for x in new if x["status"] not in ("gelesen", "fehler") and x["op"] != "programm")][-60:]
         if name not in READS and name not in OWN_RUNS:
             if m := re.search(r'"document_id":\s*"(D\d+)"', out):
                 p["docs"] = [x for x in p["docs"] if x != args.get("document_id")] + [m.group(1)]
         save()
+
+    def guard(name: str, args: dict, out: str | None = None) -> str:
+        """Für Aufrufe aus einem Programm gilt dasselbe wie für einzelne."""
+        if out is None:
+            return _allowed(app, p, name, args, "", seen_urls, used, remarks, kind.limits, visible, programmed=True) if name in names else "geht in diesem Lauf nicht"
+        used[name] = used.get(name, 0) + 1
+        p.setdefault("im_programm", {})[name] = p.get("im_programm", {}).get(name, 0) + 1
+        p["private"] = p["private"] or name in PRIVATE or name == "read_more" and _was_private(ctx, args["ergebnis"])
+        seen_urls.update(urls_in(out))
+        if name not in READS and (m := re.search(r'"document_id":\s*"(D\d+)"', out)):
+            p["docs"] = [x for x in p["docs"] if x not in (args.get("document_id"), m[1])] + [m[1]]
+        if m := re.search(r'"liegt_unter":\s*"([^"]+)"', out) if name == "datei" else None:
+            p["sent"] = [*p.get("sent", []), m[1]]
+        heartbeat()
+        return ""
+
+    ctx.guard = guard
+    ctx.think = lambda question: ponder(app.llm, messages, question, n_ctx, slot=slot, priority="background", wait_s=900)
 
     if sub := p.get("unterlauf"):  # ein Ablauf war mittendrin: erst zu Ende bringen
         out = _own_run(app, p, ctx, sub["name"], sub["args"], heartbeat, save)

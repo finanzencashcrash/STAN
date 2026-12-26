@@ -540,12 +540,13 @@ class Google:
     def build_mime(self, to: str, subject: str, body: str, reply: dict | None = None, cc: str | None = None,
                    files: list[tuple[str, bytes]] | None = None) -> EmailMessage:
         msg = EmailMessage()
+        to, subject, cc = (" ".join(x.split()) if x else x for x in (to, subject, cc))  # ein Zeilenumbruch in einer Kopfzeile lässt die ganze Mail scheitern
         if to:
             msg["To"] = to
         if cc:
             msg["Cc"] = cc
         if reply:
-            subj = reply.get("subject", "")
+            subj = " ".join(reply.get("subject", "").split())
             msg["Subject"] = subject or (subj if re.match(r"(?i)^(re|aw):", subj) else f"Re: {subj}")
             if reply.get("message_id"):
                 msg["In-Reply-To"] = reply["message_id"]

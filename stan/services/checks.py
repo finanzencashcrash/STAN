@@ -415,6 +415,34 @@ def execute(app, check_id: int, manual: bool = False, heartbeat=None) -> str | N
             return msg
 
 
+def _program(app, c: dict, sk: dict, manual: bool, heartbeat) -> tuple[bool, str | None, list]:
+    """Ein eigenes Programm nach Plan laufen lassen, ganz ohne Modell: Gemeldet wird, was es ausgibt. Nichts ausgegeben heißt nichts Neues."""
+    from ..agent.program import run
+    from ..agent.tools import TurnContext
+    from .job import open_approvals
+    ctx = TurnContext(app, None, "owner", "runtime", touched_docs=[], message=c["instruction"], ordered=True, can_continue=False)
+    used: dict[str, int] = {}
+
+    def guard(name: str, args: dict, out: str | None = None) -> str:
+        if out is None:
+            return f"Mehr als {LIMITS[name]} davon sind in einem Lauf nicht möglich." if used.get(name, 0) >= LIMITS.get(name, 10_000) else ""
+        used[name] = used.get(name, 0) + 1
+        heartbeat()
+        return ""
+    ctx.guard = guard
+    out, why = run(ctx, sk["text"], {"eingabe": c["instruction"]})
+    if why:
+        app.checks.record(c["id"], f"Fehler: {why}", error=True)
+        return False, f"Prüfung „{c['title']}“: Das Programm {sk['name']} scheitert: {clip(why, 300)}" if c["fails"] + 1 == 3 or manual else None, []
+    ask = open_approvals(app, {"approvals": [a.approval_id for a in ctx.pending_approvals or []]})
+    res = {"relevant": bool(out), "text": clip(out, 6000), "actions": [a for a in ctx.actions or [] if a["status"] == "erledigt"], "ask": ask}
+    msg = message_for(app, c, res) or (f"Prüfung „{c['title']}“: Nichts zu berichten." if manual else None)
+    app.checks.record(c["id"], res["text"] or "nichts", reported_hash=_hash(res["text"]) if msg else None)
+    if msg and c.get("conv_id") and app.sessions.get(c["conv_id"]):
+        app.sessions.add(c["conv_id"], "assistant", msg, {"actions": res["actions"], "announce": False})
+    return False, msg, ctx.files or []
+
+
 def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
     """Eine Runde eines Laufs; der Stand liegt in p["run"]. (geht weiter, Meldung, Dateien). Nach dem dritten Fehler in Folge eine Meldung."""
     c, manual = app.checks.get(p["check_id"]), bool(p.get("manual"))
@@ -427,7 +455,9 @@ def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
             if not sk:
                 app.checks.record(c["id"], "Skill fehlt", error=True)
                 return False, f"Prüfung „{c['title']}“: Skill {c['skill']} gibt es nicht mehr.", []
-            if sk.get("kind") != "anleitung":
+            if sk.get("kind") == "programm":
+                return _program(app, c, sk, manual, heartbeat)
+            if not sk.get("kind"):
                 app.ledger.add("skill_run", {"name": c["skill"], "input": c["instruction"], "documents": [], "conv_id": c["conv_id"]},
                                priority=4)
                 app.checks.record(c["id"], f"Skill {c['skill']} gestartet")

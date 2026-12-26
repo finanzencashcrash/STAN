@@ -191,7 +191,10 @@ class Web:
 
     def _job_site(self, url: str) -> dict | None:
         """Adressen der Jobsuche-Webseite aus der Datenbank dahinter beantworten: Die Seite selbst lässt Programme nicht herein."""
-        u = urllib.parse.urlsplit(url)
+        try:
+            u = urllib.parse.urlsplit(url)
+        except ValueError as exc:
+            raise WebError(f"Das ist keine gültige Adresse: {url[:200]}") from exc
         if (u.hostname or "").removeprefix("www.") != "arbeitsagentur.de" or not u.path.startswith("/jobsuche"):
             return None
         if u.path.startswith("/jobsuche/jobdetail/"):
@@ -244,7 +247,11 @@ class Web:
 
     # ---------------- Seiten lesen ----------------
     def _check_url(self, url: str) -> str:
-        p = urllib.parse.urlparse(url)
+        try:
+            p = urllib.parse.urlparse(url)
+            port = p.port or 443
+        except ValueError as exc:
+            raise WebError(f"Das ist keine gültige Adresse: {url[:200]}") from exc
         if p.scheme not in ("http", "https") or not p.hostname:
             raise WebError("Nur http(s)-Adressen")
         if p.username or p.password:
@@ -254,7 +261,7 @@ class Web:
             ips = [ipaddress.ip_address(host)]
         except ValueError:
             try:
-                ips = [ipaddress.ip_address(ai[4][0]) for ai in self.resolve_host(host, p.port or 443)]
+                ips = [ipaddress.ip_address(ai[4][0]) for ai in self.resolve_host(host, port)]
             except OSError as exc:
                 raise WebError(f"Adresse nicht auflösbar: {host}") from exc
         for ip in ips:
