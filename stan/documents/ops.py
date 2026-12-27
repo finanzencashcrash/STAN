@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import logging
+import re
+from datetime import datetime
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, below
-from ..util import clip
+from ..util import BERLIN, clip
 from .chart import KINDS
 from .parsers import ParseError
 
 
+MONTHS = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember")
 log = logging.getLogger("stan.documents")
 
 
@@ -52,6 +55,56 @@ def _current(app, scope: str, document_id: str) -> dict:
     return m
 
 
+def _look_of(app, scope: str, ref: str, page: bool) -> str:
+    """Aussehen eines Dokuments als CSS. page: Linien und Logos als Hintergrund dazu."""
+    from .look import backdrop, read
+    if kept := app.documents.source_look(scope, ref):  # selbst erstellt: das genaue Aussehen ist bekannt
+        return kept
+    name, data = app.documents.original(scope, ref)
+    css = read(data, name)
+    try:
+        if page and backdrop(data, name):
+            css += f"\n@page {{background: {ref}}}"
+    except Exception as exc:
+        log.info("Kein Hintergrund aus %s: %s", ref, exc)
+    return css
+
+
+def own_letter(app, scope: str) -> str | None:
+    """Das Anschreiben, das der Owner selbst geschickt hat: So sollen seine Briefe aussehen. Ausdrücklich als Vorlage Benanntes zuerst, dann das neueste."""
+    from .letter import CLOSING, OPENING
+    found = []
+    for m in app.documents.list(scope):
+        names = " ".join([m.get("title") or "", m.get("filename") or "", *(m.get("aliases") or [])]).lower()
+        if not re.search(r"anschreiben|bewerbung|motivation|cover.?letter|briefvorlage|formatierung", names) or re.search(r"automat|regel|pipeline|humanizer", names):
+            continue
+        if any((p.get("source") or {}).get("channel") in ("erstellt", "skill", "gmail") for p in m.get("provenance") or []):
+            continue
+        try:
+            lines = "\n".join(s["text"] for s in app.documents.segments(scope, m["document_id"])).splitlines()
+        except Exception:
+            continue
+        opens = next((n for n, x in enumerate(lines) if OPENING.match(x.strip())), None)
+        if opens is not None and len(lines) < 160 and any(CLOSING.match(x.strip()) for x in lines[opens:]):
+            found.append((bool(re.search(r"vorlage|referenz|muster|formatierung", names)), m["document_id"]))
+    return max(found, key=lambda x: (x[0], int(x[1][1:])))[1] if found else None
+
+
+def _today() -> str:
+    now = datetime.now(BERLIN)
+    return f"{now.day}. {MONTHS[now.month - 1]} {now.year}"
+
+
+def _letter_text(app, scope: str, ref: str) -> str:
+    """Der Text der ersten Seite, Zeile für Zeile wie gesetzt."""
+    name, data = app.documents.original(scope, ref)
+    if not name.lower().endswith(".pdf"):
+        return app.documents.source(scope, ref)
+    from . import apart
+    from .look import first_lines
+    return "\n".join(apart.run(first_lines, data))
+
+
 def _create(app, args, scope):
     """Datei erzeugen (PDF, Word, Excel, CSV, Text) und als Dokument ablegen."""
     from .make import beside_tables, make
@@ -65,13 +118,29 @@ def _create(app, args, scope):
         content = args.get("content") or ""
     if not content.strip():
         raise OperationError("Es fehlt der Inhalt: content oder aus (vorhandenes Dokument)")
-    look = args.get("aussehen") or ""
+    look, told = args.get("aussehen") or "", {}
     try:
-        if args.get("vorlage") and fmt in ("pdf", "docx"):
-            from .look import read
-            model = _current(app, scope, args["vorlage"])["document_id"]
-            kept = app.documents.source_look(scope, model)  # selbst erstellt: das genaue Aussehen ist bekannt
-            look = (kept or read(*reversed(app.documents.original(scope, model)))) + "\n" + look
+        if fmt in ("pdf", "docx"):
+            from .letter import complete, faults, gaps, parts, without_remarks
+            from .look import NoLook
+            letter, model = bool(parts(content)), _current(app, scope, args["vorlage"])["document_id"] if args.get("vorlage") else None
+            if letter:
+                content, dropped = without_remarks(content)
+                told = ({"weggelassen": f"Hinter der Unterschrift stand noch etwas, das nicht in den Brief gehört: {clip(dropped, 300)}"} if dropped else {})
+            if model:
+                look = _look_of(app, scope, model, fmt == "pdf") + ("\n.text {text-align: justify}" if letter else "") + "\n" + look
+                if letter and not args.get("aus") and scope == "owner" and model == own_letter(app, scope):
+                    content = complete(content, _letter_text(app, scope, model), _today())
+            elif letter and scope == "owner" and (mine := own_letter(app, scope)):
+                try:
+                    look = _look_of(app, scope, mine, fmt == "pdf") + "\n.text {text-align: justify}\n" + look
+                    if not args.get("aus"):
+                        content = complete(content, _letter_text(app, scope, mine), _today())
+                    told["aussehen_wie"] = f"{mine} {(app.documents.manifest(scope, mine) or {}).get('title', '')}".strip()
+                except NoLook as exc:
+                    log.info("Gestaltung von %s nicht übernommen: %s", mine, exc)
+            if letter and (bad := faults(content) + (gaps(content) if "aussehen_wie" in told else [])):
+                told["prüfen"] = bad
         data = make(fmt, content, look, lambda ref: app.documents.original(scope, _current(app, scope, ref)["document_id"])[1])
     except ValueError as exc:
         raise OperationError(str(exc)) from exc
@@ -94,6 +163,7 @@ def _create(app, args, scope):
     if fmt == "pdf":  # ein Brief, der gerade so auf die zweite Seite läuft, fällt sonst erst dem Owner auf
         import pymupdf
         pages = {"seiten": pymupdf.open("pdf", data).page_count}
+    pages |= told
     return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}", **pages, **({"ersetzt": new["supersedes"]} if new.get("supersedes") else {})}, target_ref=f"documents/manifests/{r.document_id}.yaml")
 
 

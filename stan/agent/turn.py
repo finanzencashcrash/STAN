@@ -109,7 +109,7 @@ class Live:
 
 
 class Turn:
-    def __init__(self, agent, conv, r: Route, new_docs: list[str], on_token=None, quoted: str | None = None, seen: list[str] | None = None, foreign: bool = False, live: Live | None = None):
+    def __init__(self, agent, conv, r: Route, new_docs: list[str], on_token=None, quoted: str | None = None, seen: list[str] | None = None, foreign: bool = False, live: Live | None = None, pc_free: bool = False):
         self.agent, self.app, self.cfg = agent, agent.app, agent.cfg
         self.conv, self.r, self.on_token, self.quoted, self.seen, self.live = conv, r, on_token, quoted, seen, live or Live()
         self.start = time.monotonic()
@@ -123,7 +123,7 @@ class Turn:
         self.answer_tokens = r.max_tokens or llm.max_answer_tokens
         self.inline = agent.inline(self.tools, self.answer_tokens)
         self.ctx = ctx = TurnContext(app, conv, conv.scope, "shared" if conv.role == "shared" else "runtime", max(self.cfg.tool_result_tokens, min(MIN_RESULT_TOKENS, self.n_ctx // 5)),
-                                     touched_docs=[], message=r.text, foreign=foreign, spoken=self.live.spoken, post=self.live.ids)
+                                     touched_docs=[], message=r.text, foreign=foreign, pc_free=pc_free, spoken=self.live.spoken, post=self.live.ids)
         if self.live.ids:
             ctx.turn, ctx.since = f"nachricht:{self.live.ids[0]}", app.db.one("SELECT COALESCE(MAX(rowid), 0) n FROM executions")["n"]
 
@@ -457,9 +457,11 @@ class Turn:
         if any(a.short_code in text for a in pending):  # Modelltext, der die Freigabe nur wiederholt
             text = ""
         for a in pending:
-            text += "\n\n" + approval_text(a)
-            if open_end or a.payload.get("operation") == "pc.shell":  # hängt noch etwas daran, geht es nach dem „ja“ weiter
-                self.app.approvals.resume_after(a.approval_id, foreign=not direct(self.ctx))
+            on_pc = a.operation.startswith("pc.")
+            whole = on_pc and not self.app.cfg.pc.ask
+            text += "\n\n" + approval_text(a, whole)
+            if open_end or on_pc:  # hängt noch etwas daran, geht es nach dem „ja“ weiter
+                self.app.approvals.resume_after(a.approval_id, foreign=not direct(self.ctx), pc=whole)
         text = text.strip()
         if len(pending) > 1:
             text += f"\n\nEin einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(pending)}, einzeln geht es mit dem Code."
@@ -487,7 +489,7 @@ class Turn:
             log.info("Übergabe ohne eigene Notizen: %s", exc)
         job.start(self.app, (f"{goal}\n\n" if goal else "") + f"Wörtlich vom Owner: „{clip(words, 1500)}“", self.conv,
                   notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {broker.action_line(ctx.actions or [])}".strip(), kept=sorted(ctx.kept), words=words, proof=ctx.proof,
-                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in self.steps), foreign=not direct(ctx))
+                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in self.steps), foreign=not direct(ctx), pc_free=ctx.pc_free)
         ctx.record("keep_working", "gestartet", text=goal or words)
         reply = self._finish("Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter und schicke dir das Ergebnis, das kann eine Stunde oder länger dauern. "
                              "Zwischendurch melde ich mich mit dem Stand.")

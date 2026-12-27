@@ -54,6 +54,9 @@ class TurnContext:
     # fremde Inhalte gelesen (Mail, Webseite, Anleitung von GitHub) bzw. eigene Dokumente: siehe ops/trust.py, was danach noch ohne „ja“ geht
     foreign: bool = False
     own: bool = False
+    # Der Owner hat den PC für diesen Auftrag freigegeben (ops/trust.PC_FREE), und Freigaben, nach denen dieser Auftrag schon in früheren Runden gefragt hat
+    pc_free: bool = False
+    asked: list[str] = field(default_factory=list)
     # Kein Gespräch, aber ein Auftrag, den der Owner selbst erteilt hat (Hintergrundauftrag)
     ordered: bool = False
     # Gespräch und bisherige Ergebnisse: Belegstelle für Angaben, die das Modell macht
@@ -143,14 +146,29 @@ def brief(data) -> str:
     return ", ".join(dict.fromkeys(vals))[:120]
 
 
+def _pc_question(ctx, new):
+    """Die Frage nach dem PC, die dieser Auftrag schon gestellt hat. Dann genügt sie, und die neue wird zurückgezogen: ein Auftrag, eine Frage."""
+    app = ctx.app
+    if app.cfg.pc.ask:
+        return None
+    before = [*(a for i in ctx.asked if (a := app.approvals.get(i)) and a.decision == "pending"), *(ctx.pending_approvals or [])]
+    first = next((a for a in before if a.operation.startswith("pc.") and a.approval_id != new.approval_id), None)
+    if first:
+        app.approvals.withdraw([new.approval_id], "steckt in der ersten Frage")
+    return first
+
+
 def _exec(ctx, op: str, args: dict) -> str:
-    with trust.level(trusted(ctx)):
+    with trust.level(trusted(ctx), ctx.pc_free):
         ex = ctx.app.executor
         kw = {"scope": ctx.scope, "role": ctx.role}
         r = ex.once(op, args, task_id=ctx.call, nth=ctx.ran.get((ctx.call, op), 0), **kw) if ctx.call else \
             ex.again(op, args, turn=ctx.turn, since=ctx.since, **kw) if ctx.turn else ex.run(op, args, **kw)
     if r.status in ("done", "outcome_unknown"):
         ctx.ran[ctx.call, op] = ctx.ran.get((ctx.call, op), 0) + 1
+    if r.status == "approval_required" and op.startswith("pc.") and (first := _pc_question(ctx, r.approval)):
+        return _fmt({"status": "wartet_auf_ja", "hinweis": f"Nicht ausgeführt und nicht neu gefragt: Der Owner wird schon gefragt ({first.summary}, Code {first.short_code}). Sein „ja“ gilt dann für alle "
+                     "Schritte dieses Auftrags auf dem PC, und du machst danach hier weiter. Was ohne vollen Zugriff geht, jetzt noch erledigen, dann antworten."})
     if r.status == "approval_required":
         ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
@@ -450,7 +468,7 @@ def t_pc_shell(ctx, a):
         if not ctx.can_ask:
             return _fmt({"fehler": "Ohne bubblewrap gibt es keinen Lesemodus. pc_read liest Dateien und Ordner."})
         a["aendern"] = True
-    if a["aendern"] and not full and not direct(ctx) and pc.sandbox and not pc.cfg.ask:
+    if a["aendern"] and not full and not direct(ctx) and not ctx.pc_free and pc.sandbox and not pc.cfg.ask:
         a["bereich"] = True  # Fremdes gelesen oder unbeaufsichtigt: ohne Frage, aber nur in den eigenen Ordnern und ohne Netz
     out = _exec(ctx, "pc.shell", a)
     r = json.loads(out)
@@ -1719,8 +1737,16 @@ def t_lernkurs(ctx, a):
         return _fmt({"kurse": every, "takt": rhythm_text(app.courses.rhythm())} if every else {"kurse": [], "hinweis": "Noch kein Kurs"})
     if was == "loeschen":
         return _exec(ctx, "learning.course_remove", {"kurs": a.get("kurs", "")})
-    if was in ("abfragen", "probeklausur"):
+    if was in ("abfragen", "probeklausur", "lernen", "skript"):
         c = app.courses.get(a["kurs"], ctx.scope) if a.get("kurs") else None
+        if was == "lernen":
+            ctx.final = (app.courses.learn(ctx.scope, c, a.get("kapitel")) or ("Diese Einheit finde ich nicht." if a.get("kapitel") else "Du hast noch keinen laufenden Kurs."), [])
+            return _fmt({"status": "erledigt"})
+        if was == "skript":
+            c = c or next(iter(app.courses.list(ctx.scope, "aktiv")), None)
+            if not c or not (text := app.courses.script(c)):
+                return _fmt({"fehler": "Noch keine Einheit durchgenommen"})
+            return t_create_file(ctx, {"filename": f"Skript {c['title']}", "format": "pdf", "content": text})
         if was == "probeklausur":
             c = c or next(iter(app.courses.list(ctx.scope, "aktiv")), None)
             if not c:
@@ -1737,7 +1763,7 @@ def _lernkurs_schema(c) -> dict:
     from ..learning.ops import COURSE_ARGS
     kus = [x["kurs"] for x in c.app.courses.list(c.scope)] or ["KU0"]
     return {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
-        "was": {"enum": ["anlegen", "zeigen", "aendern", "nur", "alle", "takt", "abfragen", "probeklausur", "war_richtig", "loeschen"]}, "kurs": {"enum": kus},
+        "was": {"enum": ["anlegen", "lernen", "zeigen", "aendern", "nur", "alle", "takt", "abfragen", "skript", "probeklausur", "war_richtig", "loeschen"]}, "kurs": {"enum": kus},
         **COURSE_ARGS, "document_id": {"enum": _doc_ids(c)}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"enum": kus}}}}
 
 
@@ -1761,10 +1787,10 @@ TOOLS.update({t.name: t for t in [
     Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
-    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen: erklärt und fragt im Takt, plant bis zur Prüfung. "
-         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen, aendern (kurs + Neues; kapitel = nur diese, [] = alle; "
-         "gewicht = kommt öfter dran; status), nur (kurse = nur diese), alle, takt (alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
-         "art = einheiten: Erklärungen statt Fragen; von, bis, tage, an, pause_bis; 10 Minuten sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (Bewertung zu streng), loeschen.",
+    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen, Einheit für Einheit im Takt; Fragen nur auf Wunsch. "
+         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), lernen (nächste Einheit jetzt; kapitel = diese noch einmal), zeigen, aendern (kapitel = nur diese, [] = alle; "
+         "gewicht; status), nur (kurse), alle, takt (alle_minuten oder fragen_am_tag = wie oft am Tag, art = einheiten, oder fragen = auch abfragen, "
+         "von, bis, tage, an, pause_bis), abfragen, probeklausur, war_richtig (Bewertung zu streng), skript (Gelerntes als PDF), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
     Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["thema"], "properties": {
@@ -2134,7 +2160,7 @@ def t_keep_working(ctx, a):
         return _fmt({"status": "ergänzt", "hinweis": "Der laufende Auftrag berücksichtigt das ab dem nächsten Schritt."})
     said = f"{a['auftrag']}\n\nWörtlich vom Owner: „{clip(ctx.message, 1500)}“" if ctx.message else a["auftrag"]
     job.start(app, said, ctx.conv, kept=sorted(ctx.kept), words=ctx.message, proof=ctx.proof, private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
-              foreign=not direct(ctx))
+              foreign=not direct(ctx), pc_free=ctx.pc_free)
     ctx.record("keep_working", "gestartet", text=a["auftrag"])
     return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})
 

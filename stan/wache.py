@@ -32,10 +32,16 @@ for m in pkgutil.walk_packages(stan.__path__, "stan."):
 """
 
 
-def broken(folder: Path) -> str:
-    """Lässt sich das Programm in diesem Ordner ganz laden? Leer oder der Grund, warum nicht."""
+PROBE = LOAD + """
+if (root / "probe.py").exists():
+    importlib.import_module("stan.probe").main()
+"""
+
+
+def broken(folder: Path, probe: bool = False) -> str:
+    """Lässt sich das Programm in diesem Ordner ganz laden? probe: Und tut es im Probelauf noch das Übliche (probe.py)? Leer oder der Grund, warum nicht."""
     try:
-        r = subprocess.run([sys.executable, "-B", "-c", LOAD, str(folder)], capture_output=True, text=True, timeout=120, cwd="/", env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+        r = subprocess.run([sys.executable, "-B", "-c", PROBE if probe else LOAD, str(folder)], capture_output=True, text=True, timeout=120, cwd="/", env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"Prüfung nicht möglich: {type(exc).__name__}"
     if not r.returncode:
@@ -127,7 +133,7 @@ def report() -> str:
 
 
 class Guarded:
-    """Eine Änderung am Programmordner gilt nur, wenn danach noch alles lädt."""
+    """Eine Änderung am Programmordner gilt nur, wenn danach noch alles lädt und der Probelauf klappt."""
 
     def __init__(self, folder: Path | None):
         self.folder = folder / "stan" if folder else None
@@ -135,10 +141,10 @@ class Guarded:
 
     def undo_if_broken(self) -> str:
         """Leer, wenn alles in Ordnung ist. Sonst der Grund, und der Stand davor ist wieder da."""
-        if not self.folder or (after := _files(self.folder)) == self.before or not (why := broken(self.folder.parent)):
+        if not self.folder or (after := _files(self.folder)) == self.before or not (why := broken(self.folder.parent, True)):
             return ""
         self._put(self.before, after)
-        if broken(self.folder.parent):  # war vorher schon kaputt: Wer Stück für Stück repariert, dem nichts wegnehmen
+        if broken(self.folder.parent, True):  # war vorher schon kaputt: Wer Stück für Stück repariert, dem nichts wegnehmen
             self._put(after, self.before)
             return ""
         return why

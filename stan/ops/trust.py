@@ -17,15 +17,18 @@ from contextvars import ContextVar
 
 NONE, ORDERED, OWN, DIRECT = range(4)
 LEVEL: ContextVar[int] = ContextVar("stan_trust", default=NONE)
+# Der Owner hat den vollen Zugriff auf den PC für diesen einen Auftrag freigegeben. Senden und Nachrichten an andere fragen trotzdem
+PC_FREE: ContextVar[bool] = ContextVar("stan_pc_free", default=False)
 
 
 @contextmanager
-def level(n: int):
-    token = LEVEL.set(n)
+def level(n: int, pc: bool = False):
+    token, free = LEVEL.set(n), PC_FREE.set(pc)
     try:
         yield
     finally:
         LEVEL.reset(token)
+        PC_FREE.reset(free)
 
 
 def below(n: int):

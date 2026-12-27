@@ -9,6 +9,7 @@ Wortlaut eines Befehls, sondern das Betriebssystem:
 - Hat STAN in dem Lauf vorher Fremdes gelesen (Mail, Webseite) oder arbeitet er nach Zeitplan, laufen ändernde Befehle im Arbeitsbereich: ebenfalls ohne
   Rückfrage, aber nur in den sichtbaren Ordnern des Owners und ohne Netz. So kann eine präparierte Mail weder etwas hinausschicken noch das
   System verändern. Reicht das nicht, fragt STAN nach dem vollen Zugriff, gebunden an genau diesen Befehl.
+  Gefragt wird je Auftrag nur einmal: Das „ja“ gilt auch für seine weiteren Schritte auf dem PC, nicht für den nächsten Auftrag.
 - pc.ask: true fragt vor jedem ändernden Befehl.
 - Dateien schreiben geht direkt, die alte Fassung liegt vorher in der Sicherung.
 - Passwörter, Schlüssel, Browser-Profile und STANs eigene Zugänge und Freigaben bleiben in jedem Fall unsichtbar (pc.private).
@@ -27,7 +28,7 @@ from pathlib import Path
 
 from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
-from ..ops.trust import DIRECT, LEVEL
+from ..ops.trust import DIRECT, LEVEL, PC_FREE
 from ..procs import finish
 from ..util import clip, iso, sha256_bytes
 from ..wache import Guarded
@@ -243,8 +244,8 @@ class PC:
 
 # ---------------- Operationen ----------------
 def _unasked(app) -> bool:
-    """Darf ohne Rückfrage geändert werden? Nur wenn der Owner das so eingestellt hat und es direkt sein Auftrag ist."""
-    return not app.cfg.pc.ask and LEVEL.get() >= DIRECT
+    """Darf ohne Rückfrage geändert werden? Nur wenn der Owner das so eingestellt hat und es direkt sein Auftrag ist oder er in diesem Auftrag schon „ja“ dazu gesagt hat."""
+    return not app.cfg.pc.ask and (LEVEL.get() >= DIRECT or PC_FREE.get())
 
 
 BROKE_ITSELF = "Damit würde STAN nicht mehr laufen, sein Programmordner ist wieder wie vorher: {}"

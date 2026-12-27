@@ -207,7 +207,7 @@ class Agent:
         text = "\n\n".join(self._decide_all(conv, shown, bool(yes)))
         if not (yes and later):
             return Reply(text)
-        reply = Turn(self, conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign="fremd" in later).run()
+        reply = Turn(self, conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign=any("fremd" in x for x in later), pc_free=any("+pc" in x for x in later)).run()
         reply.text = f"{text}\n\n{reply.text}"
         return reply
 
@@ -322,15 +322,15 @@ class Agent:
         how = self.app.approvals.resumes(appr.approval_id) if appr and approve and approval_channel(conv) else None
         if not how:
             return Reply(text)
-        reply = Turn(self, conv, Route(CARRY_ON.format(appr.summary)), [], on_token, foreign=how == "fremd").run()
+        reply = Turn(self, conv, Route(CARRY_ON.format(appr.summary)), [], on_token, foreign="fremd" in how, pc_free="+pc" in how).run()
         shell = appr.payload.get("operation") == "pc.shell"
         reply.text = reply.text if shell and text.startswith("Erledigt") else f"{text}\n\n{reply.text}"
         return reply
 
-    def carry_on(self, conv, summary: str, foreign: bool = True) -> Reply:
+    def carry_on(self, conv, summary: str, foreign: bool = True, pc_free: bool = False) -> Reply:
         """Nach einer Freigabe außerhalb des Gesprächs (Web-Oberfläche) dort weitermachen, wo die Arbeit darauf wartete."""
         with self.app.channels.turn(f"{conv.channel}:{conv.peer}"):
-            return Turn(self, conv, Route(CARRY_ON.format(summary)), [], None, foreign=foreign).run()
+            return Turn(self, conv, Route(CARRY_ON.format(summary)), [], None, foreign=foreign, pc_free=pc_free).run()
 
     def _decide(self, conv, code: str, approve: bool) -> str:
         """Freigabe entscheiden und das Ergebnis im Verlauf vermerken: Sonst hält das Modell sie für noch offen."""

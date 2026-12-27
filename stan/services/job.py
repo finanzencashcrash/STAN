@@ -36,7 +36,7 @@ def new_state(goal: str, *, talk: str = "", private: bool = False, foreign: bool
             "started": time.time(), **more}
 
 
-def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "", later: bool = False) -> str:
+def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "", later: bool = False, pc_free: bool = False) -> str:
     """Auftrag anlegen. Das Gespräch davor kommt mit: „mach das“ ist ohne es nicht zu verstehen. later: früher bestellt, da geht es inzwischen um anderes.
     words, proof: was der Owner wörtlich geschrieben hat und was bis dahin gelesen wurde. Nur daraus stammen Empfänger."""
     talk = [f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 900)}" for h in app.sessions.history(conv.conv_id, limit=8)] if conv and not later else []
@@ -44,7 +44,7 @@ def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), privat
     for k in kept:  # Links aus dem Gespräch davor sind bekannt, nicht ausgedacht
         if r := app.db.one("SELECT text FROM tool_results WHERE id=? AND scope='owner'", (int(k[1:]),)):
             urls |= urls_in(r["text"])
-    return app.ledger.add("job", new_state(goal, talk="\n".join(talk), private=private, foreign=foreign, urls=sorted(urls)[-1500:], conv_id=conv.conv_id if conv else None,
+    return app.ledger.add("job", new_state(goal, talk="\n".join(talk), private=private, foreign=foreign, pc_free=pc_free, urls=sorted(urls)[-1500:], conv_id=conv.conv_id if conv else None,
                                            notes=[notes] if notes else [], kept=list(kept), adressen=addresses(proof), words=words or goal), scope="owner", priority=4)
 
 
@@ -174,9 +174,12 @@ def open_approvals(app, p: dict) -> str:
     """Freigabefragen aus diesem Lauf. Nach dem „ja“ geht die Arbeit daran weiter."""
     from ..ops.approvals import ALL_AT_ONCE, approval_text
     waiting = [a for i in p.get("approvals") or [] if (a := app.approvals.get(i)) and a.decision == "pending"]
+
+    def whole(a) -> bool:
+        return a.operation.startswith("pc.") and not app.cfg.pc.ask
     for a in waiting:
-        app.approvals.resume_after(a.approval_id, foreign=p.get("foreign", True))
-    return "\n\n".join([*map(approval_text, waiting), *([f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code."] if len(waiting) > 1 else [])])
+        app.approvals.resume_after(a.approval_id, foreign=p.get("foreign", True), pc=whole(a))
+    return "\n\n".join([*(approval_text(a, whole(a)) for a in waiting), *([f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code."] if len(waiting) > 1 else [])])
 
 
 def _deliver(app, p: dict, text: str) -> None:

@@ -266,6 +266,16 @@ def first_of(d: dict, *names: str):
     return next((d[n] for n in names if d.get(n)), "")
 
 
+INVISIBLE = re.compile("[\u00ad\u200b\u2060\ufeff]")
+_WRAPPED = re.compile(r"(?<=[a-zäöüß])[-\u00ad]\n(?!(?:und|oder|bzw|bis|sowie|wie|als)\b)(?=[a-zäöüß]{2})")
+
+
+def unwrapped(text: str) -> str:
+    """Am Zeilenende getrennte Wörter wieder zusammen („Projekt-⏎management“) und ohne unsichtbare Trennstellen: Das Modell schriebe sie sonst so ab."""
+    return INVISIBLE.sub("", _WRAPPED.sub("", text))
+
+
 def printable(text: str) -> str:
-    """Ohne Steuerzeichen: Die nehmen weder Word noch Excel noch XML an. Zeilenumbruch und Tabulator bleiben."""
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", text)
+    """Ohne Steuerzeichen: Die nehmen weder Word noch Excel noch XML an. Zeilenumbruch und Tabulator bleiben. Unsichtbare Trennstellen aus kopierten Texten
+    gehen auch weg: Beim Umbruch würden daraus Trennstriche mitten in der Zeile oder an falscher Stelle."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff\u00ad\u200b\u2060\ufeff]", "", text)

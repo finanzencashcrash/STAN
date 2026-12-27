@@ -201,7 +201,7 @@ def create_app(app, worker=None) -> FastAPI:
         how = app.approvals.resumes(a.approval_id)
         if c and res.ok and how:
             def go_on():
-                r = app.agent.carry_on(c, a.summary, how == "fremd")
+                r = app.agent.carry_on(c, a.summary, "fremd" in how, "+pc" in how)
                 if c.channel == "whatsapp" or r.files:
                     app.channels.notify_owner(r.text, files=r.files, remember=False)
             threading.Thread(target=go_on, daemon=True, name="carry-on").start()

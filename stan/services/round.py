@@ -200,7 +200,7 @@ class Round:
         self.app, self.p, self.remarks, self.last, self.heartbeat, self.save, self.kind, self.news = app, p, remarks, last, heartbeat, save, kind, news
         self.n_ctx, self.slot = app.cfg.llm.context_tokens, max(0, app.cfg.llm.slots - 1)
         self.ctx = TurnContext(app, None, "owner", "runtime", min(RESULT_TOKENS, self.n_ctx // 6), touched_docs=[], message=p["goal"], kept=set(p["kept"]),
-                               foreign=p.get("foreign", True), own=p.get("own", False), ordered=True, guard=self._guard, think=self._think)
+                               foreign=p.get("foreign", True), own=p.get("own", False), pc_free=p.get("pc_free", False), asked=list(p.get("approvals", [])), ordered=True, guard=self._guard, think=self._think)
         self.names = [t.name for t in tools_for(app, "owner") if t.name not in NOT_HERE and (kind.only is None or t.name in kind.only)]
         self.more = [n for n in self.names if n not in CORE]
         self.finish = kind.done["properties"]["action"]["const"]

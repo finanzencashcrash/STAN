@@ -276,26 +276,25 @@ class Learning:
             return f" ({page(card['locator'])})" if card["locator"] else ""
         return f" [{card['document_id']}@{card['locator']}]"
 
-    def _from_courses(self, conv, course: int | None = None) -> tuple[str, list[dict]]:
+    def _from_courses(self, conv, course: int | None = None) -> list[dict]:
         """Karten aller aktiven Kurse abwechselnd, dazwischen einzelne Stapel ohne Kurs."""
-        intros, cards, skip, opened = [], [], set(), set()
+        cards, skip = [], set()
         loose = [k for k in self.due_cards(conv.scope, None, 200) if not k["course_id"]] if not course else []
         while len(cards) < self.cfg.session_cards:
-            got = self.app.courses.pick(conv.scope, skip, [course] if course else None, opened)
+            got = self.app.courses.pick(conv.scope, skip, [course] if course else None)
             if got:
-                intros += [got[0]] if got[0] else []
-                cards.append(got[1])
-                skip.add(got[1]["card_id"])
+                cards.append(got)
+                skip.add(got["card_id"])
             if loose:
                 cards.append(loose.pop(0))
             elif not got:
                 break
-        return "\n\n".join(intros), cards[:self.cfg.session_cards]
+        return cards[:self.cfg.session_cards]
 
     def start(self, conv, document_ids: list[str] | None = None, course: int | None = None) -> str:
-        app, lesson = self.app, ""
+        app = self.app
         if course or document_ids is None and app.courses.list(conv.scope, "aktiv"):
-            lesson, cards = self._from_courses(conv, course)
+            cards = self._from_courses(conv, course)
         else:
             cards = self.due_cards(conv.scope, document_ids, self.cfg.session_cards)
         if not cards and document_ids:
@@ -306,7 +305,9 @@ class Learning:
         if not cards:
             total = app.db.one("SELECT COUNT(*) n FROM cards WHERE scope=? AND status='active'", (conv.scope,))["n"]
             if app.courses.list(conv.scope) and not document_ids:
-                return "Gerade ist nichts offen. Die nächste Einheit wird im Hintergrund vorbereitet und kommt dann von selbst.\n" + app.courses.text(conv.scope)
+                if not any(app.courses.units(c, "dran") for c in app.courses.list(conv.scope) if course in (None, c["id"])):
+                    return "Abfragen kann ich erst, was du schon hattest, und das ist noch nichts. Deshalb erst die erste Einheit:\n\n" + app.courses.learn(conv.scope, app.courses.get(course, conv.scope) if course else None)
+                return "Von dem, was du schon hattest, ist gerade nichts fällig. „Weiter lernen“ bringt die nächste Einheit.\n" + app.courses.text(conv.scope)
             if not total:
                 return ("Es gibt noch keine Lernkarten. Schick mir ein Skript oder schreib z. B. "
                         "„Erstelle Lernkarten aus D3“.")
@@ -314,7 +315,7 @@ class Learning:
         first = self.begin(conv, [c["card_id"] for c in cards])
         intro = (f"Abfrage: {len(cards)} Karten. Antworte frei – „weiß nicht“ zeigt die Lösung, "
                  "„fertig“ beendet, „Karte falsch“ meldet eine fehlerhafte Karte.\n\n")
-        return (lesson + "\n\n" if lesson else "") + intro + first
+        return intro + first
 
     def _finish(self, conv, q: dict, prefix: str = "") -> str:
         self.app.sessions.set_state(conv.conv_id, {})

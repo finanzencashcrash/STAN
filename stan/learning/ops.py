@@ -80,11 +80,11 @@ def _future(day: str | None) -> None:
 
 
 def _minutes(a: dict, r: dict) -> int | None:
-    """„20 Fragen am Tag“ in einen Abstand umrechnen."""
+    """„3 Einheiten am Tag“ in einen Abstand umrechnen."""
     if not a.get("fragen_am_tag"):
         return a.get("alle_minuten")
     von, bis = (datetime.strptime(a.get(k) or r[k], "%H:%M") for k in ("von", "bis"))
-    return max(5, int((bis - von).total_seconds() // 60 // max(1, a["fragen_am_tag"] / (a.get("fragen") or r["fragen"]) - 1 or 1)))
+    return max(5, int((bis - von).total_seconds() // 60 // max(1, a["fragen_am_tag"] / (1 if (a.get("art") or r["art"]) == "einheiten" else a.get("fragen") or r["fragen"]) - 1 or 1)))
 
 
 def _course_new(app, a, scope):
@@ -104,7 +104,7 @@ def _course_new(app, a, scope):
         c = cs.change(c, weight=a.get("gewicht"), focus=a.get("kapitel"))
     if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen", "art")):
         _set_rhythm(cs, a)
-    return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet, danach kommen die Fragen von selbst. „frag mich ab“ geht jederzeit."}, target_ref=c["kurs"])
+    return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet und kommt dann, die weiteren im Takt. Abgefragt wird nur, wenn er es will („frag mich ab“)."}, target_ref=c["kurs"])
 
 
 def _course_edit(app, a, scope):
@@ -162,7 +162,7 @@ def rhythm_text(r: dict) -> str:
     if not r["an"]:
         return "aus, es kommt nichts von selbst"
     days = "täglich" if len(r["tage"]) == 7 else ", ".join(DAYS[i] for i in r["tage"])
-    what = "eine Lerneinheit zum Lesen, Fragen nur auf Zuruf" if r["art"] == "einheiten" else f"{r['fragen']} Frage{'n' if r['fragen'] > 1 else ''}"
+    what = "eine Lerneinheit, Fragen nur auf Zuruf" if r["art"] == "einheiten" else f"eine Lerneinheit oder {r['fragen']} Frage{'n' if r['fragen'] > 1 else ''} zu schon Gelerntem"
     return f"alle {r['minuten']} Minuten {what}, {days} von {r['von']} bis {r['bis']}" + (f", Pause bis {r['pause_bis']}" if r["pause_bis"] else "")
 
 

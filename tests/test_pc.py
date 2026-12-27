@@ -115,8 +115,8 @@ def test_files_are_written_with_backup_and_autostart_asks(e):
     assert any("eins" in p.read_text() for p in (e.app.cfg.root / "pc-sicherung").rglob("*liste.md"))
     run_tool(c, "pc_write", {"pfad": "~/Neu/plan.txt", "inhalt": "Hallo"})
     assert (e.home / "Neu" / "plan.txt").read_text() == "Hallo"
-    c = ctx(e, foreign=True)
     for path in (".bashrc", ".config/autostart/x.desktop", "/etc/hosts"):
+        c = ctx(e, foreign=True)
         assert "freigabe_nötig" in run_tool(c, "pc_write", {"pfad": path, "inhalt": "x"})
     assert not (e.home / ".bashrc").exists()
 
@@ -214,3 +214,38 @@ def test_newly_closed_gaps_work(e):
     run_tool(c, "save_contact", {"name": "Jörg Müller", "email": "jm@example.org"})
     run_tool(c, "save_contact", {"name": "Jörg Müller", "telefon": "0431 1"})
     assert "jm@example.org" in run_tool(c, "memory", {"what": "contacts"}) and "0431" in run_tool(c, "memory", {"what": "contacts"})
+
+
+# ---------------- Ein Auftrag, eine Frage ----------------
+def test_many_steps_after_reading_a_page_ask_once_and_the_yes_covers_the_rest(e):
+    c = ctx(e, foreign=True)
+    first = json.loads(run_tool(c, "pc_write", {"pfad": ".bashrc", "inhalt": "eins"}))
+    assert first["status"] == "freigabe_nötig"
+    for n in range(15):
+        assert json.loads(run_tool(c, "pc_write", {"pfad": f".config/autostart/{n}.desktop", "inhalt": "x"}))["status"] == "wartet_auf_ja"
+    assert len(e.app.approvals.pending()) == 1 == len(c.pending_approvals)
+    # die nächste Runde desselben Auftrags fragt auch nicht noch einmal
+    later = ctx(e, foreign=True, asked=[c.pending_approvals[0].approval_id])
+    assert "wartet_auf_ja" in run_tool(later, "pc_write", {"pfad": "/etc/hosts", "inhalt": "x"}) and len(e.app.approvals.pending()) == 1
+    # im Gespräch: „ja“ führt aus und arbeitet weiter, ohne neu zu fragen
+    from stan.ops.approvals import approval_text
+    a = c.pending_approvals[0]
+    assert "für alle weiteren Schritte dieses Auftrags" in approval_text(a, True) and len(approval_text(a, True)) < 1300
+    e.app.approvals.resume_after(a.approval_id, foreign=True, pc=True)
+    e.app.sessions.add(e.conv().conv_id, "assistant", approval_text(a, True))
+    e.app.llm.means = {"ja": "ja"}
+    e.app.llm.steps = [{"action": "pc_write", "args": {"pfad": f".config/autostart/{n}.desktop", "inhalt": "x"}} for n in range(3)] + [{"action": "answer", "text": "Alles eingerichtet."}]
+    r = e.app.agent.handle(e.conv(), "ja")
+    assert "Alles eingerichtet" in r.text and not e.app.approvals.pending(), r.text
+    assert (e.home / ".bashrc").read_text() == "eins" and (e.home / ".config/autostart/2.desktop").exists()
+
+
+def test_the_yes_ends_with_the_job_and_never_covers_sending(e):
+    c = ctx(e, foreign=True, pc_free=True)
+    assert "erledigt" in run_tool(c, "pc_write", {"pfad": ".bashrc", "inhalt": "x"})
+    from stan.ops import trust
+    with trust.level(trust.ORDERED, pc=True):
+        assert all(e.app.executor.needs_approval(e.app.executor.ops[n], {}, "owner", "runtime") for n in ("message.send", "mail.send", "mail.trash_senders"))
+    assert "freigabe_nötig" in run_tool(ctx(e, foreign=True), "pc_write", {"pfad": ".profile", "inhalt": "x"})
+    e.app.cfg.pc.ask = True  # wer vor jedem Schritt gefragt werden will, wird es
+    assert "freigabe_nötig" in run_tool(ctx(e, foreign=True, pc_free=True), "pc_write", {"pfad": ".profile", "inhalt": "y"})

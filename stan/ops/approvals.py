@@ -60,10 +60,15 @@ class Approval:
                    r["short_code"], r["decision"], r["expires_at"], r["consumed_by_execution_id"])
 
 
-def approval_text(a: Approval) -> str:
-    """Die Freigabefrage, wie der Owner sie sieht."""
+def approval_text(a: Approval, whole: bool = False) -> str:
+    """Die Freigabefrage, wie der Owner sie sieht. whole: Das „ja“ gilt für den ganzen Auftrag (PC)."""
     from ..util import clip
-    detail = "" if a.payload.get("operation") == "calendar.create" else f"\n{clip(a.preview, 6000, 'Vorschau gekürzt, ausgeführt wird alles')}"
+    op = a.payload.get("operation") or ""
+    # Eine Mail muss man ganz lesen können, seitenlanger Programmtext hilft niemandem beim Entscheiden
+    room = 700 if op.startswith("pc.") else 1500 if op.startswith("skill") else 6000
+    detail = "" if op == "calendar.create" else f"\n{clip(a.preview, room, 'gekürzt, alles steht in der Web-Oberfläche unter Freigaben' if room < 6000 else 'Vorschau gekürzt, ausgeführt wird alles')}"
+    if whole:
+        detail += "\nDas „ja“ gilt auch für alle weiteren Schritte dieses Auftrags auf dem PC. Mails und Nachrichten an andere frage ich trotzdem einzeln."
     return f"Noch nicht ausgeführt. Freigabe nötig: {a.summary}{detail}\n„ja“ oder „nein“ genügt (auch 'ok {a.short_code}', gültig bis {a.until()})"
 
 
@@ -121,15 +126,16 @@ class Approvals:
                         "ORDER BY created_at DESC LIMIT 1", (code.upper(),))
         return Approval.from_row(r) if r else None
 
-    def resume_after(self, approval_id: str, foreign: bool = True) -> None:
-        """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter. foreign: Bis dahin wurde schon Fremdes gelesen."""
+    def resume_after(self, approval_id: str, foreign: bool = True, pc: bool = False) -> None:
+        """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter. foreign: Bis dahin wurde schon Fremdes gelesen. pc: So gefragt, dass das „ja“
+        für alle weiteren Schritte des Auftrags auf dem PC gilt."""
         with self.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"weiter:{approval_id}", "fremd" if foreign else "direkt"))
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"weiter:{approval_id}", ("fremd" if foreign else "direkt") + ("+pc" if pc else "")))
 
     def resumes(self, approval_id: str) -> str | None:
-        """„fremd“ oder „direkt“, wenn nach dem „ja“ weitergearbeitet wird, sonst None."""
+        """„fremd“ oder „direkt“, wenn nach dem „ja“ weitergearbeitet wird, mit „+pc“, wenn es für den PC im ganzen Auftrag gilt. Sonst None."""
         r = self.db.one("SELECT value FROM meta WHERE key=?", (f"weiter:{approval_id}",))
-        return (("direkt" if r["value"] == "direkt" else "fremd") if r else None)
+        return r["value"] if r else None
 
     def withdraw(self, approval_ids: list[str], why: str) -> list[Approval]:
         """Offene Anfragen zurückziehen: Damit geschieht nichts mehr. Das darf auch STAN selbst, erteilen kann er eine Freigabe nie."""

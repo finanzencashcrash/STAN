@@ -1,6 +1,7 @@
 """STAN darf an sich selbst schrauben, ohne dass er danach stumm ist."""
 
 import shutil
+import subprocess
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -143,14 +144,48 @@ def test_running_version_becomes_the_good_one(installed, monkeypatch):
 def test_lessons_come_without_questions_and_asking_still_works(course_env):  # noqa: F811
     e = course_env
     pm(e)
-    assert "Lerneinheit zum Lesen" in tool(e, was="takt", art="einheiten")["ergebnis"]["takt"]
+    assert "eine Lerneinheit, Fragen nur auf Zuruf" in tool(e, was="takt", art="einheiten")["ergebnis"]["takt"]
     seen = []
     for n in range(2):
         e.wa.texts.clear()
-        assert e.app.courses.tick(NOON + timedelta(hours=n))
+        assert e.app.courses.tick(NOON + timedelta(hours=3 * n))
         seen.append(e.wa.texts[-1])
-        assert "Neu in Projektmanagement" in seen[-1] and "Puffer schützt" in seen[-1] and "Frage 0" not in seen[-1] and not (e.conv().state or {}).get("quiz")
+        assert f"Projektmanagement, Einheit {n + 1} von" in seen[-1] and "Puffer schützt" in seen[-1] and "Frage 0" not in seen[-1] and not (e.conv().state or {}).get("quiz")
     assert seen[0] != seen[1]
     e.app.llm.steps = [{"action": "lernkurs", "args": {"was": "abfragen"}}]
     assert "Frage" in e.app.agent.handle(e.conv(), "frag mich ab").text
     assert "Frage" in tool(e, was="takt", art="fragen")["ergebnis"]["takt"]
+
+
+@pytest.mark.skipif(not shutil.which("python3.11"), reason="kein Python 3.11 hier")
+def test_every_file_compiles_with_the_python_on_the_pc():
+    """Der PC hat Python 3.11, geprüft wird sonst mit einem neueren: Dessen Schreibweisen liefen dort nicht."""
+    code = "import pathlib, sys\nfor p in pathlib.Path(sys.argv[1]).rglob('*.py'): compile(p.read_bytes(), str(p), 'exec')"
+    r = subprocess.run(["python3.11", "-I", "-c", code, str(Path(wache.__file__).parent)], capture_output=True, text=True)
+    assert not r.returncode, r.stderr
+
+
+# ---------------- Lädt, tut aber nicht mehr, was es soll ----------------
+@pytest.mark.parametrize("file, old, new", [
+    ("learning/course.py", "        return self.shown(c, u)\n", "        return self.shown(c, unit)\n"),
+    ("agent/turn.py", "        pending = self.ctx.pending_approvals\n", "        pending = self.ctx.pending_aprovals\n"),
+    ("documents/make.py", "    look = rules(css)\n    for kind", "    look = ruls(css)\n    for kind")])
+def test_a_change_that_loads_but_breaks_daily_work_is_undone(tmp_path, file, old, new):
+    folder = tmp_path / "repo"
+    shutil.copytree(Path(wache.__file__).parent, folder / "stan", ignore=shutil.ignore_patterns("__pycache__"))
+    p = folder / "stan" / file
+    text = p.read_text()
+    assert old in text
+    guard = wache.Guarded(folder)
+    p.write_text(text.replace(old, new, 1))
+    assert not wache.broken(folder), "das Laden allein merkt es nicht"
+    assert guard.undo_if_broken() and p.read_text() == text
+
+
+def test_a_good_change_stays(tmp_path):
+    folder = tmp_path / "repo"
+    shutil.copytree(Path(wache.__file__).parent, folder / "stan", ignore=shutil.ignore_patterns("__pycache__"))
+    guard = wache.Guarded(folder)
+    p = folder / "stan" / "learning" / "course.py"
+    p.write_text(p.read_text().replace("Einheit {real", "Lektion {real", 1))
+    assert guard.undo_if_broken() == "" and "Lektion {real" in p.read_text()

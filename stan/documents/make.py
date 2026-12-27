@@ -5,10 +5,14 @@ from __future__ import annotations
 import csv
 import html
 import io
+import logging
 import re
 import zipfile
+from pathlib import Path
 
 from ..util import printable
+
+log = logging.getLogger("stan.make")
 
 FORMATS = ["pdf", "docx", "pptx", "xlsx", "csv", "md", "txt"]
 _VIA = "Als {0} anlegen, mit pc_write aus=D… auf den PC legen und dort mit pc_shell umwandeln (soffice --headless --convert-to {1})"
@@ -57,6 +61,10 @@ def _cells(line: str) -> list[str]:
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
+# „27. Dezember 2026“ ist ein Datum, kein Listenpunkt
+ITEM = r"^\s*([-*•]|\d+[.)](?!\s*(?:Jan|Feb|Mär|Apr|Mai|Jun|Jul|Aug|Sep|Okt|Nov|Dez)[a-zä]*\.?\s+\d{4}))\s+(.*)"
+
+
 def blocks(text: str) -> list[tuple[str, object]]:
     """Kleiner Markdown-Umfang: Überschriften, Absätze, Listen, Tabellen. Zeilenumbrüche im Absatz bleiben (Briefe)."""
     out: list[tuple[str, object]] = []
@@ -84,11 +92,11 @@ def blocks(text: str) -> list[tuple[str, object]]:
                 i += 1
             out.append(("table", rows))
             continue
-        m = re.match(r"^\s*([-*•]|\d+[.)])\s+(.*)", line)
+        m = re.match(ITEM, line)
         if m:
             kind = "ul" if m.group(1) in "-*•" else "ol"
             items = []
-            while i < len(lines) and (n := re.match(r"^\s*([-*•]|\d+[.)])\s+(.*)", lines[i])):
+            while i < len(lines) and (n := re.match(ITEM, lines[i])):
                 items.append(n.group(2).strip())
                 i += 1
             out.append((kind, items))
@@ -125,12 +133,78 @@ def _whole_bold(s: str) -> bool:
     return bool(re.fullmatch(r"\s*(\*\*|__)((?!\1).)+\1\s*", s, re.S))
 
 
+LETTER = ("@page {margin: 25mm 20mm 20mm 25mm}\nbody {font-family: sans-serif; font-size: 11pt; line-height: 1.3}\n.empfaenger, .datum {margin-top: 12pt}\n"
+          ".betreff {margin-top: 16pt; margin-bottom: 12pt}\n.unterschrift {margin-top: 22pt}\n")
+
+
+def as_letter(text: str, css: str) -> tuple[str, str, bool]:
+    """Ein Brief bekommt den Satz eines Briefs: saubere Zeilen, Blocksatz, ohne eigene Vorgabe die übliche Einteilung. Alles andere bleibt, wie es ist."""
+    from .letter import parts, tidy
+    from .look import rules
+    if not parts(text):
+        return text, css, False
+    text = tidy(text)
+    given = rules(css)
+    block = "" if any("text-align" in given.get(k, {}) for k in ("text", "p")) else "\n.text {text-align: justify}"
+    return text, (css or LETTER) + block, True
+
+
+def _head(val: str, look: dict) -> tuple[str, str]:
+    """Der Block ganz oben, wie ihn die Vorlage hat: Name für sich, Anschrift in ebenso vielen Zeilen. Gibt (Block, Name) zurück."""
+    lines, name = val.split("\n"), ""
+    if "name" in look and len(lines) > 1:
+        name, lines = lines[0], lines[1:]
+    mark, _, count = look.get("erster", {}).get("trenner", "").partition(" ")
+    while mark and len(lines) > int(count or 1):  # das kürzeste Paar zuerst: „Straße · Ort“, „Telefon · Mail“
+        k = min(range(len(lines) - 1), key=lambda i: len(lines[i]) + len(lines[i + 1]))
+        lines[k:k + 2] = [f"{lines[k].strip()} {mark} {lines[k + 1].strip()}"]
+    return "\n".join(lines), name
+
+
+def _set(items: list, look: dict) -> list[tuple[str, object, list[str]]]:
+    """Absätze mit ihren Klassen, Kopf und Empfänger so eingeteilt wie in der Vorlage. Gilt für PDF und Word."""
+    from .look import roles
+    out = []
+    names = iter(roles([(_plain(v), k[0] == "h" or _whole_bold(v)) for k, v in items if isinstance(v, str)]))
+    for n, (kind, val) in enumerate(items, 1):
+        if not isinstance(val, str):
+            out.append((kind, val, []))
+            continue
+        role = next(names)
+        if role == "erster" and kind == "p" and "name" not in [c for _, _, cs in out for c in cs]:
+            val, name = _head(val, look)
+            out += [("p", name, ["name"])] if name else []
+        elif role == "erster" and kind == "p":
+            val = _head(val, {k: v for k, v in look.items() if k != "name"})[0]
+        elif role == "empfaenger" and "kopfzeile" in look.get(role, {}) and "\n" in val and "**" not in val:
+            val = f"**{val.split(chr(10))[0].strip()}**\n" + val.split("\n", 1)[1]
+        if role == "name" and "name" in look or role == "betreff":
+            kind = "p" if look.get(role) else kind  # sonst setzte die Überschrift ihre eigene Größe
+        out.append((kind, val, [f"b{n}"] + ([role] if role else [])))
+    return out
+
+
+def _tighter(look: dict, by: float) -> str:
+    """Zeilen und Abstände etwas enger, die Schrift erst zuletzt und nie unter 10 Punkt."""
+    def num(v: str | None, default: float) -> float:
+        m = re.match(r"[\d.]+", v or "")
+        return float(m[0]) if m else default
+    body = look.get("body", {})
+    out = [f"body {{line-height: {max(1.1, num(body.get('line-height'), 1.35) * (by + 0.03)):.2f}; font-size: {max(min(10.0, num(body.get('font-size'), 10.5)), num(body.get('font-size'), 10.5) * (1 if by > 0.93 else by + 0.06)):.1f}pt}}",
+           f"p {{margin-bottom: {num(look.get('p', {}).get('margin-bottom'), 9) * by * by:.1f}pt}}"]
+    out += [f".{k} {{" + (f"margin-top: {num(v['margin-top'], 0) * by * by:.1f}pt;" if v.get("margin-top") else "") + (f"line-height: {max(1.1, num(v['line-height'], 1.3) * by):.2f}" if v.get("line-height") else "") + "}"
+            for k, v in look.items() if (v.get("margin-top") or v.get("line-height")) and k not in ("body", "name", "erster")]
+    return "\n" + "\n".join(out)
+
+
 def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
     import pymupdf
-    from .look import classes, page_margins
+    from .look import font_files, page_margins, paper, rules
     body, store = [], pymupdf.Archive()
-    for n, (kind, val) in enumerate(blocks(text), 1):
-        cls = f' class="{" ".join(classes(n, _plain(val), kind[0] == "h" or _whole_bold(val)))}"' if isinstance(val, str) else ""
+    text, css, letter = as_letter(text, css)
+    look = rules(css)
+    for kind, val, names in _set(blocks(text), look):
+        cls = f' class="{" ".join(names)}"' if names else ""
         if kind[0] == "h":
             body.append(f"<{kind}{cls}>{_inline(val)}</{kind}>")
         elif kind == "p":
@@ -146,24 +220,41 @@ def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
                                             for c in row) + "</tr>" for r, row in enumerate(val))
             body.append(f"<table>{rows}</table>")
     top, right, bottom, left = page_margins(css)
+    ref = paper(css)
     css = ("body {margin: 0; font-family: sans-serif; font-size: 10.5pt; line-height: 1.35;} p {margin: 0 0 9pt 0;} "
            "h1 {font-size: 16pt; margin: 0 0 10pt 0;} h2 {font-size: 13pt; margin: 10pt 0 6pt 0;} "
-           "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}\n" + re.sub(r"@page\s*\{[^}]*\}", "", css))
-    story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css, archive=store)
-    buf = io.BytesIO()
-    writer = pymupdf.DocumentWriter(buf)
+           "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}\n" + re.sub(r"@page\s*\{[^}]*\}|\.\w+ \{(trenner|kopfzeile)[^}]*\}", "", css))
+    if m := re.match(r"\"([^\"]+)\"", look.get("body", {}).get("font-family", "")):
+        for (weight, style), file in font_files(m[1]).items():
+            name = f"{weight}-{style}{file[-4:]}"
+            store.add(Path(file).read_bytes(), name)
+            css += f'\n@font-face {{font-family: "{m[1]}"; font-weight: {weight}; font-style: {style}; src: url("{name}")}}'
     page = pymupdf.paper_rect("a4")
-    where = page + (left, top, -right, -bottom)
-    more = 1
-    for _ in range(3000):
-        dev = writer.begin_page(page)
-        more, _ = story.place(where)
-        story.draw(dev)
-        writer.end_page()
-        if not more:
-            break
-    writer.close()
-    doc = pymupdf.open("pdf", buf.getvalue())
+
+    def pages(extra: str) -> pymupdf.Document:
+        story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css + extra, archive=store)
+        buf = io.BytesIO()
+        writer = pymupdf.DocumentWriter(buf)
+        for _ in range(3000):
+            dev = writer.begin_page(page)
+            more, _ = story.place(page + (left, top, -right, -bottom))
+            story.draw(dev)
+            writer.end_page()
+            if not more:
+                break
+        writer.close()
+        return pymupdf.open("pdf", buf.getvalue())
+    doc = pages("")
+    if letter and len(doc) == 2:  # läuft ein Brief knapp über, rückt er zusammen, statt mit dem Gruß auf Seite zwei zu enden
+        doc = next((d for by in (0.95, 0.9, 0.85) if len(d := pages(_tighter(look, by))) == 1), doc)
+    if ref and pics and pics.load:
+        from .look import backdrop
+        try:
+            data = pics.load(ref)
+            if behind := backdrop(data, "Vorlage.pdf" if data[:4] == b"%PDF" else "Vorlage.docx"):
+                doc[0].show_pdf_page(doc[0].rect, pymupdf.open("pdf", behind), 0, overlay=False)
+        except Exception as exc:
+            log.warning("Hintergrund aus %s nicht übernommen: %s", ref, exc)
     try:
         doc.subset_fonts()
     except Exception:
@@ -172,7 +263,8 @@ def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
 
 
 def to_docx(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
-    from .look import UNITS, classes, page_margins, rules
+    from .look import UNITS, page_margins, rules
+    text, css, _ = as_letter(text, css)
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
     look = rules(css)
@@ -181,6 +273,10 @@ def to_docx(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
     def points(v: str | None, default: float) -> float:
         m = re.match(r"([\d.]+)(pt|mm|cm|in|px)?$", v or "")
         return min(72.0, max(5.0, float(m.group(1)) * UNITS[m.group(2) or ""])) if m else default
+
+    def points_of(v: str) -> float:
+        m = re.match(r"([\d.]+)(pt|mm|cm|in|px)?$", v)
+        return min(120.0, float(m[1]) * UNITS[m[2] or ""]) if m else 0.0
 
     def color(v: str | None) -> str:
         return f'<w:color w:val="{v[1:].upper()}"/>' if re.fullmatch(r"#[0-9a-fA-F]{6}", v or "") else ""
@@ -206,15 +302,17 @@ def to_docx(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
 
     def par(s: str, style: str = "", props: dict | None = None) -> str:
         align = {"right": "right", "center": "center", "justify": "both"}.get((props or {}).get("text-align", ""))
-        head = (f'<w:pStyle w:val="{style}"/>' if style else "") + (f'<w:jc w:val="{align}"/>' if align else "")
+        gap = "".join(f' w:{side}="{round(points_of(props[key]) * 20)}"' for key, side in (("margin-top", "before"), ("margin-bottom", "after")) if (props or {}).get(key))
+        if re.fullmatch(r"\d+(\.\d+)?", (props or {}).get("line-height", "")):
+            gap += f' w:line="{round(max(0.8, float(props["line-height"]) / 1.15) * 240)}" w:lineRule="auto"'
+        head = (f'<w:pStyle w:val="{style}"/>' if style else "") + (f"<w:spacing{gap}/>" if gap else "") + (f'<w:jc w:val="{align}"/>' if align else "")
         return f"<w:p>{f'<w:pPr>{head}</w:pPr>' if head else ''}{run(s, props)}</w:p>"
 
     body, media = [], {}
-    for no, (kind, val) in enumerate(blocks(text), 1):
+    for no, (kind, val, names) in enumerate(_set(blocks(text), look), 1):
         props: dict = {}
-        if isinstance(val, str):
-            for c in (kind, *classes(no, _plain(val), kind[0] == "h" or _whole_bold(val))):
-                props.update(look.get(c, {}))
+        for c in (kind, *names) if isinstance(val, str) else ():
+            props.update(look.get(c, {}))
         if kind[0] == "h":
             body.append(par(val, f"Heading{kind[1]}", props))
         elif kind == "p":

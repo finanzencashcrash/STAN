@@ -247,18 +247,20 @@ deshalb fragt STAN vorher nach. Verschiebt oder löscht er einen Termin mit Gäs
 
 ## Lernkurse (lernkurs)
 
-„Mach mir aus D3 einen Lernkurs, Klausur am 20. Februar, 20 Minuten am Tag“ oder ohne Buch: „Bring mir Spanisch bei, Anfänger, für den Urlaub“.
+„Mach mir aus D3 einen Lernkurs, Klausur am 20. Februar“ oder ohne Buch: „Bring mir Spanisch bei, Anfänger, für den Urlaub“.
 
-- Ein Buch wird entlang seines Inhaltsverzeichnisses in kleine Einheiten zerlegt. Je Einheit gibt es eine Erklärung, Fragen und Anwendungsfälle, nur aus dem Buch und
-  mit Seite. Vorbereitet werden immer nur die nächsten zwei Einheiten. Ohne Buch kommt der Stoff aus dem Wissen des Modells und kann Fehler enthalten.
-- **Von selbst:** Zu Beginn stündlich eine Frage zwischen 9 und 20 Uhr. „Frag mich alle 30 Minuten“, „nur Mo bis Fr“, „20 Fragen am Tag“, „Pause bis Montag“, „hör auf zu fragen“.
-  „Schick mir statt Fragen die Lerneinheiten, abfragen nur, wenn ich es sage“: Dann kommt im Takt jedes Mal die nächste Erklärung.
-  Solange eine Frage offen ist, kommt keine neue; nach drei Stunden verfällt sie. Du kannst zwischendurch alles andere schreiben.
+- **STAN bringt dir den Stoff bei.** Eine Einheit ist Unterricht: worum es geht, der Stoff Schritt für Schritt, jeder Fachbegriff erklärt, ein durchgespieltes Beispiel, das Wichtigste
+  zum Schluss. Abgefragt wirst du nur, wenn du es willst („frag mich ab“, „Probeklausur“), und nur über Einheiten, die du schon hattest.
+- **Ein Buch** wird an seinen eigenen Überschriften zerlegt, jede Einheit behandelt einen abgeschlossenen Abschnitt. Inhaltsverzeichnis und Kopfzeilen fallen weg. Zahlen, die nicht im
+  Buch stehen, werden aus der Erklärung gestrichen. Ohne Buch kommt der Stoff aus dem Wissen des Modells und kann Fehler enthalten.
+- **Von selbst:** Zu Beginn alle drei Stunden die nächste Einheit, zwischen 9 und 20 Uhr. „Jeden Morgen um 8 eine“, „alle 30 Minuten“, „nur Mo bis Fr“, „Pause bis Montag“.
+  „Frag mich dazwischen auch ab“ mischt Fragen zu schon Gelerntem dazu, „nur noch Einheiten“ stellt das wieder ab.
+- **Auf Zuruf:** „Nächste Einheit“, „Einheit 4 noch einmal“, „das mit dem Puffer verstehe ich nicht“, „mach mir ein Skript aus allem bisher“ (PDF).
 - **Mehrere Kurse** wechseln sich ab. „Ab jetzt nur Projektmanagement und Spanisch“ pausiert die übrigen, „wieder alles abwechselnd“ holt sie zurück, „Spanisch doppelt so oft“ geht auch.
-- Nicht Gewusstes kommt schneller wieder, vor der Prüfung kommt alles noch einmal. Verpasste Tage verteilen sich neu. Reicht der Takt nicht bis zur Prüfung, sagt STAN das.
-- „Das verstehe ich nicht“ → er erklärt es aus dem Buch, die Frage bleibt offen. „Heute nur Kapitel 3“, „Wo hänge ich?“, „Probeklausur“, „das war doch richtig“.
+- Beim Abfragen kommt nicht Gewusstes schneller wieder, vor der Prüfung alles noch einmal. Reicht der Takt nicht bis zur Prüfung, sagt STAN das.
+- Kurse aus der Zeit davor (kurze Erklärung und Fragen) beginnen nach der Aktualisierung einmal von vorn als Unterricht. Die alten Karten ruhen, gelöscht wird nichts.
 
-Aufbau: `stan/learning/course.py`, Tests `tests/test_course.py`.
+Aufbau: `stan/learning/course.py`, das Zerlegen eines Buchs in `syllabus.py`, Tests `tests/test_course.py`.
 
 ## Lernkarten
 
@@ -352,6 +354,9 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
 
 **Dateien erstellen** (`create_file`): Was jemand liest oder bekommt, wird ein PDF, zum Bearbeiten Word, Tabellen als Excel; md nur auf Wunsch.
 - „Mach daraus ein PDF“ wandelt ein vorhandenes Dokument um, ohne den Text neu zu schreiben.
+- **Briefe sehen aus wie deiner.** Hast du STAN ein eigenes Anschreiben geschickt (PDF oder Word), nimmt er es bei jedem Brief von selbst zum Vorbild: Schrift, Farben, Linien, Absenderkopf,
+  Datum, Betreff, Abstände, Blocksatz. Fehlen im Text Absender, Datum oder der Name unter dem Gruß, ergänzt er sie von dort. Was hinter der Unterschrift steht (Prüfvermerke), kommt nicht in
+  die Datei. Getrennte oder zusammengeklebte Wörter setzt er zusammen oder auseinander, läuft der Brief knapp über, rückt er auf eine Seite. Ein neueres eigenes Anschreiben löst das alte ab.
 - „Nimm D9 als Vorlage“: STAN misst Seitenränder, Schriftart, Größe, Zeilenabstand, Farben und die Anordnung von Absender, Datum und Betreff an einer PDF- oder
   Word-Datei und wendet sie an. Übernommen wird die Art der Schrift (mit oder ohne Serifen), nicht die genaue; Logos, Bilder und mehrere Spalten gehen nicht.
   Steht die Gestaltung nur beschrieben in einem Text, setzt er sie selbst um. Beim späteren Ändern bleibt sie erhalten.
@@ -514,6 +519,8 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
   trotzdem: STAN sieht sich mit `skill_show` die Beschreibung aus dieser Datei an, liest die Programmdateien und schlägt Verbesserungen vor. Eigene Änderungen
   am Programm behält `deploy/update.sh`. Lädt STAN nach einer Änderung nicht mehr, gilt sie nicht: Der Programmordner ist sofort wieder wie vorher. Ist trotzdem eine kaputte
   Fassung installiert, holt die Wache (`stan/wache.py`) vor dem Start die letzte zurück, die funktioniert hat, und STAN sagt dir das. Passen sie nicht mehr zur neuen Version, legt es sie beiseite und sagt es.
+- Ändert STAN sein eigenes Programm, muss es danach nicht nur laden, sondern im Probelauf (`stan/probe.py`) antworten, Dateien erstellen, eine Lerneinheit bringen und vor dem Senden fragen.
+  Sonst ist die Änderung sofort zurückgenommen.
 - Feste Vorgaben je Schritt gehen auch: „als PDF“, „mit D9 als Vorlage“, „Lebenslauf D5 immer anhängen“.
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
@@ -633,6 +640,8 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
   vergessen, Anleitungen speichern oder löschen, Entwürfe und Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
   Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
   Termine immer bestätigen: `google: {confirm_events: true}`.
+- **Ein Auftrag, eine Frage:** Braucht ein Auftrag vollen Zugriff auf den PC, fragt STAN einmal. Dein „ja“ gilt dann für alle weiteren Schritte dieses Auftrags auf dem PC, das steht so in der
+  Frage. Der nächste Auftrag fragt wieder, Mails und Nachrichten an andere fragen immer einzeln. Wer jeden Befehl einzeln sehen will: `pc: {ask: true}`.
 - Ein „ja“ gilt für alles, was in derselben Nachricht zur Freigabe stand; einzeln geht es mit dem Code. Danach arbeitet STAN von selbst weiter, auch wenn du in
   der Web-Oberfläche freigibst.
 - STAN sieht alle offenen Freigaben und kann sie zurückziehen, wenn sie sich erledigt haben. Fragt er zur selben Sache noch einmal (neue Fassung eines Skills, eines Entwurfs, eines

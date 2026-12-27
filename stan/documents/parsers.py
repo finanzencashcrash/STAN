@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from ..util import unwrapped
 from . import apart, ocr, office
 
 log = logging.getLogger("stan.documents")
@@ -224,7 +225,7 @@ def parse_pdf(data: bytes, filename: str) -> Parsed:
     without, spent = 0, 0.0
     for i, page in enumerate(doc, start=1):
         apart.alive()
-        text, heading = page.get_text("text").strip(), ""
+        text, heading = unwrapped(page.get_text("text")).strip(), ""
         if len(text) < 20 or _is_scan(page, text):
             seen = _ocr_page(page) or ""
             if len(seen) > len(text):
