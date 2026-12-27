@@ -29,7 +29,8 @@ from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, LEVEL
 from ..procs import finish
-from ..util import iso, sha256_bytes
+from ..util import clip, iso, sha256_bytes
+from ..wache import Guarded
 
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
                 ".config/borg", ".mozilla", ".thunderbird", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
@@ -246,6 +247,9 @@ def _unasked(app) -> bool:
     return not app.cfg.pc.ask and LEVEL.get() >= DIRECT
 
 
+BROKE_ITSELF = "Damit würde STAN nicht mehr laufen, sein Programmordner ist wieder wie vorher: {}"
+
+
 def _call(fn, *a):
     try:
         return fn(*a)
@@ -253,8 +257,18 @@ def _call(fn, *a):
         raise OperationError(str(exc)) from exc
 
 
+def _own_program() -> Guarded:
+    from ..services.about import repo
+    return Guarded(repo())
+
+
 def _shell(app, a, scope):
-    return OpResult(_call(app.pc.run, a["befehl"], a.get("ordner"), bool(a.get("aendern")), bool(a.get("bereich")), a.get("minuten")), target_ref="pc")
+    change, area = bool(a.get("aendern")), bool(a.get("bereich"))
+    own = _own_program() if change and not area else None  # im Arbeitsbereich ist der Programmordner ohnehin nur lesbar
+    out = _call(app.pc.run, a["befehl"], a.get("ordner"), change, area, a.get("minuten"))
+    if own and (why := own.undo_if_broken()):
+        raise OperationError(f"{BROKE_ITSELF.format(why)}\nAusgabe des Befehls:\n{clip(out['ausgabe'], 1500)}")
+    return OpResult(out, target_ref="pc")
 
 
 def _shell_describe(app, a, scope):
@@ -322,7 +336,11 @@ def _content(app, a, scope) -> tuple[Path, str | bytes]:
 def _write(app, a, scope):
     p, text = _new_text(app, a, scope)
     own = p == app.cfg.config_path.resolve()
+    from ..services.about import repo
+    mine = _own_program() if p.suffix == ".py" and (root := repo()) and root / "stan" in p.parents else None
     saved = _call(app.pc.write, p, text)
+    if mine and (why := mine.undo_if_broken()):
+        raise OperationError(BROKE_ITSELF.format(why))
     return OpResult({"pfad": str(p), "byte" if isinstance(text, bytes) else "zeichen": len(text), **({"alte_fassung": "gesichert, zurückholen mit zurueck=true"} if saved else {}),
                      **({"hinweis": "Gilt nach dem Neustart: selbstkontrolle was=neustart dienst=stan, deine Antwort geht vorher raus."} if own else {})},
                     target_ref=f"pc:{p}")

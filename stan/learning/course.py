@@ -5,6 +5,7 @@
 - Was drankommt, rechnet das Programm: fällige Wiederholungen, dann Neues; bis zur Prüfung so verteilt, dass Zeit zum Wiederholen bleibt.
   Verpasste Tage verteilen sich von selbst, weil jeden Tag neu gerechnet wird.
 - Takt: alle N Minuten eine Frage per WhatsApp, reihum aus den aktiven Kursen (nach Gewicht). Eine offene Frage wird nicht zugedeckt.
+  Mit art="einheiten" kommt stattdessen jedes Mal die nächste Erklärung, abgefragt wird dann nur auf Zuruf.
 Fragen, Bewerten und Wiederholungsplan liegen in cards.py.
 """
 
@@ -20,7 +21,7 @@ from ..util import BERLIN, clip, iso
 
 LATER = "9999-12-31"  # Karten einer Einheit, die noch nicht dran war
 AHEAD, OUTLINE, CARDS, OPEN_S, MAX_CHARS = 2, 20, 6, 3 * 3600, 9000
-RHYTHM = {"an": False, "minuten": 60, "von": "09:00", "bis": "20:00", "fragen": 1, "tage": [0, 1, 2, 3, 4, 5, 6], "pause_bis": ""}
+RHYTHM = {"an": False, "minuten": 60, "von": "09:00", "bis": "20:00", "fragen": 1, "art": "fragen", "tage": [0, 1, 2, 3, 4, 5, 6], "pause_bis": ""}
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS courses (
          id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, title TEXT NOT NULL, document_id TEXT, goal TEXT NOT NULL DEFAULT '', exam TEXT NOT NULL DEFAULT '',
@@ -330,6 +331,24 @@ class Courses:
             return intro, cards[0]
         return None
 
+    def next_lesson(self, scope: str) -> str:
+        """Die nächste vorbereitete Einheit, nur zum Lesen. Leer, wenn gerade keine bereit ist."""
+        active = self.list(scope, "aktiv")
+        ready = [(c, u) for c in active if (u := next((u for u in self.units(c, "bereit") if self.in_focus(c, u)), None))]
+        if not ready:
+            self.prepare_ahead()
+            return ""
+        for c, _ in ready:
+            c["credit"] += c["weight"]
+        c, u = min(ready, key=lambda x: (-x[0]["credit"], x[0]["id"]))
+        c["credit"] -= sum(x["weight"] for x, _ in ready)
+        with self.db.tx() as t:
+            for x, _ in ready:
+                t.execute("UPDATE courses SET credit=? WHERE id=?", (max(-10.0, min(10.0, x["credit"])), x["id"]))
+        text = self.open(c, u)
+        self.prepare_ahead()
+        return text
+
     # ---------------- Takt ----------------
     def tick(self, now: datetime | None = None) -> bool:
         """Im Takt eine Frage stellen. True, wenn etwas rausging."""
@@ -353,6 +372,12 @@ class Courses:
             q = (conv.state or {}).get("quiz")
             if q and (not q.get("takt") or time.time() < q["bis"]):
                 return False
+            if r["art"] == "einheiten":
+                text = self.next_lesson("owner")
+                if not text:
+                    return False
+                self._meta("lernen:zuletzt", str(now.timestamp()))
+                return self._send(text, "STAN: Lerneinheit")
             skip: set[str] = set()
             intros, cards, opened = [], [], set()
             for _ in range(r["fragen"]):
@@ -368,7 +393,10 @@ class Courses:
             text = "".join(x + "\n\n" for x in intros) + app.learning.begin(conv, [k["card_id"] for k in cards], takt=True, bis=time.time() + OPEN_S)
         finally:
             turn.release()
-        app.channels.notify_owner(text, push="STAN: Lernfrage", push_kind="reminders", remember=text)
+        return self._send(text, "STAN: Lernfrage")
+
+    def _send(self, text: str, push: str) -> bool:
+        self.app.channels.notify_owner(text, push=push, push_kind="reminders", remember=text)
         return True
 
     # ---------------- Erklären und Probeklausur ----------------
@@ -412,13 +440,14 @@ class Courses:
         if days < 0:
             return "Der Prüfungstermin ist vorbei."
         left = sum(self.in_focus(c, u) for u in self.units(c, "offen", "bereit"))
-        need = math.ceil(left * CARDS * 2 / max(1, days))
         r = self.rhythm()
+        lessons = r["art"] == "einheiten"
+        need = math.ceil(left * (1 if lessons else CARDS * 2) / max(1, days))
         minutes = (datetime.strptime(r["bis"], "%H:%M") - datetime.strptime(r["von"], "%H:%M")).seconds // 60
         share = c["weight"] / max(1, sum(x["weight"] for x in self.list(c["scope"], "aktiv"))) if c["status"] == "aktiv" else 0
-        have = int((minutes // r["minuten"] + 1) * r["fragen"] * share * len(r["tage"]) / 7) if r["an"] else 0
-        text = f"Noch {days} Tage bis zur Prüfung, dafür sind etwa {need} Fragen am Tag nötig."
-        return text + (f" Der Takt bringt nur etwa {have}: öfter fragen, mehr Fragen auf einmal oder zwischendurch „frag mich ab“." if need > have else " Der Takt reicht.")
+        have = int((minutes // r["minuten"] + 1) * (1 if lessons else r["fragen"]) * share * len(r["tage"]) / 7) if r["an"] else 0
+        text = f"Noch {days} Tage bis zur Prüfung, dafür sind etwa {need} {'Einheiten' if lessons else 'Fragen'} am Tag nötig."
+        return text + (f" Der Takt bringt nur etwa {have}: {'kürzerer Abstand' if lessons else 'öfter fragen, mehr Fragen auf einmal oder zwischendurch „frag mich ab“'}." if need > have else " Der Takt reicht.")
 
     def overview(self, c: dict) -> dict:
         units = self.units(c)

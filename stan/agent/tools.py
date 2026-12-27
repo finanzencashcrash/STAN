@@ -26,6 +26,8 @@ from ..tables.store import TableQueryError
 from ..util import MAIL, clip, first, fold, mail_in, phone, phone_in, reason
 from .inputs import check_dates, clean, date_fields
 
+log = logging.getLogger("stan.tools")
+
 
 @dataclass
 class TurnContext:
@@ -1759,10 +1761,10 @@ TOOLS.update({t.name: t for t in [
     Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
-    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen: fragt von selbst regelmäßig ab, erklärt, wiederholt Schwaches, plant bis zur Prüfung. "
-         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen, aendern (kurs + was neu ist; kapitel = nur diese, [] = wieder alle; "
-         "gewicht = kommt öfter dran; status), nur (kurse = nur diese laufen), alle (wieder alle), takt (alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
-         "von, bis, tage, an, pause_bis; 10 Minuten Lernen sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (letzte Bewertung war zu streng), loeschen.",
+    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen: erklärt und fragt im Takt, plant bis zur Prüfung. "
+         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), zeigen, aendern (kurs + Neues; kapitel = nur diese, [] = alle; "
+         "gewicht = kommt öfter dran; status), nur (kurse = nur diese), alle, takt (alle_minuten oder fragen_am_tag, fragen = Fragen auf einmal, "
+         "art = einheiten: Erklärungen statt Fragen; von, bis, tage, an, pause_bis; 10 Minuten sind etwa 8 Fragen), abfragen (jetzt üben), probeklausur, war_richtig (Bewertung zu streng), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
     Tool("research", "Gründliche Recherche im Hintergrund, Bericht kommt später.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["thema"], "properties": {
@@ -1783,6 +1785,16 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_guest
               "kairos_read", "kairos_capture", "kairos_plan", "keep_working", "work_list", "background_tasks", "selbstkontrolle", "bewerbungen", "vertraege", "lebensplan", "make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs", "research"]
 # bewusst nicht dabei, mit Grund – ein Test prüft, dass sonst kein Werkzeug vergessen wird
 NOT_OFFERED = {"mail_ads": "ads_scan kann dasselbe für mehr Mails"}
+
+
+def _works(tool: Tool, ctx) -> bool:
+    """Ein Werkzeug, dessen Baustein nicht lädt, fehlt eben, statt dass gar keine Antwort mehr kommt."""
+    try:
+        tool.schema(ctx)
+        return True
+    except Exception:
+        log.exception("Werkzeug %s ist kaputt und bleibt solange weg", tool.name)
+        return False
 
 
 def tools_for(app, role: str) -> list[Tool]:
@@ -1810,7 +1822,8 @@ def tools_for(app, role: str) -> list[Tool]:
         off |= {n for n in ALL_TOOLS if n.startswith("skill_")}
     if not app.cfg.learning.enabled:
         off |= {"make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs"}
-    out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS]
+    probe = TurnContext(app, None, "owner", "runtime", touched_docs=[])
+    out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS and _works(TOOLS[n], probe)]
     return [t for t in out if not t.owner_only] if role == "shared" else out
 
 

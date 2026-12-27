@@ -80,6 +80,8 @@ def cmd_serve(args) -> int:
     from .services.worker import Worker
     from .web.server import create_app
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from . import wache
+    wache.load_all()
     app = _app(args)
     if app.cfg.whatsapp.enabled:
         from .channels.whatsapp import WhatsAppChannel
@@ -95,6 +97,9 @@ def cmd_serve(args) -> int:
     from .services import heal
     ending = threading.Event()
     threading.Thread(target=heal.guard, args=(app, ending), name="stan-waechter", daemon=True).start()
+    threading.Thread(target=wache.proven, args=(ending,), name="stan-wache", daemon=True).start()
+    if why := wache.report():
+        app.channels.notify_owner(f"Die zuletzt eingespielte Fassung von mir war kaputt ({why}). Ich laufe wieder mit der letzten, die funktioniert hat.", push="STAN: Wieder da")
     from .llm import warm
     threading.Thread(target=warm.startup, args=(app,), name="stan-warmup", daemon=True).start()
     api = create_app(app, worker)

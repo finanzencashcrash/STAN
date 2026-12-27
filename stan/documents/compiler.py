@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from .. import PIPELINE_VERSION
+from ..llm.client import LLMBadOutput
 from ..util import approx_tokens, sha256_bytes
 
 SECTIONS = ["Definitionen", "Modelle und Formeln", "Best Practices", "Zusammenhänge", "Risiken", "Prüfungsrelevanz",
@@ -91,7 +92,10 @@ def compile_document(app, scope: str, document_id: str) -> list[str]:
         msgs = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"Dokument: {m['title']} ({document_id}), Teil {i}/{len(batches)}\n\n"
                                             f"<dokument>\n{source}\n</dokument>"}]
-        out = app.llm.json(msgs, schema, max_tokens=2500, priority="background", wait_s=900)
+        try:
+            out = app.llm.json(msgs, schema, max_tokens=2500, priority="background", wait_s=900)
+        except LLMBadOutput:  # dichter Abschnitt, der Platz reichte nicht: mit mehr davon noch einmal
+            out = app.llm.json(msgs, schema, max_tokens=6000, priority="background", wait_s=900)
         missing = verify_numbers(out, source)
         sections = dict(out["sections"])
         if missing:

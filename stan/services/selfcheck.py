@@ -273,7 +273,9 @@ class SelfCheck:
             for x in self.history():
                 if x.get("stelle") and x["wo"].startswith("stan") and x["ts"] > since:
                     own = next((s for s in reversed(x["stelle"]) if "stan/" in s), x["stelle"][-1])
-                    count[k] = count.get(k := f"{x['fehler'].split(':')[0]} in {own}", 0) + 1
+                    # Lädt eine Datei nicht, knallt es überall, wo sie gebraucht wird: Das ist ein Fehler, nicht einer je Stelle
+                    what = x["fehler"].split(":")[0]
+                    count[k] = count.get(k := what if what in ("IndentationError", "SyntaxError", "TabError") else f"{what} in {own}", 0) + 1
             out += [(f"fehler:{k}", f"Derselbe Programmfehler ist heute {n}-mal aufgetreten ({k}).") for k, n in count.items() if n >= 10]
         free = app.resources.snapshot()["disk_free_pct"]
         if free < min(5, app.cfg.resources.disk_warn_pct):

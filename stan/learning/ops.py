@@ -102,7 +102,7 @@ def _course_new(app, a, scope):
         raise OperationError(str(exc)) from exc
     if a.get("gewicht") or a.get("kapitel"):
         c = cs.change(c, weight=a.get("gewicht"), focus=a.get("kapitel"))
-    if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen")):
+    if any(a.get(k) is not None for k in ("alle_minuten", "fragen_am_tag", "von", "bis", "tage", "fragen", "art")):
         _set_rhythm(cs, a)
     return OpResult({**cs.overview(c), "takt": rhythm_text(cs.rhythm()), "hinweis": "Die erste Einheit wird gerade vorbereitet, danach kommen die Fragen von selbst. „frag mich ab“ geht jederzeit."}, target_ref=c["kurs"])
 
@@ -154,15 +154,16 @@ def _set_rhythm(cs, a: dict) -> dict:
     von, bis = a.get("von") or r["von"], a.get("bis") or r["bis"]
     if von >= bis:
         raise OperationError(f"Das Zeitfenster {von} bis {bis} ist leer (über Mitternacht geht nicht)")
-    return cs.set_rhythm(an=a.get("an", True), minuten=_minutes(a, r), von=a.get("von"), bis=a.get("bis"), fragen=a.get("fragen"),
+    return cs.set_rhythm(an=a.get("an", True), minuten=_minutes(a, r), von=a.get("von"), bis=a.get("bis"), fragen=a.get("fragen"), art=a.get("art"),
                          tage=sorted(DAYS.index(t) for t in a["tage"]) if a.get("tage") else None, pause_bis=a.get("pause_bis", "" if a.get("an") else None))
 
 
 def rhythm_text(r: dict) -> str:
     if not r["an"]:
-        return "aus, es kommen keine Fragen von selbst"
+        return "aus, es kommt nichts von selbst"
     days = "täglich" if len(r["tage"]) == 7 else ", ".join(DAYS[i] for i in r["tage"])
-    return f"alle {r['minuten']} Minuten {r['fragen']} Frage{'n' if r['fragen'] > 1 else ''}, {days} von {r['von']} bis {r['bis']}" + (f", Pause bis {r['pause_bis']}" if r["pause_bis"] else "")
+    what = "eine Lerneinheit zum Lesen, Fragen nur auf Zuruf" if r["art"] == "einheiten" else f"{r['fragen']} Frage{'n' if r['fragen'] > 1 else ''}"
+    return f"alle {r['minuten']} Minuten {what}, {days} von {r['von']} bis {r['bis']}" + (f", Pause bis {r['pause_bis']}" if r["pause_bis"] else "")
 
 
 DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
@@ -172,7 +173,7 @@ _TIME = {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"}
 COURSE_ARGS = {
     "titel": {"type": "string", "minLength": 2, "maxLength": 80}, "document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"}, "ziel": {"type": "string", "maxLength": 400},
     "pruefung": _DAY, "gewicht": {"type": "integer", "minimum": 1, "maximum": 5}, "kapitel": {"type": "array", "maxItems": 12, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
-    "status": {"enum": ["aktiv", "pausiert"]}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": KU}, "an": {"type": "boolean"},
+    "status": {"enum": ["aktiv", "pausiert"]}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": KU}, "an": {"type": "boolean"}, "art": {"enum": ["fragen", "einheiten"]},
     "alle_minuten": {"type": "integer", "minimum": 5, "maximum": 1440}, "fragen_am_tag": {"type": "integer", "minimum": 1, "maximum": 150}, "fragen": {"type": "integer", "minimum": 1, "maximum": 10},
     "von": _TIME, "bis": _TIME, "tage": {"type": "array", "minItems": 1, "maxItems": 7, "uniqueItems": True, "items": {"enum": DAYS}}, "pause_bis": _DAY}
 

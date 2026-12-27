@@ -252,6 +252,7 @@ deshalb fragt STAN vorher nach. Verschiebt oder löscht er einen Termin mit Gäs
 - Ein Buch wird entlang seines Inhaltsverzeichnisses in kleine Einheiten zerlegt. Je Einheit gibt es eine Erklärung, Fragen und Anwendungsfälle, nur aus dem Buch und
   mit Seite. Vorbereitet werden immer nur die nächsten zwei Einheiten. Ohne Buch kommt der Stoff aus dem Wissen des Modells und kann Fehler enthalten.
 - **Von selbst:** Zu Beginn stündlich eine Frage zwischen 9 und 20 Uhr. „Frag mich alle 30 Minuten“, „nur Mo bis Fr“, „20 Fragen am Tag“, „Pause bis Montag“, „hör auf zu fragen“.
+  „Schick mir statt Fragen die Lerneinheiten, abfragen nur, wenn ich es sage“: Dann kommt im Takt jedes Mal die nächste Erklärung.
   Solange eine Frage offen ist, kommt keine neue; nach drei Stunden verfällt sie. Du kannst zwischendurch alles andere schreiben.
 - **Mehrere Kurse** wechseln sich ab. „Ab jetzt nur Projektmanagement und Spanisch“ pausiert die übrigen, „wieder alles abwechselnd“ holt sie zurück, „Spanisch doppelt so oft“ geht auch.
 - Nicht Gewusstes kommt schneller wieder, vor der Prüfung kommt alles noch einmal. Verpasste Tage verteilen sich neu. Reicht der Takt nicht bis zur Prüfung, sagt STAN das.
@@ -511,7 +512,8 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
   Benutzt eine Prüfaufgabe den Skill, zieht sie bei einem neuen Namen mit um. Ein Ablauf hat bis zu 20 Schritte.
 - **Fest eingebaute Funktionen** (Lebensplan, Lernkarten, Recherche, Prüfaufgaben …) sind Teil des Programms. „Prüf mal, wie gut der Lebensplan arbeitet“ geht
   trotzdem: STAN sieht sich mit `skill_show` die Beschreibung aus dieser Datei an, liest die Programmdateien und schlägt Verbesserungen vor. Eigene Änderungen
-  am Programm behält `deploy/update.sh`. Passen sie nicht mehr zur neuen Version, legt es sie beiseite und sagt es.
+  am Programm behält `deploy/update.sh`. Lädt STAN nach einer Änderung nicht mehr, gilt sie nicht: Der Programmordner ist sofort wieder wie vorher. Ist trotzdem eine kaputte
+  Fassung installiert, holt die Wache (`stan/wache.py`) vor dem Start die letzte zurück, die funktioniert hat, und STAN sagt dir das. Passen sie nicht mehr zur neuen Version, legt es sie beiseite und sagt es.
 - Feste Vorgaben je Schritt gehen auch: „als PDF“, „mit D9 als Vorlage“, „Lebenslauf D5 immer anhängen“.
 - `/skills` listet alle Skills, `/skill NAME` zeigt einen, `/skill NAME EINGABE` startet ihn.
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.

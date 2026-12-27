@@ -165,7 +165,11 @@ class Agent:
 
     def _quiz(self, conv, text: str) -> tuple[Reply | None, str]:
         """Läuft eine Abfrage, ist die Nachricht meist die Antwort darauf. Sonst nur der Hinweis, dass die Karte noch wartet."""
-        quiz = self.app.learning.waiting(conv)
+        try:
+            quiz = self.app.learning.waiting(conv)
+        except Exception:
+            log.exception("Lernen ist kaputt, das Gespräch geht ohne weiter")
+            return None, ""
         if not quiz or text.startswith(("/", "!")) or OK_CODE.match(text):
             return None, ""
         if (out := self.app.learning.answer(conv, text)) is not None:
@@ -200,12 +204,27 @@ class Agent:
         if len(shown) == 1:
             return self._decide_and_go(conv, shown[0], bool(yes), on_token)
         later = [how for c in shown if (a := self.app.approvals.by_code(c)) and (how := self.app.approvals.resumes(a.approval_id))]
-        text = "\n\n".join(self._decide(conv, c, bool(yes)) for c in shown)
+        text = "\n\n".join(self._decide_all(conv, shown, bool(yes)))
         if not (yes and later):
             return Reply(text)
         reply = Turn(self, conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign="fremd" in later).run()
         reply.text = f"{text}\n\n{reply.text}"
         return reply
+
+    def _decide_all(self, conv, codes: list[str], approve: bool) -> list[str]:
+        """Mehrere auf einmal, der Reihe nach. Befehle und Dateien auf dem PC bauen meist aufeinander auf: Geht einer schief, bleiben die übrigen davon liegen."""
+        out, stopped = [], False
+        for c in codes:
+            a = self.app.approvals.by_code(c)
+            on_pc = bool(a) and str(a.payload.get("operation", "")).startswith("pc.")
+            if approve and stopped and on_pc:
+                self.app.approvals.withdraw([a.approval_id], "davor ging etwas schief")
+                out.append(f"Nicht ausgeführt, weil davor etwas schiefging: {a.summary}")
+                continue
+            said = self._decide(conv, c, approve)
+            out.append(said)
+            stopped = stopped or on_pc and (not said.startswith("Erledigt") or bool(re.search(r"^Exit (?!0$)\S+$", said, re.M)))
+        return out
 
     def _look(self, conv, filename: str, data: bytes, question: str, doc_id: str | None) -> str | None:
         """Bild mit lokalem Vision-Modell beschreiben; Beschreibung optional als durchsuchbares Dokument ablegen."""

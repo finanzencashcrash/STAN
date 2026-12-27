@@ -7,6 +7,9 @@ StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=%h
+# lädt das Programm nicht mehr, kommt die letzte gute Fassung zurück (stan/wache.py)
+ExecStartPre=-%h/.local/share/stan/venv/bin/python %h/.local/share/stan/wache.py
+TimeoutStartSec=300
 ExecStart=%h/.local/share/stan/venv/bin/stan serve
 Restart=always
 RestartSec=5
