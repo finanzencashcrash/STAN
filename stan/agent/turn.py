@@ -118,7 +118,7 @@ class Turn:
             standing.rewrite(app, conv)
         refs = " ".join(dict.fromkeys(QREF.findall(quoted.upper()))) if quoted else ""
         self.docs = broker.resolve_working_set(app, conv, f"{r.text} {refs}".strip(), new_docs)
-        self.tools = tools_for(app, conv.role)
+        self.tools = tools_for(app, conv.role, conv)
         self.n_ctx, self.slot = llm.context_tokens, conv.slot(llm.slots)
         self.answer_tokens = r.max_tokens or llm.max_answer_tokens
         self.inline = agent.inline(self.tools, self.answer_tokens)

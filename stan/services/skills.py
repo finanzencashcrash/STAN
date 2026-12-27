@@ -24,7 +24,7 @@ import jsonschema
 
 from ..schemas import fits
 from ..ops import undo
-from ..ops.trust import OWN, below
+from ..ops.trust import DIRECT, OWN, below
 from ..util import atomic_write_text, iso
 
 log = logging.getLogger("stan.skills")
@@ -39,6 +39,7 @@ SKILL_TOOLS = ["web_open", "web_search", "search", "read_document", "mail_search
                "mail_mark", "task_done", "change_reminder", "change_record", "project_write", "record_decision", "name_document", "memory", "learning_stats", "make_cards", "bewerbungen", "vertraege", "erweiterung", "programm"]
 # Was in einem festen Schritt nicht geht, mit Grund – ein Test prüft, dass nichts stillschweigend fehlt
 NOT_A_STEP = {
+    "person": "Arbeit für andere läuft im Gespräch, in deren eigenem Bereich",
     **dict.fromkeys(["mail_trash", "mail_trash_senders", "mail_draft_delete", "calendar_delete", "remove_document", "forget", "cancel_reminder", "cards_delete", "skill_delete"],
                     "Löschen gehört nicht in eine feste Kette"),
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
@@ -391,7 +392,11 @@ def register(ex) -> None:
         return f"Skill „{g['name']}“ " + (f"von {src['repo']} lernen" if src else "speichern"), "\n".join(lines)
 
     def _guide_approval(app, a, scope, role):
-        return bool((a.get("guide") or {}).get("source")) or below(OWN)(app, a, scope, role)
+        g = a.get("guide") or {}
+        if not g.get("source"):
+            return below(OWN)(app, a, scope, role)
+        from .learn import was_shown  # schon vorgestellt und jetzt ausgesucht: Das war die Zustimmung. Sonst zeigt die Freigabe, was übernommen würde
+        return below(DIRECT)(app, a, scope, role) or not was_shown(app, g)
 
     def _delete(app, a, scope):
         try:

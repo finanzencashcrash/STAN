@@ -285,6 +285,9 @@ def _target(app, a, scope) -> Path:
     return p
 
 
+WHO = ("owner_numbers", "shared_contacts", "allow_groups", "self_chat")
+
+
 def _checked(app, p: Path, data: str) -> None:
     """Einstellungen, mit denen STAN nicht mehr startet, gar nicht erst schreiben."""
     from ..config import load_config
@@ -292,7 +295,11 @@ def _checked(app, p: Path, data: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
-        load_config(name)
+        new = load_config(name)
+        if any(getattr(new.whatsapp, k) != getattr(app.cfg.whatsapp, k) for k in WHO) or new.web.password_hash != app.cfg.web.password_hash:
+            raise OperationError("Wer Besitzer ist und wer schreiben darf, ändere ich nicht in den Einstellungen. Andere Personen mit eigenem Bereich: Werkzeug person was=anlegen")
+    except OperationError:
+        raise
     except Exception as exc:
         raise OperationError(f"So startet STAN nicht mehr, nichts geändert: {str(exc)[:300]}") from exc
     finally:

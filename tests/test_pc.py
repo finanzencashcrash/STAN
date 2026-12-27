@@ -195,7 +195,7 @@ def test_everything_can_be_created_read_changed_and_removed(thing):
 
 
 def test_no_operation_is_out_of_reach(e):
-    source = Path(TOOLS["pc_read"].run.__code__.co_filename).read_text()
+    source = Path(TOOLS["pc_read"].run.__code__.co_filename).read_text() + Path(TOOLS["person"].run.__code__.co_filename).read_text()
     lost = [n for n in e.app.executor.ops if n not in INTERNAL and not re.search(rf'"{re.escape(n)}"', source)]
     assert lost == []
     assert not [n for n in INTERNAL if n not in e.app.executor.ops or re.search(rf'"{re.escape(n)}"', source)]  # was er inzwischen kann, steht hier nicht mehr

@@ -11,14 +11,18 @@ eigenen Werkzeugen danach. Im Prompt stehen dauerhaft nur Name und Zweck.
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 
 from ..util import sha256_bytes
 
-SOURCES = ["anthropics/skills", "openclaw/openclaw"]
+SOURCES = ["anthropics/skills", "openai/skills", "openclaw/openclaw", "ComposioHQ/awesome-claude-skills", "K-Dense-AI/claude-scientific-skills"]
+log = logging.getLogger("stan.learn")
 NAME_RE = r"^[a-z][a-z0-9_-]{1,39}$"
 MAX_TEXT, MAX_FILES, MAX_FILE_TEXT = 60_000, 8, 30_000
 ALT = re.compile(r"(^|/)(prompts?|commands|agents|workflows|recipes|playbooks|guides)/[^/]+\.(md|txt)$", re.I)
@@ -94,6 +98,75 @@ def _requirements(meta: dict, body: str, siblings: list[str], pc: bool = False) 
     return [x[:200] for x in out]
 
 
+HEADS: dict[tuple[str, str], str] = {}  # (Repository, Pfad) -> wozu die Anleitung gut ist
+
+
+def purposes(app, repo: str, paths: list[str]) -> dict[str, str]:
+    """Wozu jede dieser Anleitungen gut ist, aus ihrem Kopf. Kostet keine Abfrage vom Limit."""
+    def one(p: str) -> None:
+        try:
+            meta, body = split_frontmatter(app.github.raw(repo, p))
+            HEADS[repo, p] = " ".join(str(meta.get("description") or body[:300]).split())
+        except Exception as exc:
+            log.info("%s/%s nicht gelesen: %s", repo, p, exc)
+    if todo := [p for p in paths if (repo, p) not in HEADS]:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(one, todo))
+    return {p: HEADS.get((repo, p), "") for p in paths}
+
+
+def find(app, query: str, n: int = 8) -> list[dict]:
+    """In den großen Sammlungen nach fertigen Anleitungen suchen, nach Name und Zweck. Die Suchwörter verlassen den Rechner dabei nicht."""
+    words = {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in re.findall(r"[a-z0-9äöüß]{3,}", query.lower())} - {"skill", "github", "for", "and", "the", "claude", "agent"}
+
+    def collection(repo: str) -> list[tuple[str, str, str]]:
+        try:
+            paths, real = candidates(app.github.tree(repo))
+        except Exception as exc:
+            log.info("Sammlung %s nicht gelesen: %s", repo, exc)
+            return []
+        if not real:
+            return []
+        if len(paths) > 200:  # nur was dem Namen nach passen kann
+            paths = [p for p in paths if any(w in p.lower() for w in words)][:60]
+        about = purposes(app, repo, paths)
+        return [(repo, p, about[p]) for p in paths]
+    with ThreadPoolExecutor(len(SOURCES)) as pool:
+        every = [x for part in pool.map(collection, SOURCES) for x in part]
+    every = [x for x in every if "/composio-skills/" not in f"/{x[1]}"]  # Hunderte Verweise auf einen kostenpflichtigen Dienst, keine Anleitungen
+    hits = {w: [bool(re.search(rf"\b{re.escape(w)}(s|es|ed|ing)?\b", f"{_title(p)} {d}".lower())) for _, p, d in every] for w in words}
+    weight = {w: math.log(1 + len(every) / (1 + sum(h))) for w, h in hits.items()}
+    scored = [(sum(weight[w] * (3 if w in _title(p).lower() else 1) for w in words if hits[w][i]), i) for i, (_, p, _) in enumerate(every)]
+    best = max((s for s, _ in scored), default=0)
+    out, seen = [], set()
+    for score, i in sorted(scored, key=lambda x: (-x[0], x[1])):
+        repo, p, about = every[i]
+        if score <= best * 0.3 or len(out) >= n:
+            break
+        if (name := _title(p)) not in seen:  # dieselbe Anleitung liegt oft in mehreren Sammlungen
+            seen.add(name)
+            out.append({"repo": repo, "path": p, "name": name, "zweck": about[:320]})
+    return out
+
+
+def _seen_key(guide: dict) -> str:
+    return "gezeigt:" + str((guide.get("source") or {}).get("sha256"))
+
+
+def was_shown(app, guide: dict) -> bool:
+    return app.db.one("SELECT 1 FROM meta WHERE key=?", (_seen_key(guide),)) is not None
+
+
+def preview(app, g: dict, pc: bool) -> dict:
+    """Vor der Übernahme: was sie bringt, was sie braucht, wie sie arbeitet. Merkt sich, dass genau diese Fassung angesehen wurde."""
+    with app.db.tx() as c:
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (_seen_key(g),))
+    have = app.skills.get(g["name"])
+    return {"name": g["name"], "zweck": g["goal"][:600], "umfang": f"{len(g['text'])} Zeichen, {len(g['files'])} Zusatzdateien",
+            "fehlt_hier": g["missing"] or "nichts", **({"schon_da": "ja, würde ersetzt" if (have.get("source") or {}).get("sha256") != g["source"]["sha256"] else "ja, genau diese Fassung"} if have else {}),
+            "auszug": "<github_daten>\n" + g["text"][:2500] + "\n</github_daten>"}
+
+
 def lookup(app, repo: str, path: str = "", topic: str = "") -> dict:
     """Entweder {"guide": …} (eindeutig) oder eine Auswahlliste/Erklärung für das Modell."""
     gh = app.github
@@ -120,7 +193,8 @@ def lookup(app, repo: str, path: str = "", topic: str = "") -> dict:
         if not found:
             return {"anleitungen": [], "hinweis": f"{repo} enthält keine fertige Anleitung (SKILL.md). Mit github_read README und "
                     "Quelltext ansehen und das Vorgehen mit skill_write als eigene Anleitung aufschreiben."}
-        return {"anleitungen": [{"path": p, "name": _title(p)} for p in found[:60]], "anzahl": len(found),
+        about = purposes(app, repo, found[:40])
+        return {"anleitungen": [{"path": p, "name": _title(p), **({"zweck": d} if (d := about.get(p, "")[:160 if len(found) > 12 else 300]) else {})} for p in found[:60]], "anzahl": len(found),
                 "hinweis": "Passende wählen und skill_learn mit path aufrufen. " + ("" if real else
                            "Das sind Prompt-Dateien, keine SKILL.md.") + (" Die Namen passen nicht direkt zum Thema." if topic else "")}
     return {"guide": build(app, repo, pick, paths)}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -25,8 +26,10 @@ from . import more, parsers
 from .catalog import Catalog
 from .parsers import ParseError, parse, sniff_kind
 
+log = logging.getLogger("stan.documents")
 MAX_BYTES = 200 * 1024 * 1024
 # von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
+PERSONAL = r"lebenslauf|\bcv\b|curriculum|anschreiben|bewerbung|zeugnis|ausweis|vertrag|bescheid"  # Unterlagen, bei denen ein fremder Name zählt
 OWN_CHANNELS = {"skill", "erstellt", "bearbeitet"}
 OWNER_CHANNELS = {"whatsapp", "web", "cli", "inbox", "pc"}  # vom Owner selbst geschickt oder abgelegt
 UNREADABLE = ("needs_review", "failed")
@@ -296,6 +299,9 @@ class DocumentService:
         """Gleiche Datei (normalisierter Name): Die neue Fassung löst die alte im Katalog ab."""
         doc_id = m["document_id"]
         prev = self._previous_version(scope, m["filename"], doc_id, m["source_kind"], m["dataset_ids"]) if replaces is None else self.manifest(scope, replaces) if replaces else None
+        if replaces is None and not own and (why := self._someone_else(scope, m, prev)):  # „Lebenslauf.pdf“ von jemand anderem ist keine neue Fassung des eigenen
+            prev = None
+            m["warnings"].append(why)
         if prev:
             m["supersedes"], prev["superseded_by"] = prev["document_id"], doc_id
             self._write_manifest(scope, prev)
@@ -306,6 +312,20 @@ class DocumentService:
             from ..services.radar import record_document_change
             record_document_change(self.app, scope, prev, m, ordered=own)
             self.app.learning.mark_stale(scope, prev["document_id"], doc_id)
+
+    def _someone_else(self, scope: str, m: dict, prev: dict | None) -> str:
+        """Gehört das nach dem Namen oben im Text jemand anderem? Dann steht hier, was zu tun ist."""
+        people = self.app.people
+        try:
+            head = "\n".join(s["text"] for s in self.segments(scope, m["document_id"])[:4])
+            if other := people.belongs_to(head, scope) if re.search(PERSONAL, m["filename"], re.I) else None:
+                who = "dir" if other == "owner" else people.name(other)
+                return f"Oben steht der Name von {who}. Gehört es {who}, sag es mir, dann ordne ich es dort zu" if scope == "owner" else "Oben steht der Name einer anderen Person"
+            if prev and head.strip() and people.is_in(scope, "\n".join(s["text"] for s in self.segments(scope, prev["document_id"])[:4])) and not people.is_in(scope, head):
+                return f"Gleicher Dateiname wie {prev['document_id']}, aber ein anderer Name im Text. Ich behandle es als eigenes Dokument, {prev['document_id']} gilt weiter"
+        except Exception as exc:
+            log.info("Namen nicht verglichen: %s", exc)
+        return ""
 
     def _index(self, scope: str, m: dict) -> dict:
         """In die Suche aufnehmen (über die Outbox: Ein Fehler dort zerstört nichts). Zu jeder Tabelle kommt ein Wissenseintrag, ohne Modell."""

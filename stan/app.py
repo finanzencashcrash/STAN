@@ -210,6 +210,11 @@ class App:
         return SelfCheck(self)
 
     @cached_property
+    def people(self):
+        from .people import People
+        return People(self)
+
+    @cached_property
     def courses(self):
         from .learning.course import Courses
         return Courses(self)

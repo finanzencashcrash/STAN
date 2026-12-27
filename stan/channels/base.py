@@ -72,6 +72,10 @@ AT_ONCE = re.compile(r"^\s*[/!](stop|weiter|status|hilfe|help|freigaben|erinneru
 # gilt einer Freigabefrage, nicht der laufenden Arbeit
 YES_NO = re.compile(r"^\s*((ja|jo|ok|okay|nein|nee|passt)\b[\s.!]*$|(ok|ja|freigeben|nein|ablehnen)\s+[A-Z2-9]{5}\s*$)", re.I)
 MAX_CRASHES = 3
+SIGN = "STAN: "
+TALK_S = 900
+CALLED = re.compile(r"^\W*(?:(?:hey|hi|hallo|moin|servus|ok|okay|guten (?:morgen|tag|abend))\W+)?stan\b", re.I)
+LEAVE = re.compile(r"^\W*(?:stan\W+)?(?:fertig|ende|tschüss|tschau|ciao)\W*(?:stan\W*)?$", re.I)
 
 
 @dataclass
@@ -96,6 +100,8 @@ class ChannelHub:
         self._busy: set[str] = set()
         self._lock = threading.Lock()
         self._out = threading.RLock()
+        self.heard: dict[str, float] = {}  # Person -> wann zuletzt mit STAN gesprochen
+        self.fresh: set[str] = set()       # hat ihn gerade erst angesprochen
         self.stuck: dict[tuple[str, str], str] = {}  # wohin gerade nichts durchkommt und warum
 
     @cached_property
@@ -132,11 +138,57 @@ class ChannelHub:
                 return "owner", "owner"
             if msg.peer in cfg.owner_numbers:
                 return "owner", "owner"
-            person = cfg.shared_contacts.get(msg.peer)
-            if person:
-                pid = person if person.startswith("person_") else f"person_{person}"
-                return pid, "shared"
+            if person := self.app.people.by_phone(msg.peer):
+                return person["pid"], "shared"
         return None
+
+    # ---------------- Andere Personen ----------------
+    def shares_number(self) -> bool:
+        """Läuft STAN auf der eigenen Nummer des Owners? Dann schreiben seine Bekannten dort auch ihm selbst, und STAN darf nur antworten, wenn er gemeint ist."""
+        wa, own = self.get("whatsapp"), self.app.cfg.whatsapp.owner_numbers
+        if not hasattr(wa, "self_phone"):
+            return False
+        mine = wa.self_phone()
+        return not mine or not own or phone(mine) in {phone(x) for x in own}
+
+    def wants(self, msg: Inbound) -> bool:
+        ident = self.resolve_identity(msg)
+        return ident is not None and (ident[1] == "owner" or self._meant(msg, ident[0], ask=True))
+
+    def _meant(self, msg: Inbound, pid: str, ask: bool = False) -> bool:
+        """Ist STAN gemeint? Auf eigener Nummer immer, sonst nach „Stan, …“, einem Zitat von STAN oder solange das Gespräch läuft."""
+        if not self.shares_number():
+            return True
+        talk = time.time() - self.heard.get(pid, 0) < TALK_S
+        if CALLED.match(msg.text or "") or (msg.quoted or "").startswith(SIGN):
+            if not talk:
+                self.fresh.add(pid)
+            talk = True
+        if not talk:
+            return False
+        if not ask and LEAVE.match(msg.text or ""):
+            self.heard.pop(pid, None)
+            self.fresh.discard(pid)
+            self.send("whatsapp", msg.reply_to or msg.peer, text=f"{SIGN}Alles klar, ich höre hier nicht mehr mit. Mit „Stan, …“ bin ich wieder da.")
+            return False
+        self.heard[pid] = time.time()
+        return True
+
+    def signed(self, ident: tuple[str, str], text: str) -> str:
+        """Auf der Nummer des Owners muss die andere Person sehen, dass nicht er schreibt."""
+        if ident[1] != "shared" or not text or not self.shares_number():
+            return text
+        self.heard[ident[0]] = time.time()
+        hint = ""
+        if ident[0] in self.fresh:
+            self.fresh.discard(ident[0])
+            hint = "\n\n(Ich lese hier jetzt mit, bis du „Stan, fertig“ schreibst oder eine Viertelstunde Ruhe ist.)"
+        return f"{SIGN}{text}{hint}"
+
+    def to_person(self, p: dict, text: str, files=None) -> None:
+        """An genau diese Person, an die Nummer, die für sie eingetragen ist."""
+        self.send("whatsapp", p["phones"][0], text=self.signed((p["pid"], "shared"), text))
+        self._send_files("whatsapp", p["phones"][0], files)
 
     # ---------------- Wohin mit Meldungen ----------------
     def _owner_wrote(self, msg: Inbound, ident: tuple[str, str]) -> None:
@@ -186,6 +238,10 @@ class ChannelHub:
         key = msg.message_id and f"msg:{msg.channel}:{msg.message_id}"
         if key and self.app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):  # von vor dem Umzug in den Briefkasten
             return False
+        if ident[1] == "shared":
+            if not self._meant(msg, ident[0]):
+                return False
+            self.app.people.wrote(ident[0])
         i = self.post.put(msg.channel, {k: v for k, v in asdict(msg).items() if k != "attachments"}, msg.attachments, key)
         if i is None:
             return False
@@ -218,12 +274,12 @@ class ChannelHub:
                 continue
             reply = ch.replier(msg.reply_to or msg.peer)
             if (said := self._already_answered(msg, ident, r)) is not None:  # fertig, aber der Absturz kam vor dem Abschicken
-                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer) if said else None, text=said)
+                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer) if said else None, text=self.signed(ident, said))
                 continue
             if r["versuche"] >= MAX_CRASHES:  # dieselbe Nachricht hat STAN mehrmals mitgerissen: nicht noch einmal
-                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer), text=f"Bei deiner Nachricht „{msg.text[:200] or 'Datei'}“ bin ich mehrmals abgestürzt. Schick sie mir bitte noch einmal, am besten in kleineren Teilen.")
+                self.post.done([r["id"]], to=(msg.channel, msg.reply_to or msg.peer), text=f"{SIGN if ident[1] == 'shared' and self.shares_number() else ''}Bei deiner Nachricht „{msg.text[:200] or 'Datei'}“ bin ich mehrmals abgestürzt. Schick sie mir bitte noch einmal, am besten in kleineren Teilen.")
                 continue
-            self._enqueue(f"{msg.channel}:{msg.group_id or msg.peer}", Item(msg, ident, reply, [r["id"]], self._interrupted(r["angefangen"])))
+            self._enqueue(f"{msg.channel}:{msg.group_id or msg.peer}", Item(msg, ident, reply, [r["id"]], self._interrupted(ident[0], r["angefangen"])))
             n += 1
         try:
             self.flush()
@@ -242,13 +298,13 @@ class ChannelHub:
                 return nxt["content"] if row["id"] == ids[0] else ""
         return None
 
-    def _interrupted(self, since: float | None, why: str = "wurde STAN durch einen Neustart unterbrochen") -> str:
+    def _interrupted(self, scope: str, since: float | None, why: str = "wurde STAN durch einen Neustart unterbrochen") -> str:
         if not since:
             return ""
         from ..util import clip, iso
-        rows = self.app.db.query("SELECT operation, args_json, state FROM executions x WHERE state IN ('committed','outcome_unknown') AND created_at>=? AND EXISTS "
+        rows = self.app.db.query("SELECT operation, args_json, state FROM executions x WHERE scope=? AND state IN ('committed','outcome_unknown') AND created_at>=? AND EXISTS "
                                  "(SELECT 1 FROM audit_events a WHERE a.execution_id=x.execution_id AND a.actor_role!='system') ORDER BY created_at",
-                                 (iso(datetime.fromtimestamp(since, timezone.utc)),))
+                                 (scope, iso(datetime.fromtimestamp(since, timezone.utc))))
         done = "; ".join(f"{r['operation']} {clip(r['args_json'] or '', 160)}" + (" (lief gerade, Ergebnis unklar)" if r["state"] != "committed" else "") for r in rows[-25:])
         return (f"Bei dieser Nachricht {why} und fängt noch einmal an. "
                 + (f"Seitdem schon ausgeführt, nicht wiederholen: {done}" if done else "Ausgeführt war noch nichts."))
@@ -332,7 +388,7 @@ class ChannelHub:
             return
         if not item.told:
             item.told = True
-            self._answer(msg, item.reply, "Das Sprachmodell startet noch. Ich antworte, sobald es bereit ist.")
+            self._answer(msg, item.reply, self.signed(item.ident, "Das Sprachmodell startet noch. Ich antworte, sobald es bereit ist."))
         while not self.app.stop.active():
             time.sleep(3)
             if self.app.llm.health().get("ok"):
@@ -364,7 +420,7 @@ class ChannelHub:
                 log.warning("Neuer Anlauf für diese Nachricht: %s: %s", type(exc).__name__, exc, exc_info=not isinstance(exc, LLMError))
                 why = "ging beim ersten Mal im Programm etwas schief. STAN hat sie noch"
                 time.sleep(20 if stuck else 2 * n)
-            note = "\n".join(x for x in (item.note, self._interrupted(since, why)) if x)
+            note = "\n".join(x for x in (item.note, self._interrupted(item.ident[0], since, why)) if x)
 
     def _process(self, key: str, item: Item, q: queue.Queue | None = None) -> None:
         msg, reply_fn = item.msg, item.reply
@@ -374,7 +430,7 @@ class ChannelHub:
         timer = None
         after = self.app.cfg.whatsapp.progress_after_s if msg.channel == "whatsapp" else 0
         if after > 0 and msg.reply_to and hasattr(ch, "progress"):
-            timer = threading.Timer(after, lambda: ch.progress(msg.reply_to, random.choice(PROGRESS)))
+            timer = threading.Timer(after, lambda: ch.progress(msg.reply_to, self.signed(item.ident, random.choice(PROGRESS))))
             timer.daemon = True
             timer.start()
         if not item.begun:
@@ -385,7 +441,7 @@ class ChannelHub:
             if msg.problem and not text.strip() and not attachments:
                 return self._finish(item, reply_fn, msg.problem)
             if msg.problem:
-                self._answer(msg, reply_fn, msg.problem)
+                self._answer(msg, reply_fn, self.signed(item.ident, msg.problem))
             if msg.voice and attachments:
                 said, problem = self._transcribe(attachments[0])
                 if problem:
@@ -421,7 +477,7 @@ class ChannelHub:
         if not hasattr(self.get(msg.channel), "replier"):
             self._answer(msg, reply_fn, text)
             return self.post.done(item.ids)
-        to = (msg.channel, msg.reply_to or msg.peer)
+        to, text = (msg.channel, msg.reply_to or msg.peer), self.signed(item.ident, text)
         self.post.done(item.ids, to=to, text=text, files=files if files and hasattr(self.get(msg.channel), "send_media") else ())
         try:
             self.flush(*to, force=True)

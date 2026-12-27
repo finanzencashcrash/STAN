@@ -62,7 +62,14 @@ class Conversation:
     # Zustand laufender geführter Abläufe (z. B. Lernabfrage); kein Wissen
     state: dict = field(default_factory=dict)
 
+    @property
+    def by_owner(self) -> bool:
+        """Der Owner schreibt, arbeitet aber im Bereich einer anderen Person."""
+        return self.role == "shared" and "#" in self.peer
+
     def slot(self, n_slots: int) -> int:
+        if self.role == "shared":  # sonst müsste das Modell nach jeder fremden Nachricht das Gespräch des Owners neu lesen
+            return max(0, n_slots - 1)
         return zlib.crc32(self.conv_id.encode()) % max(1, n_slots - 1)  # letzter Slot: Hintergrundarbeit
 
 

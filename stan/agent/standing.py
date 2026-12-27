@@ -31,9 +31,9 @@ class Part:
     valid: set[str] | None = field(default=None)  # alles, was noch gilt, auch wenn es hier nicht steht. None = Wegfallen muss niemand wissen
 
 
-def _facts(app) -> Part:
-    lines = [f"- {f['id']}: {f['text']}" for f in app.memory.facts()]
-    return Part("Merkliste (vom Owner, gilt immer)", lines, set(lines))
+def _facts(app, scope: str) -> Part:
+    lines = [f"- {f['id']}: {f['text']}" for f in app.memory.facts(scope)]
+    return Part(f"Merkliste ({'vom Owner, ' if scope == 'owner' else ''}gilt immer)", lines, set(lines))
 
 
 def _open_items(app) -> Part:
@@ -77,8 +77,7 @@ def _document(app, scope: str, m: dict, room: int) -> str:
 def parts(app, conv, working_set: list[str], budget_tokens: int) -> dict[str, Part]:
     """Der heutige Stand, nach Themen."""
     out: dict[str, Part] = {}
-    if conv.role == "owner":
-        out["merkliste"] = _facts(app)
+    out["merkliste"] = _facts(app, conv.scope)
     if conv.summary:
         out["frueher"] = Part("Frühere Unterhaltung (Stichpunkte)", [conv.summary])
     out["datum"] = _dates()

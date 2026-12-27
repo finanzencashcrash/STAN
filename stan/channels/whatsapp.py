@@ -121,6 +121,12 @@ class WhatsAppChannel:
             self.send_text(to, text)
         return reply
 
+    def concerns(self, payload: dict) -> bool:
+        """Gilt diese Nachricht STAN? Der Helfer fragt vorher, damit private Post ungelesen und unberührt bleibt."""
+        is_group, quoted = bool(payload.get("is_group")), payload.get("quoted") or {}
+        return self.app.channels.wants(Inbound(channel="whatsapp", peer="".join(ch for ch in str(payload.get("from", "")) if ch.isdigit()), text=payload.get("text") or "",
+                                               is_group=is_group, group_id=payload.get("chat_id") if is_group else None, quoted=quoted.get("text") if isinstance(quoted, dict) else None))
+
     def handle_inbound(self, payload: dict) -> bool:
         """Vom Sidecar gemeldete Nachricht verarbeiten (Aufruf aus dem Web-Endpoint)."""
         attachments, problem = [], None

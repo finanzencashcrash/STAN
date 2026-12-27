@@ -17,7 +17,6 @@ from typing import Any, Callable
 from ..calc import finance
 from ..documents.chart import KINDS
 from ..ops import trust
-from ..services.learn import SOURCES as SKILL_SOURCES
 from ..services import own
 from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
@@ -197,7 +196,7 @@ ELSEWHERE = {"mail_search": "Mails", "calendar_list": "Kalender", "chat_search":
 
 
 def _elsewhere(ctx) -> str:
-    have = {t.name for t in tools_for(ctx.app, ctx.role)}
+    have = {t.name for t in tools_for(ctx.app, ctx.role, ctx.conv)}
     return ", ".join(f"{v} ({k})" for k, v in ELSEWHERE.items() if k in have)
 
 
@@ -337,7 +336,9 @@ def t_add_task(ctx, a):
 
 def trusted(ctx) -> int:
     """Wie unmittelbar der Owner hinter dem steht, was hier gerade geschieht (ops/trust.py)."""
-    if ctx.role == "shared" or not (getattr(ctx.conv, "channel", "") in ("whatsapp", "web", "cli") if ctx.conv is not None else ctx.ordered):
+    if ctx.role == "shared":  # im eigenen Bereich entscheidet die Person selbst. Was hinausgeht, fragt ohnehin immer den Owner
+        return trust.DIRECT if ctx.conv is not None else trust.NONE
+    if not (getattr(ctx.conv, "channel", "") in ("whatsapp", "web", "cli") if ctx.conv is not None else ctx.ordered):
         return trust.NONE
     if ctx.foreign or any(x.get("op") in UNTRUSTED for x in ctx.actions or []):
         return trust.ORDERED
@@ -369,14 +370,14 @@ def t_task_done(ctx, a):
 
 # ---------------- Merkliste und Dateien ----------------
 def _fact_ids(ctx) -> list[str]:
-    return [f["id"] for f in ctx.app.memory.facts()] or ["N0"]
+    return [f["id"] for f in ctx.app.memory.facts(ctx.scope)] or ["N0"]
 
 
 PROFILE = {"name": "name", "situation": "current_situation", "ziele": "goals", "stil": "communication_style", "prinzipien": "decision_principles"}
 
 
 def t_remember(ctx, a):
-    if a.get("profil"):
+    if a.get("profil") and ctx.role != "shared":
         many = a["profil"] in ("ziele", "prinzipien")
         return _exec(ctx, "identity.set", {"key": PROFILE[a["profil"]], "value": [x.strip() for x in a["text"].split(";") if x.strip()] if many else a["text"]})
     return _exec(ctx, "fact.add", {k: a[k] for k in ("text", "replace") if a.get(k)})
@@ -974,7 +975,7 @@ def t_news(ctx, a):
 # ---------------- Lernen ----------------
 def t_make_cards(ctx, a):
     ctx.touch(a["document_id"])
-    return _exec(ctx, "learning.make_cards", a)
+    return _exec(ctx, "learning.make_cards", {**a, **({"gespraech": ctx.conv.conv_id} if ctx.role == "shared" and ctx.conv else {})})
 
 
 def t_learning_stats(ctx, a):
@@ -1113,10 +1114,15 @@ def t_skill_learn(ctx, a):
     except GitHubError as exc:
         ctx.record("skill_learn", "fehler", text=str(exc))
         return _fmt({"fehler": str(exc)})
-    ctx.foreign = True
-    if "guide" not in res:
-        return _fmt(res)
-    out = json.loads(_exec(ctx, "skill.save_guide", {"guide": res["guide"]}))
+    if "guide" not in res or a.get("ansehen"):
+        ctx.foreign = True
+        return _fmt(res if "guide" not in res else learn.preview(ctx.app, res["guide"], ctx.app.cfg.pc.enabled))
+    before, ctx.actions = ctx.actions, [x for x in ctx.actions or [] if x.get("op") != "skill_learn"]  # mehrere auf einmal gewählt: Die erste macht die zweite nicht verdächtig
+    n = len(ctx.actions)
+    try:
+        out = json.loads(_exec(ctx, "skill.save_guide", {"guide": res["guide"]}))
+    finally:
+        ctx.actions = [*(before or []), *ctx.actions[n:]]
     return _fmt({**out, "skill": res["guide"]["name"], "zweck": res["guide"]["goal"][:300],
                  "geht_hier_nicht": res["guide"].get("missing") or "nichts – alles mit vorhandenen Werkzeugen machbar"})
 
@@ -1185,7 +1191,14 @@ def _last_long(ctx) -> str | None:
 
 
 def t_github_search(ctx, a):
-    return _exec(ctx, "github.search", {"query": a["query"], "max": a.get("max", 6)})
+    from ..services import learn
+    found = learn.find(ctx.app, a["query"])
+    ctx.foreign = True
+    r = json.loads(_exec(ctx, "github.search", {"query": a["query"], "max": a.get("max", 6)}))
+    if found:
+        r["skills"] = found
+        r["hinweis"] = "skills = fertige Anleitungen. Vor einer Empfehlung die besten mit skill_learn ansehen=true prüfen, dann berichten: was sie bringt, was du schon kannst (create_file, diagramm, bewerbung …), was hier fehlt. Übernehmen erst, wenn er wählt."
+    return _fmt(r)
 
 
 def t_github_read(ctx, a):
@@ -1257,8 +1270,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          "oder mit new_text ändern.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 3}, "new_text": {"type": "string"}}}, t_task_done, owner_only=True),
-    Tool("remember", "Dauerhaft merken: Fakt oder Vorliebe des Owners („merk dir …“, „in Zukunft immer …“). Steht danach in "
-         "jedem Gespräch auf der Merkliste. replace=N… ersetzt einen überholten Eintrag. profil: stattdessen diese Zeile des Profils neu setzen (ziele, prinzipien mit ; getrennt).",
+    Tool("remember", "Dauerhaft merken: Fakt oder Vorliebe des Owners („merk dir …“, „in Zukunft immer …“). "
+         "replace=N… ersetzt einen überholten Eintrag. profil: stattdessen diese Zeile des Profils neu setzen (ziele, prinzipien mit ; getrennt).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {
              "text": {"type": "string", "minLength": 3, "maxLength": 400}, "replace": {"enum": _fact_ids(c)}, "profil": {"enum": list(PROFILE)}}},
          t_remember, owner_only=True),
@@ -1286,8 +1299,8 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
              "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=4200),
-    Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Dafür, wofür es kein eigenes Werkzeug gibt: suchen, umwandeln, "
-         "verschieben, Programme, Netz, System. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
+    Tool("pc_shell", "Beliebigen Befehl (bash) auf dem PC des Owners ausführen. Für alles ohne eigenes Werkzeug: suchen, umwandeln, "
+         "Programme, Netz. aendern=false: nur nachsehen, ohne Netz. aendern=true: ändern. voll=true nur, wenn das Ergebnis sagt, dass es nötig ist. "
          "minuten = Zeitgrenze (sonst 3). Programme, die offen bleiben sollen: systemd-run --user --collect …",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["befehl", "aendern"], "properties": {
              "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500},
@@ -1463,7 +1476,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv), zurueck=true holt die vorige Fassung.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id"], "properties": {
              "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}, "zurueck": {"type": "boolean"}}}, t_project_write, owner_only=True, arg_tokens=2000),
-    Tool("save_contact", "Kontaktdaten einer Person merken oder ändern („keine“ leert ein Feld), entfernen=true löscht sie. Lesen: memory contacts.",
+    Tool("save_contact", "Kontaktdaten einer Person merken oder ändern („keine“ leert ein Feld), entfernen=true löscht sie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "minLength": 2, "maxLength": 80}, **{k: {"type": "string", "maxLength": 300} for k in ("email", "telefon", "firma", "notiz")}, "entfernen": {"type": "boolean"}}},
          t_save_contact, owner_only=True),
@@ -1483,11 +1496,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "minLength": 2, "maxLength": 80}, "part": {"type": "integer", "minimum": 1, "maximum": 20},
              "file": {"type": "string", "maxLength": 200}}}, t_skill_show, owner_only=True),
-    Tool("skill_learn", "Neue Fähigkeit von GitHub lernen, wenn der Owner das will: sucht im Repository (besitzer/name) Anleitungen (SKILL.md) und "
-         "übernimmt die mit path gewählte. topic filtert viele Treffer. Gute Sammlungen: " + ", ".join(SKILL_SOURCES) + ".",
+    Tool("skill_learn", "Anleitungen (SKILL.md) aus einem GitHub-Repository (besitzer/name): ohne path auflisten (topic filtert), mit ansehen=true nur prüfen, "
+         "sonst lernen, wenn der Owner sie will.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["repo"], "properties": {
              "repo": {"type": "string", "pattern": r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
-             "path": {"type": "string", "maxLength": 300}, "topic": {"type": "string", "maxLength": 60}}},
+             "path": {"type": "string", "maxLength": 300}, "topic": {"type": "string", "maxLength": 60}, "ansehen": {"type": "boolean"}}},
          t_skill_learn, owner_only=True),
     Tool("skill_write", "Eigene Anleitung als Skill speichern oder ersetzen: wie eine Aufgabe zuverlässig geht (Vorgehen, "
          "Werkzeuge, Stolpersteine). Auch nutzen, wenn der Owner ein Vorgehen korrigiert.",
@@ -1530,11 +1543,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "name": _have(_skill_names(c)), "input": {"type": "string", "maxLength": 20000},
              "documents": {"type": "array", "maxItems": 4, "items": {"enum": _doc_ids(c)}}}},
          t_skill_run, owner_only=True, arg_tokens=1200),
-    Tool("github_search", "Öffentliche GitHub-Repositories suchen (Vorbilder für Skills).",
+    Tool("github_search", "Auf GitHub fertige Skills und Repositories suchen. query = ein Thema, 1–3 englische Stichwörter; je Thema ein Aufruf.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": {"type": "string", "minLength": 2, "maxLength": 200},
              "max": {"type": "integer", "minimum": 1, "maximum": 10}}}, t_github_search, owner_only=True),
-    Tool("github_read", "GitHub-Repository lesen: ohne path README + Dateiliste, mit path Datei oder Ordner.",
+    Tool("github_read", "Repository lesen: README + Dateiliste, mit path Datei oder Ordner.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["repo"], "properties": {
              "repo": {"type": "string", "pattern": r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
              "path": {"type": "string", "maxLength": 300}, "part": {"type": "integer", "minimum": 1, "maximum": 30}}},
@@ -1642,7 +1655,7 @@ def t_think(ctx, a):
 
 
 TOOLS.update({t.name: t for t in [
-    Tool("programm", "Python-Programm schreiben und ausführen: wenn viele Einträge durchzugehen, genau zu zählen, zu rechnen, zu vergleichen oder umzuformen sind, statt einzelner Aufrufe. "
+    Tool("programm", "Python-Programm schreiben und ausführen: viele Einträge durchgehen, genau zählen, rechnen, vergleichen, umformen, statt einzelner Aufrufe. "
          "Darin geht jedes Werkzeug: for m in stan.mail_search(query='in:inbox', max=100)['mails']: … stan.frage(text, wahl=['ja','nein']) oder felder={'betrag':'zahl'} lässt dich je Eintrag urteilen, "
          "stan.datei('x.png', bytes) schickt eine Datei. print() ist das Ergebnis. Dateien und Netz sonst nur über Werkzeuge. name + zweck + angaben: als eigenes Werkzeug behalten, später nur name und args.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
@@ -1787,7 +1800,7 @@ TOOLS.update({t.name: t for t in [
     Tool("quiz_start", "Lernabfrage starten (Kurse abwechselnd, oder die Karten eines Dokuments).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
-    Tool("lernkurs", "Lernkurse: ein Buch (D…) oder Thema beibringen, Einheit für Einheit im Takt; Fragen nur auf Wunsch. "
+    Tool("lernkurs", "Lernkurse: Buch (D…) oder Thema in Einheiten beibringen; Fragen nur auf Wunsch. "
          "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), lernen (nächste Einheit jetzt; kapitel = diese noch einmal), zeigen, aendern (kapitel = nur diese, [] = alle; "
          "gewicht; status), nur (kurse), alle, takt (alle_minuten oder fragen_am_tag = wie oft am Tag, art = einheiten, oder fragen = auch abfragen, "
          "von, bis, tage, an, pause_bis), abfragen, probeklausur, war_richtig (Bewertung zu streng), skript (Gelerntes als PDF), loeschen.",
@@ -1804,7 +1817,7 @@ ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_guest
               "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "diagramm", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
               "table_query", "describe_table", "edit_table", "trading_stats", "calc", "programm", "nachdenken",
               "remember", "forget", "memory", "add_task", "task_done", "rueckgaengig", "add_event", "project_note", "project_write", "save_contact", "record_decision", "change_record",
-              "chat_search", "send_message",
+              "chat_search", "send_message", "person",
               "web_search", "web_open", "browser", "job_search", "weather", "news", "erweiterung",
               "skill_list", "skill_show", "skill_run", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "skill_delete",
               "github_search", "github_read",
@@ -1823,7 +1836,7 @@ def _works(tool: Tool, ctx) -> bool:
         return False
 
 
-def tools_for(app, role: str) -> list[Tool]:
+def tools_for(app, role: str, conv=None) -> list[Tool]:
     """Alle eingerichteten Werkzeuge – immer dieselbe Liste, damit der Prompt-Anfang im Cache bleibt."""
     off = set()
     if not (app.cfg.google.enabled and app.google.connected()):
@@ -1850,7 +1863,10 @@ def tools_for(app, role: str) -> list[Tool]:
         off |= {"make_cards", "cards_delete", "quiz_start", "learning_stats", "lernkurs"}
     probe = TurnContext(app, None, "owner", "runtime", touched_docs=[])
     out = [TOOLS[n] for n in ALL_TOOLS if n not in off and n in TOOLS and _works(TOOLS[n], probe)]
-    return [t for t in out if not t.owner_only] if role == "shared" else out
+    if role == "shared":
+        from .person_tools import offered
+        return offered(app, conv, out)
+    return out
 
 
 TASK_STATES = {"blocked": "hängt", "outcome_unknown": "Ausgang unklar", "running": "läuft gerade"}
@@ -1943,14 +1959,14 @@ TOOLS["bewerbungen"] = Tool(
     lambda c: _with_was(["zeigen", "eintragen", "aendern", "loeschen"], APPLICATION), t_applications, owner_only=True)
 
 TOOLS["vertraege"] = Tool(
-    "vertraege", "Verträge, Abos und echte Ausgaben: auswerten (document_id = Kontoauszug als PDF, CSV oder Excel; findet Abos und feste Kosten), zeigen, "
+    "vertraege", "Verträge, Abos und echte Ausgaben: auswerten (document_id = Kontoauszug), zeigen, "
     "ausgaben (Schnitt je Monat und Kategorie), eintragen, aendern, loeschen. Frist: kuendigen_bis, oder laeuft_bis mit frist_tage und verlaengert_monate; erinnert wird von selbst.",
     lambda c: _with_was(["zeigen", "ausgaben", "auswerten", "eintragen", "aendern", "loeschen"], CONTRACT), t_contracts, owner_only=True)
 
 TOOLS["selbstkontrolle"] = Tool(
     "selbstkontrolle", "Dich selbst verwalten: briefing, woche, rueckblick (fertige Texte); status (Dienste, Backup, Einrichtung, Antwortzeiten); zeigen (was klemmt, was du gelernt hast); "
     "freigaben (offene im Wortlaut), zurueckziehen (codes: hat sich erledigt); neustart (dienst); backup (pruefen=true: zur Probe zurückholen); suche_neu (neu aufbauen); "
-    "tempo (Modell schneller einstellen, 10–20 Minuten Pause); anhalten (STOP, hebt nur der Owner auf); neues_gespraech; bericht (Fehlerbericht ohne private Inhalte; anlass); "
+    "tempo (Modell schneller einstellen, Pause 10–20 min); anhalten (STOP, hebt nur der Owner auf); neues_gespraech; bericht (Fehlerbericht; anlass); "
     "lehre_loeschen (nr); update (neue Fassung holen).",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
         "was": {"enum": [*sorted(own.SHOW), "status", "zeigen", "freigaben", "neues_gespraech", "anhalten", "bericht", *OWN_OPS]}, "codes": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string"}},
@@ -1966,7 +1982,9 @@ TOOLS["background_tasks"] = Tool(
 
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
     tool = TOOLS.get(name)
-    if not tool or (tool.owner_only and ctx.role == "shared"):
+    if ctx.role == "shared":  # was hier nicht angeboten wurde, läuft auch nicht
+        tool = next((t for t in tools_for(ctx.app, "shared", ctx.conv) if t.name == name), None)
+    if not tool:
         return _fmt({"fehler": f"Werkzeug {name} nicht verfügbar"})
     before = len(ctx.actions or [])
     try:
@@ -1986,6 +2004,9 @@ def run_tool(ctx: TurnContext, name: str, args: dict) -> str:
         ctx.record(name, "gelesen")
     for a in new if name != "programm" else ():  # was ein Programm aufruft, trägt schon seinen Namen
         a["op"] = name  # Werkzeugname statt interner Operation: so ruft das Modell es später auch auf
+    if ctx.role == "shared":
+        from .person_tools import spoken_to
+        out = spoken_to(out)
     return _first_part(ctx, name, out)
 
 
@@ -2166,8 +2187,8 @@ def t_keep_working(ctx, a):
 
 
 TOOLS["keep_working"] = Tool(
-    "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist: viele Seiten sichten, alles bewerten, Liste oder Dokument daraus pflegen. "
-    "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = vorhandener Auftrag A…, wenn der Owner dazu etwas ergänzt oder ändert oder er weitergehen soll.",
+    "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist (viele Seiten sichten, bewerten, Liste pflegen). "
+    "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = vorhandener Auftrag A…: ergänzen, ändern, weitermachen.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["auftrag"], "properties": {
         "auftrag": {"type": "string", "minLength": 10, "maxLength": 2500},
         "zu": {"enum": [h for h, t in c.app.ledger.unfinished().items() if t.kind == "job"] or ["A0"]}}}, t_keep_working, owner_only=True, arg_tokens=1200)
@@ -2180,3 +2201,6 @@ TOOLS["job_search"] = Tool(
         "art": {"enum": ["arbeit", "ausbildung", "praktikum", "selbststaendig"]},
         "arbeitszeit": {"type": "array", "maxItems": 5, "items": {"enum": ["vollzeit", "teilzeit", "minijob", "homeoffice", "schicht"]}},
         "max": {"type": "integer", "minimum": 1, "maximum": 50}, "seite": {"type": "integer", "minimum": 1, "maximum": 20}}}, t_jobs)
+
+
+from . import person_tools  # noqa: E402,F401  trägt seine Werkzeuge oben ein

@@ -12,6 +12,7 @@ from ..ops.ledger import Lease, Task
 
 LEASE_S = 1800
 HANDLERS: dict[str, object] = {}
+FOR_PEOPLE = ("make_cards", "skill_run", "person_order")  # was andere Personen bestellen können
 
 
 def handles(kind: str):
@@ -45,8 +46,12 @@ class Run:
         self.app.ledger.finish(self.lease, "ready" if more else "done", result=None if more else result, uncounted=more, progress=more)
 
     def tell(self, text: str | None, about: str = "", kind: str = "reminders", **how) -> None:
-        """Den Owner benachrichtigen, wenn es etwas zu sagen gibt und die Aufgabe seine ist."""
-        if text and self.task.scope == "owner":
+        """Wer es bestellt hat, bekommt das Ergebnis: der Owner oder die Person, in deren Bereich es entstanden ist."""
+        if text and self.task.scope != "owner":
+            if self.task.kind in FOR_PEOPLE:
+                conv = self.app.sessions.get(self.payload["conv_id"]) if self.payload.get("conv_id") else None
+                self.app.people.deliver(self.task.scope, conv, text, how.get("files"))
+        elif text:
             self.app.channels.notify_owner(text, push=f"STAN: {about}" if about else None, push_kind=kind, **how)
 
     def heavy(self) -> bool:
@@ -135,20 +140,34 @@ def _check(r: Run) -> None:
 
 @handles("skill_run")
 def _skill(r: Run) -> None:
-    from .flow import report, run_skill
+    from .flow import report, run_skill, told
     from .skills import SkillError
     app, p = r.app, r.payload
     conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
     try:
-        res = run_skill(app, r.task.scope, p["name"], p.get("input", ""), p.get("documents"), conv=conv, heartbeat=r.beat, state=p.setdefault("run", {}), save=r.save)
+        res = run_skill(app, r.task.scope, p["name"], p.get("input", ""), p.get("documents"), conv=conv, heartbeat=r.beat, state=p.setdefault("run", {}), save=r.save, sk=p.get("sk"))
     except SkillError as exc:
         r.done({"error": str(exc)})
-        return r.tell(f"Ablauf {p['name']} nicht gestartet: {exc}")
-    text = report(res)
+        return r.tell(f"{'Bewerbung' if p.get('sk') else 'Ablauf ' + p['name']} nicht gestartet: {exc}")
+    text = report(res) if not p.get("sk") else told(res)
     r.done({**{k: res[k] for k in ("skill", "error", "document_id")}, "steps": len(res["outputs"])})
     if conv:  # damit „mach den zweiten Absatz kürzer“ danach weiß, worum es geht
         app.sessions.add(conv.conv_id, "assistant", text, {"actions": res["actions"], "announce": False, "skill": res["skill"]})
     r.tell(text, f"{res['title']} fertig", files=res["files"], remember=conv is None)
+
+
+@handles("person_order")
+def _person_order(r: Run) -> None:
+    """Der Owner hat es für jemanden bestellt, der STAN selbst nutzt: läuft in dessen Gespräch, das Ergebnis geht nur dorthin."""
+    app, p = r.app, r.app.people.get(r.task.scope)
+    if not p or not p["aktiv"] or not p["phones"]:
+        return r.done({"error": "Person nicht mehr erreichbar"})
+    with app.channels.turn(f"whatsapp:{p['phones'][0]}"):
+        conv = app.sessions.get_or_create("whatsapp", p["phones"][0], p["pid"], "shared")
+        reply = app.agent.handle(conv, r.payload["text"], patient=True, note=f"Diesen Auftrag hat {app.cfg.owner_name} für {p['name']} erteilt. Deine Antwort geht an {p['name']}: Sag dazu, von wem der Auftrag kommt.")
+    r.done({"ok": True})
+    r.tell(reply.text, files=reply.files)
+    app.channels.notify_owner(f"Der Auftrag für {p['name']} ist bearbeitet, die Antwort ging an {p['name']}.")
 
 
 @handles("research")

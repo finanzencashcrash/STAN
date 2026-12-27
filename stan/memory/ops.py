@@ -247,14 +247,15 @@ def _active_change(app, args, scope):
 MAX_FACTS = 120
 
 
-def _facts_write(app, facts: list[dict]) -> str:
-    return _write(app, app.memory.facts_path, "# Merkliste\n\n" + "".join(
+def _facts_write(app, scope: str, facts: list[dict]) -> str:
+    app.memory.facts_path(scope).parent.mkdir(parents=True, exist_ok=True)
+    return _write(app, app.memory.facts_path(scope), "# Merkliste\n\n" + "".join(
         f"- [{f['id']}] {f['text']} ({f.get('date') or iso()[:10]})\n" for f in facts))
 
 
 def _fact_add(app, args, scope):
     """Fakt oder Vorliebe dauerhaft merken; mit replace wird ein vorhandener Eintrag ersetzt."""
-    facts = app.memory.facts()
+    facts = app.memory.facts(scope)
     text = " ".join(args["text"].split())
     if any(f["text"].lower() == text.lower() for f in facts):
         return OpResult({"text": text, "hinweis": "stand schon auf der Merkliste"})
@@ -272,17 +273,17 @@ def _fact_add(app, args, scope):
             c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fact_counter', ?)", (str(n),))
         rid = f"N{n}"
         facts.append({"id": rid, "text": text, "date": iso()[:10]})
-    h = _facts_write(app, facts)
+    h = _facts_write(app, scope, facts)
     return OpResult({"id": rid, "text": text}, target_ref="memory/merkliste.md", after_hash=h)
 
 
 def _fact_remove(app, args, scope):
     """Eintrag von der Merkliste streichen."""
-    facts = app.memory.facts()
+    facts = app.memory.facts(scope)
     gone = next((f for f in facts if f["id"] == args["id"]), None)
     if not gone:
         raise OperationError(f"{args['id']} steht nicht auf der Merkliste")
-    h = _facts_write(app, [f for f in facts if f is not gone])
+    h = _facts_write(app, scope, [f for f in facts if f is not gone])
     return OpResult({"id": gone["id"], "text": gone["text"], "status": "gestrichen"}, target_ref="memory/merkliste.md", after_hash=h)
 
 
@@ -481,12 +482,12 @@ def register(ex) -> None:
         "type": "object", "required": ["text"], "additionalProperties": False,
         "properties": {"text": {"type": "string", "minLength": 3, "maxLength": 400},
                        "replace": {"type": "string", "pattern": r"^N\d+$"}}},
-        _fact_add, roles={"owner", "runtime"}, approval=below(OWN), repeatable=True,  # was schon dasteht, kommt kein zweites Mal dazu
+        _fact_add, roles={"owner", "runtime", "shared"}, approval=below(OWN), repeatable=True,  # was schon dasteht, kommt kein zweites Mal dazu
         describe=lambda app, a, s: (f"Dauerhaft merken: {a['text'][:80]}", a["text"]), side_effects=["memory/merkliste.md"]))
     ex.register(Operation("fact.remove", {
         "type": "object", "required": ["id"], "additionalProperties": False,
         "properties": {"id": {"type": "string", "pattern": r"^N\d+$"}}},
-        _fact_remove, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["memory/merkliste.md"]))
+        _fact_remove, roles={"owner", "runtime", "shared"}, approval=below(OWN), side_effects=["memory/merkliste.md"]))
     ex.register(Operation("active.replace", {
         "type": "object", "required": ["content"], "additionalProperties": False, "properties": {"content": STR}},
         _active_replace, roles={"owner", "runtime"}, approval=not_owner, describe=_active_describe,

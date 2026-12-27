@@ -105,6 +105,20 @@ async function forward(payload) {
     return false;
   }
 }
+// Vorab ohne Inhalt der Anhänge fragen, ob eine fremde Nachricht STAN überhaupt gilt. Was nicht für ihn ist, wird weder geladen noch als gelesen markiert
+async function concerns(probe) {
+  try {
+    const res = await fetch(`${STAN_URL}/internal/whatsapp/inbound`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-stan-token": TOKEN },
+      body: JSON.stringify({ ...probe, probe: true }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    return res.ok ? (await res.json()).accepted === true : null;
+  } catch {
+    return null; // STAN ist gerade weg: aufheben, er entscheidet später
+  }
+}
 const relay = new Relay(forward, { dir: path.join(AUTH_DIR, "..", "whatsapp-eingang") });
 relay.run(); // was vor einem Neustart liegen blieb
 setInterval(() => {
@@ -135,6 +149,8 @@ async function onMessage(msg, upsertType) {
   if (!from) return; // ohne auflösbare Nummer keine Autorisierung möglich
   const m = m0;
   const text = textOf(m);
+  const mine = selfChat || await concerns({ from, text, quoted: quotedOf(m), is_group: isGroup, chat_id: remote });
+  if (mine === false) return;
   let media = null;
   const mediaMsg = m.documentMessage || m.imageMessage || m.audioMessage || m.videoMessage;
   if (mediaMsg) {
@@ -159,8 +175,8 @@ async function onMessage(msg, upsertType) {
     }
   }
   if (!text && !media) return;
-  // Lesebestätigung nur außerhalb des Self-Chats (wie OpenClaw)
-  if (!selfChat && !isGroup && id) sock.readMessages([msg.key]).catch(() => {});
+  // Lesebestätigung nur für das, was wirklich an STAN ging
+  if (mine === true && !selfChat && !isGroup && id) sock.readMessages([msg.key]).catch(() => {});
   relay.push({
     message_id: id, from, reply_jid: remote, chat_id: remote, is_group: isGroup, self_chat: selfChat,
     push_name: msg.pushName || null, text, media, quoted: quotedOf(m),

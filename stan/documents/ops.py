@@ -71,7 +71,7 @@ def _look_of(app, scope: str, ref: str, page: bool) -> str:
 
 
 def own_letter(app, scope: str) -> str | None:
-    """Das Anschreiben, das der Owner selbst geschickt hat: So sollen seine Briefe aussehen. Ausdrücklich als Vorlage Benanntes zuerst, dann das neueste."""
+    """Das Anschreiben, das in diesem Bereich selbst geschickt wurde: So sollen die Briefe dort aussehen. Ausdrücklich als Vorlage Benanntes zuerst, dann das neueste."""
     from .letter import CLOSING, OPENING
     found = []
     for m in app.documents.list(scope):
@@ -129,9 +129,9 @@ def _create(app, args, scope):
                 told = ({"weggelassen": f"Hinter der Unterschrift stand noch etwas, das nicht in den Brief gehört: {clip(dropped, 300)}"} if dropped else {})
             if model:
                 look = _look_of(app, scope, model, fmt == "pdf") + ("\n.text {text-align: justify}" if letter else "") + "\n" + look
-                if letter and not args.get("aus") and scope == "owner" and model == own_letter(app, scope):
+                if letter and not args.get("aus") and model == own_letter(app, scope):
                     content = complete(content, _letter_text(app, scope, model), _today())
-            elif letter and scope == "owner" and (mine := own_letter(app, scope)):
+            elif letter and (mine := own_letter(app, scope)):
                 try:
                     look = _look_of(app, scope, mine, fmt == "pdf") + "\n.text {text-align: justify}\n" + look
                     if not args.get("aus"):
@@ -326,12 +326,12 @@ def register(ex) -> None:
         "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
                        "content": {"type": "string", "minLength": 1, "maxLength": 60000}, "aus": {"type": "string", "pattern": r"^D\d+$"},
                        "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
-        _create, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+        _create, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.chart", {
         "type": "object", "required": ["titel"], "additionalProperties": False,
         "properties": {"titel": {"type": "string", "minLength": 1, "maxLength": 160}, "art": {"enum": KINDS}, "daten": {"type": "string", "maxLength": 20000}, "einheit": {"type": "string", "maxLength": 20},
                        "dataset_ids": {"type": "array", "maxItems": 4, "items": {"type": "string", "pattern": r"^T\d+$"}}, "sql": {"type": "string", "maxLength": 4000}}},
-        _chart, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+        _chart, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.edit", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "neuer_inhalt": {"type": "string", "maxLength": 60000},
@@ -339,11 +339,11 @@ def register(ex) -> None:
                        "ersetzen": {"type": "array", "maxItems": 20, "items": {
                            "type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                                "alt": {"type": "string", "minLength": 2, "maxLength": 4000}, "neu": {"type": "string", "maxLength": 4000}}}}}},
-        _edit, roles={"owner", "runtime", "system"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+        _edit, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.hide", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "zurueck": {"type": "boolean"}}},
-        _hide, roles={"owner", "runtime"}, approval=below(ORDERED), repeatable=True, side_effects=["documents/manifests"]))
+        _hide, roles={"owner", "runtime", "shared"}, approval=below(ORDERED), repeatable=True, side_effects=["documents/manifests"]))
     ex.register(Operation("document.ingest", {
         "type": "object", "required": ["quarantine_ref"], "additionalProperties": False,
         "properties": {"quarantine_ref": {"type": "string", "pattern": r"^q_\d{8}_[0-9a-f]{8}$"},

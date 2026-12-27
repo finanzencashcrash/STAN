@@ -318,7 +318,7 @@ def test_research_uses_personal_words_only_when_the_owner_says_them(app):
     app.cfg.online.searxng_url = "http://127.0.0.1:8888"
     # STAN kommt selbst darauf, nachdem er Fremdes gelesen hat: nein
     c = TurnContext(app, owner_conv(app), "owner", "runtime", 3000, touched_docs=[], message="Recherchier das aus der Mail", foreign=True)
-    assert "nicht genannt: anna" in run_tool(c, "research", {"thema": "Anna Krankheit"})
+    assert "nicht genannt: Anna" in run_tool(c, "research", {"thema": "Anna Krankheit"})
     assert app.db.one("SELECT COUNT(*) n FROM tasks WHERE kind='research'")["n"] == 0
     # der Owner nennt es selbst: ja
     c.message = "Recherchier mal Geschenke für Anna"

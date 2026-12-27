@@ -142,9 +142,34 @@ Alternative: eine zweite Nummer (Prepaid-SIM, WhatsApp Business) für STAN koppe
 Wer sonst mit STAN sprechen darf:
 
 - `owner_numbers` sind Vollzugriff.
-- `shared_contacts: {"4915…": person_anna}` bekommen einen eigenen, getrennten Bereich (`shared/person_anna/`) ohne Zugriff auf deine Daten und mit eingeschränkten Tools.
+- **Andere Personen** legst du im Chat an, siehe nächster Abschnitt. Alte Einträge unter `shared_contacts` übernimmt STAN einmal selbst.
 - Gruppen nur, wenn sie in `allow_groups` stehen **und** du selbst schreibst.
 - Alle anderen werden ignoriert und protokolliert.
+
+### Andere Personen (shared Kontakte)
+
+„Füg 0151 2345678 als Anna Muster zu meinen shared Kontakten hinzu.“ Mehr ist nicht nötig. Anna bekommt einen eigenen Bereich (`shared/person_anna_muster/`), nie Rechte als
+Besitzer: Wer Besitzer ist, steht nur in `owner_numbers`, und diese Zeile ändert STAN auch auf Zuruf nicht. Die Nummer muss von dir kommen, eine vergebene oder deine eigene lehnt er ab.
+
+| Du schreibst | Wirkung |
+|---|---|
+| „Zeig meine shared Kontakte“ | Name, Nummer, Rechte |
+| „Anna darf nur den Lebensplan nutzen“ | Rechte: bewerbungen, lebensplan, lernen, erinnerungen, internet (Dokumente gehen immer) |
+| „Der Lebenslauf eben ist der von Anna“ | wandert in ihren Bereich, bei dir ist er ausgeblendet |
+| „Mach für Anna eine Bewerbung auf …“, „Mach den Lebensplan für Anna“ | STAN wechselt in ihren Bereich, jede Antwort beginnt mit „Für Anna Muster:“. Zurück mit „fertig mit Anna“, bei einem eigenen Thema oder nach einer Stunde Ruhe |
+| „Schick es ihr“ | geht nach deinem Ja nur an ihre eingetragene Nummer, einen anderen Empfänger gibt es dort nicht |
+| „Sperr Anna“ | kein Zugang mehr, der Bereich bleibt gespeichert |
+
+- **Getrennt** sind Dokumente, Suche, Verlauf, Merkliste, Lebensplan, Karten und Erinnerungen. Mails, Kalender, Kontakte, PC, Aufträge und deine Bewerbungen gibt es für andere Personen
+  nicht als Werkzeug: Fragt jemand nach deiner Bewerbung, kann STAN sie dort nicht finden.
+- **Bewerbungen** entstehen nur aus dem Lebenslauf der Person. Steht darin oben der Name von jemand anderem, den STAN kennt, schreibt er keine. Ergebnis: Anschreiben als PDF und der Text
+  für die Mail, kein Entwurf in deinem Gmail.
+- **Verwechslung:** Zwei Annas unterscheidet er nach vollem Namen, sonst fragt er. Ein „Lebenslauf.pdf“ mit fremdem Namen ersetzt deinen nicht.
+- **Ihr Bereich gehört ihr**, sobald sie selbst schreibt: Dann siehst du ihn nicht mehr. Du kannst noch Aufträge geben, das Ergebnis geht nur an sie. Sie kann ihn dir öffnen („Er darf in meinen
+  Bereich sehen“). Technisch liegt alles auf deinem PC; wer an die Dateien kommt, kann sie lesen.
+- **STAN auf deiner eigenen Nummer:** Deine Bekannten schreiben dort auch dir. STAN reagiert deshalb nur auf Nachrichten, die mit „Stan, …“ beginnen oder ihn zitieren, und liest dann mit, bis
+  „Stan, fertig“ kommt oder eine Viertelstunde Ruhe ist. Seine Antworten beginnen mit „STAN:“. Alles andere lädt er nicht und markiert es nicht als gelesen. Dateien also erst nach „Stan, …“ schicken.
+- Nicht dabei: Lernkurse im Takt für andere Personen, deren Mail und Kalender, endgültiges Löschen eines Bereichs per Chat.
 
 Antworten über 3500 Zeichen werden geteilt. Eingehende Dateien (PDF, Excel, Bilder) werden wie Uploads
 verarbeitet, auch ältere Formate (.doc, .xls, .odt, .rtf …) über das vorhandene LibreOffice. Gelesen wird in einem eigenen Prozess: Hängt oder stürzt eine beschädigte Datei
@@ -526,6 +551,11 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
 - Sicherheit wie überall: Werkzeuge laufen über den Executor (Audit, STOP). Gesendet wird nur nach `ok CODE`.
   Startet STAN mitten in einem Lauf neu, geht es genau dort weiter; kein Schritt wirkt doppelt.
 
+**Skills auf GitHub finden:** „Such auf GitHub passende Skills zum Designen von PDFs und Bewerbungen und für Diagramme und berichte mir den Mehrwert“. STAN durchsucht fünf große Sammlungen
+nach Name und Zweck, dazu GitHub selbst, sieht sich die besten an und berichtet: was sie bringen, was er schon kann, was hier fehlt. „Nimm die ersten zwei“ übernimmt genau die angesehene
+Fassung. Hat sie sich seitdem geändert oder hat er sie noch nicht gezeigt, fragt er vorher. Ist GitHubs Abfragelimit erreicht (60 je Stunde), liest er auf anderem Weg weiter, nur die Suche
+nach Repositories wartet.
+
 **Neue Fähigkeiten von GitHub lernen:** „Lern dir aus anthropics/skills an, wie man interne Mitteilungen schreibt“.
 STAN sucht im Repository nach Anleitungen (`SKILL.md`), nennt Zweck, Quelle und was davon hier *nicht* geht (z. B.
 Python-Skripte), und übernimmt sie nach deinem „ja“. Danach kennt er sie in jedem Gespräch und lädt sie selbst, wenn
@@ -781,7 +811,7 @@ Datenschutz: Pläne liegen nur in `~/stan-data/finance/plans.sqlite` (Rechte 060
 Sie stehen nicht im Chatverlauf, nicht im Gedächtnis und nicht in der Suche. Kein anderes Gespräch, auch nicht
 deins, kann den Plan einer anderen Person lesen. Für Folgefragen sieht das Sprachmodell nur den Plan der fragenden
 Person. Gesichert wird die Datei mit dem verschlüsselten Borg-Backup. `/neu` löscht den Plan nicht.
-Für freigegebene Kontakte (`whatsapp.shared_contacts`) läuft alles genauso, jeweils mit eigenem Plan.
+Für andere Personen (siehe „Andere Personen“) läuft alles genauso, jeweils mit eigenem Plan.
 
 Hinweis: Rechenmodell zur Orientierung, keine Anlage- oder Steuerberatung, keine Produktempfehlungen.
 

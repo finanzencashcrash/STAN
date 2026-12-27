@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from ..documents.parsers import sniff_kind
@@ -37,7 +37,7 @@ SHORT_NO = re.compile(r"^\s*(nein|ne|nö|ablehnen|lass es|stopp?)\W*$", re.I)
 
 
 def approval_channel(conv) -> str | None:
-    if conv.role != "owner":
+    if conv.role != "owner" and not conv.by_owner:
         return None
     return {"whatsapp": "whatsapp_owner", "web": "web_session", "cli": "cli_local"}.get(conv.channel)
 
@@ -67,28 +67,62 @@ class Agent:
         """incoming: was der Owner schreibt, während die Antwort entsteht. note: Hinweis des Programms zu dieser Nachricht (Neustart mittendrin)."""
         text = (text or "").strip()
         app, suffix = self.app, ""
+        how = {"on_token": on_token, "quoted": quoted, "note": note, "spoken": spoken, "incoming": incoming, "ids": ids, "patient": patient}
+        if conv.role == "owner":
+            st = app.people.working_for(conv.conv_id)
+            if st and st.get("vorbei"):
+                suffix = f"\n\n(Die Arbeit für {app.people.name(st['pid'])} habe ich beendet, das hier galt wieder dir.)"
+            elif st and not self._mine(text):
+                return self._for_person(conv, st["pid"], text, attachments, how)
+        plan = app.finance.handle if conv.role == "owner" or "lebensplan" in app.people.tools(conv.scope, conv.by_owner) else lambda *_: None
         if text and not attachments:
             if text.startswith(("/", "!")):
                 hit = app.kairos.handle(conv, text)
                 if hit is not None:
                     app.sessions.add(conv.conv_id, "user", text)
                     app.sessions.add(conv.conv_id, "assistant", hit.text[:1500], {"announce": False})
-                hit = hit or app.finance.handle(conv, text)
+                hit = hit or plan(conv, text)
                 if hit is not None:
                     return Reply(hit.text, files=hit.files)
             elif not quoted and not OK_CODE.match(text):
                 # Offener Fragebogen: Ob die Nachricht die Antwort ist, entscheidet das Modell. Der Lebensplan bleibt
                 # getrennt (nicht im Chatverlauf, nicht im Gedächtnis).
-                hit = app.finance.handle(conv, text)
+                hit = plan(conv, text)
                 if hit is not None and hit.text is not None:
                     return Reply(hit.text, files=hit.files)
-                suffix = hit.suffix if hit is not None else ""
+                suffix += hit.suffix if hit is not None else ""
         reply = self._handle(conv, text, attachments, on_token, quoted, Live(incoming or list, note, spoken, ids if ids is not None else [], patient))
         reply.text += suffix
         if conv.role == "owner" and not reply.approvals and not text.startswith(("/", "!")):
             from ..services.reflect import news
             reply.text += news(app)
+        if conv.role == "owner" and (st := app.people.working_for(conv.conv_id)) and st.get("auftrag"):  # eben begonnen: gleich anfangen
+            app.people.work_for(conv.conv_id, st["pid"])
+            first = self._for_person(conv, st["pid"], st["auftrag"], None, {**how, "quoted": None, "note": ""})
+            reply = replace(first, text=f"{reply.text}\n\n{first.text}")
         return reply
+
+    # ---------------- Der Owner arbeitet für eine andere Person ----------------
+    @staticmethod
+    def _mine(text: str) -> bool:
+        """Freigaben mit Code und Befehle gelten immer STAN selbst, außer denen, die es je Bereich gibt."""
+        return bool(OK_CODE.match(text)) or text.startswith(("/", "!")) and not re.match(r"^[/!](plan|finanzplan|lebensplan|docs|dokumente|neu|reset|alias|lernen|karten)\b", text, re.I)
+
+    def _for_person(self, conv, pid: str, text: str, attachments, how: dict) -> Reply:
+        """Dasselbe Gespräch, aber im Bereich der Person: eigener Verlauf, eigene Dokumente, eigene Werkzeuge. Vom Owner kommt dort nichts hinein."""
+        app = self.app
+        there = app.sessions.get_or_create(conv.channel, f"{conv.peer}#{pid}", pid, "shared")
+        app.people._meta(f"zurueck:{there.conv_id}", None)
+        reply = self.handle(there, text, attachments, **how)
+        back = app.people._read(f"zurueck:{there.conv_id}")
+        if back is None:
+            app.people.work_for(conv.conv_id, pid)  # die Stunde zählt ab jetzt
+            return replace(reply, text=f"Für {app.people.name(pid)}:\n{reply.text}")
+        app.people.work_for(conv.conv_id, None)
+        if not back or attachments:
+            return reply
+        mine = self.handle(conv, text, None, **how)
+        return replace(mine, text=f"{reply.text}\n\n{mine.text}")
 
     def _handle(self, conv, text: str, attachments: list[tuple[str, bytes]] | None = None,
                 on_token: Callable[[str], None] | None = None, quoted: str | None = None, live: Live | None = None) -> Reply:
@@ -152,14 +186,14 @@ class Agent:
     # ---------------- Antworten, die ohne Modell gehen ----------------
     def _decided(self, conv, text: str, quoted: str | None, files: bool, on_token) -> Reply | None:
         """Eine Entscheidung über eine Freigabe: auf die zitierte Nachricht, auf die letzte Frage oder mit Code."""
-        if quoted and conv.role == "owner" and (m := re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)) and (SHORT_YES.match(text) or SHORT_NO.match(text)):
+        if quoted and approval_channel(conv) and (m := re.search(r"\b(?:ok|nein) ([A-Z2-9]{5})\b", quoted)) and (SHORT_YES.match(text) or SHORT_NO.match(text)):
             return self._decide_and_go(conv, m[1], bool(SHORT_YES.match(text)), on_token)
         if not text or files:
             return None
         if hit := self._confirm_last(conv, text, on_token):
             return hit
         r = route(text)
-        if r.command in ("ok", "nein") and conv.role == "owner":
+        if r.command in ("ok", "nein") and approval_channel(conv):
             return self._decide_and_go(conv, r.command_args.strip().upper(), r.command == "ok", on_token)
         return None
 
@@ -380,7 +414,7 @@ class Agent:
     def static_prompt(self, conv) -> str:
         """Fester Anfang des Prompts, genau wie im Gespräch (zum Vorwärmen)."""
         app = self.app
-        tools = tools_for(app, conv.role)
+        tools = tools_for(app, conv.role, conv)
         inline = self.inline(tools, app.cfg.llm.max_answer_tokens)
         static = self.static(conv, tools, TurnContext(app, None, conv.scope, "runtime", touched_docs=[]), inline)
         return broker.system_prompt(app, conv) + (f"\n\n{static}" if static and self.cfg.tools_in_system else "")
@@ -395,6 +429,9 @@ class Agent:
             return ""
         step_text = broker.STEP_INSTRUCTION_INLINE.replace("{hint}", "") if inline else broker.STEP_INSTRUCTION
         parts = [broker.tools_block(tools, ctx), step_text.strip()]
+        if conv.role == "shared":
+            from .person_tools import spoken_to
+            parts = [spoken_to(x) for x in parts]
         if conv.role == "owner":
             parts.append(broker.skills_line(self.app) if self.app.cfg.skills.enabled else "")
         return "\n\n".join(x for x in parts if x)

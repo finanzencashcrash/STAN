@@ -127,7 +127,7 @@ class Web:
         q = query.lower()
         terms: set[str] = set()
         names = [app.cfg.owner_name] + [str(app.memory.identity().get("name") or "")]
-        names += [v.replace("person_", "").replace("_", " ") for v in app.cfg.whatsapp.shared_contacts.values()]
+        names += [p["name"] for p in app.people.all(True)]
         for n in names:
             for part in re.findall(r"[A-Za-zÄÖÜäöüß]{3,}", n or ""):
                 if part.lower() not in ("owner",) and re.search(rf"\b{re.escape(part.lower())}\b", q):

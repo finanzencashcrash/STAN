@@ -20,7 +20,7 @@ def _make(app, a, scope):
     key = f"cards:{scope}:{a['document_id'].upper()}:{m.get('original_sha256', '')}"
     if app.ledger.under_way(key):
         return OpResult({"dokument": a["document_id"].upper(), "titel": m.get("title"), "hinweis": "Läuft schon; STAN meldet sich, wenn die Karten fertig sind."})
-    tid = app.ledger.add("make_cards", {"document_id": a["document_id"].upper(), "max_cards": a.get("max_cards")},
+    tid = app.ledger.add("make_cards", {"document_id": a["document_id"].upper(), "max_cards": a.get("max_cards"), "conv_id": a.get("gespraech")},
                          scope=scope, priority=5, dedupe_key=key)
     return OpResult({"task": tid, "dokument": a["document_id"].upper(), "titel": m.get("title"),
                      "hinweis": "Läuft im Hintergrund; STAN meldet sich, wenn die Karten fertig sind."})
@@ -200,7 +200,7 @@ def register(ex) -> None:
     ex.register(Operation("learning.make_cards", {
         "type": "object", "additionalProperties": False, "required": ["document_id"],
         "properties": {"document_id": {"type": "string", "pattern": r"^[Dd]\d{1,7}$"},
-                       "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
+                       "gespraech": {"type": "string", "maxLength": 80}, "max_cards": {"type": "integer", "minimum": 1, "maximum": 200}}},
         _make, roles=allr, side_effects=["Hintergrund-Task"]))
     ex.register(Operation("learning.review", {
         "type": "object", "additionalProperties": False, "required": ["card_id", "grade"],

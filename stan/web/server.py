@@ -245,7 +245,7 @@ def create_app(app, worker=None) -> FastAPI:
         if not wa:
             raise HTTPException(503, "WhatsApp deaktiviert")
         payload = await request.json()
-        accepted = await asyncio.to_thread(wa.handle_inbound, payload)
+        accepted = await asyncio.to_thread(wa.concerns if payload.get("probe") else wa.handle_inbound, payload)
         return {"accepted": accepted}
 
     return api

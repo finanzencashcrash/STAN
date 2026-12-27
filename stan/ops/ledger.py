@@ -18,7 +18,7 @@ STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "bloc
 
 
 # Alles, was STAN im Hintergrund erledigt
-KINDS = ["mail_triage", "compile_document", "make_cards", "course", "research", "skill_run", "check_run", "learn", "ahead", "reflection", "briefing",
+KINDS = ["mail_triage", "compile_document", "make_cards", "course", "research", "skill_run", "person_order", "check_run", "learn", "ahead", "reflection", "briefing",
          "weekly_plan", "backup", "work_list", "job", "lessons", "application_mail", "statement"]
 
 
@@ -219,10 +219,10 @@ class Ledger:
                              "AND max_attempts>1 AND updated_at<? AND created_at>?",
                              (iso(now), iso(now - timedelta(hours=self.HEAL_AFTER_H)), iso(now - timedelta(days=self.HEAL_DAYS)))).rowcount
 
-    def unfinished(self) -> dict[str, Task]:
+    def unfinished(self, scope: str | None = "owner") -> dict[str, Task]:
         """Alles nicht Abgeschlossene mit kurzer Kennung (A12), Hängendes zuerst."""
-        rows = self.db.query("SELECT rowid AS nr, * FROM tasks WHERE status IN ('blocked','outcome_unknown','running','ready','retry_wait') "
-                             "ORDER BY status NOT IN ('blocked','outcome_unknown'), created_at DESC LIMIT 40")
+        rows = self.db.query("SELECT rowid AS nr, * FROM tasks WHERE status IN ('blocked','outcome_unknown','running','ready','retry_wait') AND (? IS NULL OR scope=?) "
+                             "ORDER BY status NOT IN ('blocked','outcome_unknown'), created_at DESC LIMIT 40", (scope, scope))
         return {f"A{r['nr']}": Task.from_row(r) for r in rows}
 
     def resolve(self, task_ids: list[str], action: str) -> int:

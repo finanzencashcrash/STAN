@@ -142,7 +142,7 @@ class Run:
     def __init__(self, ctx, code: str, args: dict):
         from .tools import tools_for
         self.ctx, self.app, self.code, self.args = ctx, ctx.app, code, args
-        self.tools = {t.name: t for t in tools_for(ctx.app, ctx.role) if t.name not in OUTSIDE}
+        self.tools = {t.name: t for t in tools_for(ctx.app, ctx.role, ctx.conv) if t.name not in OUTSIDE}
         self.out: list[str] = []
         self.size = self.calls = self.asked = 0
         self.mails: list[str] = []  # gefunden, noch nicht gelesen: die liest eine Schleife als Nächstes

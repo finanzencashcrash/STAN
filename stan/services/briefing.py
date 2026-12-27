@@ -61,7 +61,7 @@ def open_loops(app, horizon_days: int = 14) -> dict:
         if m.get("status") in UNREADABLE and _news_today(app, f"dokument:{m['document_id']}", today.isoformat()):
             out["dokumente_prüfen"].append(f"{m['document_id']} {m.get('title')}" + (f" ({m['warnings'][0]})" if m.get("warnings") else ""))
     for t in app.ledger.list("blocked", 20) + app.ledger.list("outcome_unknown", 20):
-        if t.kind in OWN_UPKEEP or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
+        if t.scope != "owner" or t.kind in OWN_UPKEEP or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
             continue
         out["blockiert"].append(f"{task_title(app, t)}: {(t.last_error or 'Ausgang unklar')[:80]}")
     return out

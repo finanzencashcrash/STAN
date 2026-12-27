@@ -9,7 +9,12 @@ Optional STAN_GITHUB_TOKEN in secrets.env (nur Leserechte nötig) – erhöht da
 from __future__ import annotations
 
 import base64
+import os
 import re
+import subprocess
+import tempfile
+import time
+from datetime import datetime
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/ ]{0,300}$")
@@ -19,9 +24,16 @@ class GitHubError(Exception):
     pass
 
 
+class GitHubLimit(GitHubError):
+    """Ohne Token gibt es 60 Abfragen je Stunde. Lesen geht dann auf anderem Weg weiter, nur die Suche muss warten."""
+
+
 class GitHub:
+    TREE_S = 3600
+
     def __init__(self, app):
         self.app = app
+        self.trees: dict[str, tuple[float, list[str]]] = {}
         self.cfg = app.cfg.github
 
     def _get(self, path: str, params: dict | None = None) -> object:
@@ -36,13 +48,18 @@ class GitHub:
         if r.status_code == 404:
             raise GitHubError("nicht gefunden (Repository oder Pfad falsch, oder privat)")
         if r.status_code in (403, 429):
-            raise GitHubError("GitHub-Abfragelimit erreicht – später erneut oder STAN_GITHUB_TOKEN setzen")
+            again = r.headers.get("x-ratelimit-reset") or ""
+            raise GitHubLimit("GitHub-Abfragelimit erreicht" + (f", wieder frei um {datetime.fromtimestamp(int(again)):%H:%M} Uhr" if again.isdigit() else ", später erneut"))
         if r.status_code >= 400:
             raise GitHubError(f"GitHub HTTP {r.status_code}")
         return r.json()
 
     def search(self, query: str, n: int = 6) -> list[dict]:
-        data = self._get("/search/repositories", {"q": query, "per_page": max(1, min(n, 10)), "sort": "stars"})
+        words = query.split()
+        for k in dict.fromkeys((len(words), min(len(words), 3), min(len(words), 2))):  # alle Wörter müssen vorkommen: Bei zu vielen findet GitHub nichts
+            data = self._get("/search/repositories", {"q": " ".join(words[:k]), "per_page": max(1, min(n, 10))})
+            if (data or {}).get("items"):
+                break
         out = []
         for it in (data or {}).get("items", [])[:n]:
             out.append({"repo": it.get("full_name"), "beschreibung": (it.get("description") or "")[:200],
@@ -58,6 +75,21 @@ class GitHub:
         if not PATH_RE.match(path) or ".." in path.split("/"):
             raise GitHubError("ungültiger Pfad")
         limit = self.cfg.max_file_kb * 1024
+        try:
+            return self._read(repo, path, limit)
+        except GitHubLimit:
+            paths = self.tree(repo)
+        if path in paths:
+            return {"repo": repo, "pfad": path, "inhalt": self.raw(repo, path)}
+        here = sorted({p[len(path) + 1 if path else 0:].split("/")[0] + ("/" if "/" in p[len(path) + 1 if path else 0:] else "") for p in paths if not path or p.startswith(path + "/")})
+        if not here:
+            raise GitHubError("nicht gefunden")
+        if path:
+            return {"repo": repo, "pfad": path, "dateien": here[:80]}
+        readme = next((p for p in paths if p.lower() in ("readme.md", "readme.rst", "readme.txt", "readme")), None)
+        return {"repo": repo, "dateien": here[:80], "readme": self.raw(repo, readme) if readme else ""}
+
+    def _read(self, repo: str, path: str, limit: int) -> dict:
         if not path:
             listing = self._get(f"/repos/{repo}/contents")
             readme = ""
@@ -73,9 +105,33 @@ class GitHub:
         return {"repo": repo, "pfad": path, "inhalt": self._decode(data, limit)}
 
     def tree(self, repo: str) -> list[str]:
-        """Alle Dateipfade des Repositories (eine Abfrage). Riesige Repositories: ersatzweise der Ordner skills/."""
+        """Alle Dateipfade des Repositories. Ist das Abfragelimit erreicht, holt git nur die Liste, keine Inhalte."""
         if not REPO_RE.match(repo or ""):
             raise GitHubError("Repository als „besitzer/name“ angeben")
+        at, known = self.trees.get(repo, (0, []))
+        if time.time() - at < self.TREE_S:
+            return known
+        try:
+            out = self._tree(repo)
+        except GitHubLimit:
+            out = self._git_tree(repo)
+        self.trees[repo] = (time.time(), out)
+        return out
+
+    @staticmethod
+    def _git_tree(repo: str) -> list[str]:
+        quiet = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory(prefix="stan-git-") as tmp:
+            try:
+                subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", f"https://github.com/{repo}", f"{tmp}/r"],
+                               check=True, capture_output=True, timeout=60, env=quiet)
+                out = subprocess.run(["git", "-C", f"{tmp}/r", "ls-tree", "-r", "-z", "--name-only", "HEAD"], check=True, capture_output=True, timeout=30, env=quiet).stdout
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise GitHubError(f"{repo} nicht lesbar (Name falsch, privat, oder GitHub gerade nicht erreichbar)") from exc
+        return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+
+    def _tree(self, repo: str) -> list[str]:
+        """Riesige Repositories: ersatzweise der Ordner skills/."""
         d = self._get(f"/repos/{repo}/git/trees/HEAD", {"recursive": "1"})
         out = [i["path"] for i in d.get("tree", []) if i.get("type") == "blob"]
         if d.get("truncated") and not any(p.startswith("skills/") for p in out):

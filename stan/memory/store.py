@@ -48,12 +48,11 @@ class MemoryStore:
         return p.read_text(encoding="utf-8") if p.exists() else ""
 
     # ---------- Merkliste („merk dir …“): kurze Fakten und Vorlieben, stehen immer im Prompt ----------
-    @property
-    def facts_path(self) -> Path:
-        return self.L.root / "memory" / "merkliste.md"
+    def facts_path(self, scope: str = "owner") -> Path:
+        return self.L.scope_root(scope) / "memory" / "merkliste.md"
 
-    def facts(self) -> list[dict]:
-        p = self.facts_path
+    def facts(self, scope: str = "owner") -> list[dict]:
+        p = self.facts_path(scope)
         if not p.exists():
             return []
         rx = re.compile(r"^- \[(N\d+)\] (.*?)(?: \((\d{4}-\d{2}-\d{2})\))?$")

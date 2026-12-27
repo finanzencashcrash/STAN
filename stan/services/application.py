@@ -60,8 +60,35 @@ def find_documents(app, scope: str = "owner") -> dict:
         names = " ".join([m.get("title") or "", m.get("filename") or ""] + (m.get("aliases") or [])).lower()
         for key, rx in WANTED.items():
             if re.search(rx, names):
+                if key == "lebenslauf" and whose(app, scope, m["document_id"]):
+                    continue  # liegt hier, gehört aber jemand anderem
                 found[key] = m["document_id"]  # das neueste gewinnt
     return found
+
+
+def whose(app, scope: str, doc_id: str) -> str | None:
+    """Der Bereich, zu dem ein Lebenslauf nach dem Namen darin gehört, wenn es ein anderer ist."""
+    try:
+        return app.people.belongs_to("\n".join(s["text"] for s in app.documents.segments(scope, doc_id)[:4]), scope)
+    except Exception:
+        return None
+
+
+def for_person(app, scope: str, cv: str | None = None) -> tuple[dict | None, str]:
+    """Ablauf für eine andere Person, nur mit ihren Unterlagen: (Ablauf, Grund warum nicht). Die Bewerbungsregeln des Owners bleiben bei ihm, es entsteht auch kein Entwurf in seinem Postfach."""
+    name, docs = app.people.name(scope), find_documents(app, scope)
+    if cv:
+        if not app.documents.manifest(scope, cv):
+            return None, f"Dokument {cv} gibt es hier nicht"
+        if other := whose(app, scope, cv):
+            return None, f"In {cv} steht oben ein anderer Name ({'der des Besitzers' if other == 'owner' else 'eine andere Person'}). Das ist nicht der Lebenslauf von {name}, damit wird keine Bewerbung geschrieben."
+        docs["lebenslauf"] = cv
+    if "lebenslauf" not in docs:
+        return None, f"Es fehlt der Lebenslauf von {name}. Bitte als Datei mit „Lebenslauf“ im Namen schicken, oder lebenslauf = D… angeben, wenn er unter anderem Namen da ist."
+    sk = build(app, docs)
+    steps = [s for s in sk["steps"] if s.get("tool") != "mail_draft"]
+    steps[-1] = {**steps[-1], "text": "Text für die Mail dazu:\n\n" + MAIL, "show": True}
+    return {**sk, "title": "Bewerbung", "steps": steps}, ""
 
 
 def _old_delivery(cv: str) -> list[dict]:

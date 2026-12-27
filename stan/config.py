@@ -389,7 +389,7 @@ whatsapp:
   enabled: false
   sidecar_url: http://127.0.0.1:8790
   owner_numbers: []        # z. B. ["491701234567"]
-  shared_contacts: {}      # "4915112345678": person_anna
+  shared_contacts: {}      # veraltet: Personen legt STAN im Chat an („füg 0151 … als Anna zu meinen shared Kontakten hinzu“)
   allow_groups: []
   max_media_mb: 40
   daily_briefing: false   # true = Briefing morgens per WhatsApp an dich

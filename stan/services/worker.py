@@ -142,7 +142,7 @@ class Worker:
     def migrate(self) -> None:
         """Einmal je Start: ältere Bestände auf den heutigen Stand bringen."""
         from .application import upgrade
-        scopes = ["owner", *(p if p.startswith("person_") else f"person_{p}" for p in dict.fromkeys(self.app.cfg.whatsapp.shared_contacts.values()))]
+        scopes = ["owner", *(p["pid"] for p in self.app.people.all())]
         for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("Bildbeschreibungen", lambda: [d for s in scopes for d in self.app.documents.adopt_descriptions(s)]), ("ungelesene Scans", self.app.documents.reparse_unread)):
             try:
                 done = fn()
@@ -185,6 +185,9 @@ class Worker:
             app.courses.gave_up(task.payload)
         if final and task.kind in ORDERED and task.scope == "owner":
             self._gave_up(task, error)
+        elif final and task.scope != "owner":
+            from .tasks import Run
+            Run(app, task, lease).tell("Das hat leider nicht geklappt. Schick es mir bitte noch einmal, am besten den Text der Anzeige statt des Links." if task.kind == "skill_run" else "Das hat leider nicht geklappt. Versuch es bitte später noch einmal.")
 
     def _gave_up(self, task, error: str) -> None:
         app, p, tried = self.app, task.payload, task.payload.get("rettung")

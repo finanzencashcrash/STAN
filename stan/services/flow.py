@@ -42,16 +42,16 @@ TOOL_STEP = "Fill the arguments for tool {tool} as JSON for this step. Arguments
 MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
 
 
-def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] | None = None, conv=None, heartbeat=None, state: dict | None = None, save=None) -> dict:
+def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] | None = None, conv=None, heartbeat=None, state: dict | None = None, save=None, sk: dict | None = None) -> dict:
     """Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern. Mit demselben state geht es nach einer Unterbrechung dort weiter."""
-    return Flow(app, scope, name, user_input, documents or [], conv, state, save).run(heartbeat or (lambda: None))
+    return Flow(app, scope, name, user_input, documents or [], conv, state, save, sk).run(heartbeat or (lambda: None))
 
 
 class Flow:
-    def __init__(self, app, scope: str, name: str, user_input: str, documents: list[str], conv, state: dict | None, save):
+    def __init__(self, app, scope: str, name: str, user_input: str, documents: list[str], conv, state: dict | None, save, given: dict | None = None):
         from ..agent.broker import facts_block, profile_block
         from ..agent.tools import TurnContext
-        sk = app.skills.get(name)
+        sk = given or app.skills.get(name)  # given: für eine andere Person, nicht aus den Abläufen des Owners
         if not sk:
             raise SkillError(f"Skill {name} gibt es nicht")
         if sk.get("kind"):
@@ -71,11 +71,11 @@ class Flow:
         self.ctx = TurnContext(app, conv, scope, "runtime", max(app.cfg.agent.tool_result_tokens, 1500) + 1000, touched_docs=[], can_continue=False, separate=True,
                                ordered=scope == "owner", actions=[*self.st["actions"]], foreign="<seite " in self.st["eingabe"])
         owner = scope == "owner"
-        self.facts, self.who = facts_block(app) if owner else "", profile_block(app.memory.identity()) if owner else ""
+        self.facts, self.who = facts_block(app, scope), profile_block(app.memory.identity()) if owner else ""
         now = datetime.now(BERLIN)
         self.today = f"{now.day}. {MONTHS[now.month - 1]} {now.year}"
         self.system = "\n\n".join(x for x in (
-            SKILL_SYSTEM.format(owner=app.cfg.owner_name) + f"\nHeute: {self.today}", self.who,
+            SKILL_SYSTEM.format(owner=app.cfg.owner_name if owner else app.people.name(scope)) + f"\nHeute: {self.today}", self.who,
             f"{self.facts}\nBeachte davon, was diesen Schritt betrifft." if self.facts else "", f"Ablauf: {sk['title']}\nZiel: {sk['goal']}") if x)  # Vorlieben und Korrekturen gelten auch hier
 
     def run(self, heartbeat) -> dict:
@@ -511,6 +511,14 @@ def report(res: dict) -> str:
         *map(approval_text, waiting),
         f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code." if len(waiting) > 1 else "",
         f"Alle Schritte als {doc} abgelegt." if doc else "") if x)
+
+
+def told(res: dict) -> str:
+    """Dasselbe für eine andere Person: das Ergebnis, ohne Kennungen und Hinweise aus dem Betrieb."""
+    if res["error"]:
+        return f"Die Bewerbung ist nicht fertig geworden: {res['error']}"
+    return "\n\n".join(x for x in ("Die Bewerbung ist fertig, das Anschreiben hängt als PDF an. Bitte vor dem Abschicken einmal ganz lesen.", clip(res["final"], 9000, "gekürzt"),
+                                   "Bitte prüfen, nicht belegt: " + ", ".join(res["doubt"][:8]) if res.get("doubt") else "") if x)
 
 
 def _delivered(o: dict) -> str:

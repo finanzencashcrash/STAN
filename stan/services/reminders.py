@@ -143,9 +143,11 @@ class Reminders:
     def deliver(self) -> int:
         n = 0
         for r in self.due():
-            if r["scope"] != "owner":
-                continue
             late = f" (verspätet um {r['late_min']} Min.)" if r["late_min"] >= 10 else ""
+            if r["scope"] != "owner":  # hat sich diese Person selbst gestellt
+                self.app.people.deliver(r["scope"], None, f"Erinnerung: {r['text']}{late}")
+                n += 1
+                continue
             self.app.channels.notify_owner(f"Erinnerung: {r['text']}{late}", push="STAN: Erinnerung",
                                            push_kind="reminders")
             n += 1

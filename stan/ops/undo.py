@@ -51,6 +51,8 @@ WHAT = {
     "learning.review": "Karte beantwortet", "learning.remove": "Lernkarten gelöscht", "learning.flag": "Lernkarte markiert", "change.undo": "Zurückgedreht",
 }
 NEVER = {  # Aktion -> warum es dafür kein Zurück gibt
+    **dict.fromkeys(["person.save", "person.access"], "person was=aendern, sperren oder entsperren"), "person.assign": "document.hide im Bereich der Person, das Original ist beim Owner nur ausgeblendet",
+    "person.send": "verschickt ist verschickt", "person.auftrag": "läuft sofort an, das Ergebnis ist verschickt",
     "mail.send": "verschickt ist verschickt", "calendar.invite": "die Einladung ist verschickt, ausladen geht", "calendar.answer": "noch einmal anders antworten", "message.send": "verschickt ist verschickt", "browser.send": "abgeschickt ist abgeschickt",
     "pc.shell": "was ein Befehl tut, weiß nur der Befehl", "extension.use": "liegt beim fremden Dienst",
     "extension.connect": "extension.disconnect", "extension.disconnect": "extension.connect", "extension.trust": "derselbe Schalter",

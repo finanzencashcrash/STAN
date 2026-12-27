@@ -116,7 +116,7 @@ def finish(app) -> bool:
     _save(app, KEY, None)
     if m and m[1] == "0":
         _save(app, "update:kaputt", None)
-        going = [t for t in app.ledger.unfinished().values() if t.kind in ("job", "work_list", "research", "skill_run") and t.status in ("ready", "running", "retry_wait")]
+        going = [t for t in app.ledger.unfinished(None).values() if t.kind in ("job", "work_list", "research", "skill_run") and t.status in ("ready", "running", "retry_wait")]
         out = f"Update fertig, ich laufe jetzt mit Stand {stand()}. Neu ist:\n" + "\n".join(f"• {x}" for x in s["neu"]) + (f"\n… und {s['mehr']} weitere" if s.get("mehr") else "")
         out += f"\n{len(going)} Auftr{'äge gehen' if len(going) != 1 else 'ag geht'} dort weiter, wo ich war." if going else ""
         app.channels.notify_owner(out, push="STAN: Update fertig")

@@ -30,6 +30,12 @@ HELP = """STAN-Befehle:
 • /status – Systemstatus · /stop GRUND – alles anhalten · /weiter – STOP aufheben (nur Owner)
 Du kannst mich auch einfach mit „Stan, …“ ansprechen."""
 
+HELP_SHARED = """Schreib mir einfach, was du brauchst. Ich sehe nur, was du mir selbst schickst.
+• Bewerbung: Lebenslauf schicken, dann die Stellenanzeige (Text, Link oder Datei)
+• Lebensplan: „Mach mit mir einen Lebensplan“ · /plan zeigt ihn · /plan löschen
+• Dokumente lesen, zusammenfassen, Briefe und PDFs erstellen, Lernkarten, Erinnerungen
+• /docs – deine Dokumente · /neu – Unterhaltung zurücksetzen"""
+
 TABLE: dict[str, tuple[Callable, bool]] = {}  # Name -> Funktion, nur für den Besitzer?
 
 
@@ -66,7 +72,7 @@ def online(fn):
 # ---------------- Für alle ----------------
 @command("hilfe", "help", shared=True)
 def help_text(app, conv, arg):
-    return HELP
+    return HELP if conv.role == "owner" else HELP_SHARED
 
 
 @command("neu", "reset", shared=True)
