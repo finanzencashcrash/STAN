@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import difflib
 import json
+import logging
 import sqlite3
 import zlib
 from contextlib import contextmanager
@@ -190,7 +191,10 @@ class Undo:
     def __init__(self, app):
         self.app, self.db = app, app.db
         for service in dict.fromkeys(ROWS.values()):
-            getattr(app, service)  # legt seine Tabellen an
+            try:
+                getattr(app, service)  # legt seine Tabellen an
+            except Exception:  # ein kaputter Baustein darf nicht jede Aktion verhindern
+                logging.getLogger("stan.undo").exception("%s lädt nicht", service)
         with self.db.tx() as c:
             c.execute("CREATE TABLE IF NOT EXISTS undo (nr INTEGER PRIMARY KEY AUTOINCREMENT, execution_id TEXT NOT NULL, operation TEXT NOT NULL, scope TEXT NOT NULL, "
                       "was TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL, weg INTEGER NOT NULL DEFAULT 0, zu TEXT NOT NULL DEFAULT '[]')")

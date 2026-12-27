@@ -94,6 +94,8 @@ def test_broken_part_does_not_silence_him(e, monkeypatch):
     assert "Hallo" in e.app.agent.handle(e.conv(), "Antworte mir nur mit Hallo").text
     names = {t.name for t in tools_for(e.app, "owner")}
     assert "lernkurs" not in names and "pc_shell" in names
+    e.app.__dict__.pop("undo", None)
+    assert e.app.executor.run("pc.write", {"pfad": "Dokumente/neu.md", "inhalt": "x"}).ok and (e.home / "Dokumente" / "neu.md").exists()
 
 
 # ---------------- vor dem Start ----------------
