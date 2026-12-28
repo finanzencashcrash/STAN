@@ -18,7 +18,7 @@ from functools import cached_property
 
 import yaml
 
-from ..util import atomic_write_text, fold, reason
+from ..util import atomic_write_text, fold, read_json, reason
 
 DIRECTORY = "https://raw.githubusercontent.com/APIs-guru/openapi-directory/gh-pages/v2/"
 MONTH = 30 * 86400
@@ -72,7 +72,10 @@ class Shelf:
                 except Exception:
                     if not file.is_file():  # eine alte Beschreibung ist besser als keine
                         raise
-            return json.loads(file.read_text(encoding="utf-8"))
+            if (got := read_json(file)) is None:  # beschädigt: gleich noch einmal holen
+                file.unlink(missing_ok=True)
+                raise ServiceError(f"{file.name} war beschädigt und wird beim nächsten Versuch neu geholt")
+            return got
 
     def _shaped(self, shape, url: str):
         data = self._get(url)

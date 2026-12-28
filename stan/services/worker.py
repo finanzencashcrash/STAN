@@ -102,28 +102,24 @@ class Worker:
         """Alles mit Uhrzeit: Zeitplan, Erinnerungen, Eingangsordner, Mail- und Kalenderabruf."""
         from . import own
         app = self.app
-        app.journal.follow()  # was gesagt werden soll, aber noch nicht hinausging
-        app.channels.flush()  # was vorhin nicht zugestellt werden konnte
+        self.each(("Heilung", lambda: app.keep and app.keep.tick(app)),
+                  ("Meldungen", app.journal.follow),  # was gesagt werden soll, aber noch nicht hinausging
+                  ("Zustellung", app.channels.flush))  # was vorhin nicht zugestellt werden konnte
         self.schedule()
         if app.stop.active():
             return
-        self.watch()
-        for name, fn in (("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update), ("Selbstverwaltung", lambda: own.tick(app))):
+        self.each(("Erinnerungen", app.reminders.deliver), ("Ausfälle", self.watch), ("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update), ("Selbstverwaltung", lambda: own.tick(app)),
+                  ("Lernen", lambda: app.cfg.learning.enabled and app.courses.tick()), ("Eingangsordner", self.scan_inbox), ("Dienste", self.connectors))
+
+    def each(self, *parts) -> None:
+        """Ein Teil, der klemmt, hält die anderen nicht auf. Er kommt beim nächsten Durchlauf wieder dran, und der Vorfall ist festgehalten."""
+        for name, fn in parts:
             try:
                 fn()
+            except LLMBusy:
+                pass
             except Exception as exc:
-                log.warning("%s: %s", name, exc)
-        try:
-            app.reminders.deliver()
-        except Exception as exc:
-            log.warning("Erinnerungen: %s", exc)
-        if app.cfg.learning.enabled:
-            try:
-                app.courses.tick()
-            except Exception as exc:
-                log.warning("Lernfrage: %s", exc)
-        self.scan_inbox()
-        self.connectors()
+                log.warning("%s: %s", name, exc, exc_info=exc)
 
     def after_update(self) -> None:
         from .update import finish
@@ -132,17 +128,13 @@ class Worker:
     def jobs(self) -> None:
         """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
         app = self.app
-        app.ledger.orphans(self.owner)
-        app.outbox.process()
-        app.journal.follow()
+        self.each(("Verwaiste Arbeit", lambda: app.ledger.orphans(self.owner)), ("Suchverzeichnis", app.outbox.process), ("Meldungen", app.journal.follow))
         if app.stop.active():
             return
         if not getattr(self, "_revived", False):
             self._revived = True
-            app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
-            app.outbox.revive()
-            self.migrate()
-        app.ledger.heal()
+            self.each(("Nachholen", app.ledger.revive_busy), ("Suchverzeichnis", app.outbox.revive), ("Bestand", self.migrate))  # früher als „belegt“ blockierte Aufgaben nachholen
+        self.each(("Aufträge", app.ledger.heal))
         if getattr(app, "warm_done", None) is False:
             return  # erst das Gespräch bereit machen, dann die eigenen Aufgaben
         self.save_slots()
@@ -361,47 +353,33 @@ class Worker:
 
     # ---------------- Zeitplan ----------------
     def schedule(self) -> None:
+        """Was heute ansteht. Jede Zeile für sich: Klemmt eine, stehen die anderen trotzdem an."""
+        from .reflect import due
+        app, now = self.app, datetime.now(BERLIN)
+        day, wa, kc, bk = now.date().isoformat(), app.cfg.whatsapp, app.cfg.kairos, app.cfg.backup
+
+        def plan(kind: str, priority: int, key: str):
+            return lambda: app.ledger.add(kind, {}, priority=priority, dedupe_key=key)
+        parts = [
+            (now.hour >= wa.briefing_hour, "Briefing", plan("briefing", 6, f"briefing:{day}")),
+            (wa.enabled and wa.weekly_plan and now.weekday() == 6 and now.hour >= wa.weekly_plan_hour, "Wochenplan", plan("weekly_plan", 6, f"weekly:{day}")),
+            (kc.enabled and kc.reminders and now.hour >= kc.remind_hour, "Kairos-Erinnerungen", lambda: app.kairos.remind()),
+            (True, "Lernen aus Gesprächen", lambda: (upto := due(app)) and app.ledger.add("learn", {}, priority=7, dedupe_key=f"learn:{upto}")),
+            (app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21, "Mitdenken", plan("ahead", 7, f"ahead:{day}")),
+            (now.hour >= 10, "Fristen", lambda: self.deadlines(f"fristen:{day}")),
+            (app.cfg.checks.enabled, "Prüfaufgaben", lambda: app.checks.enqueue_due()),
+            (bk.enabled and bk.repo and now.hour >= bk.schedule_hour, "Datensicherung", plan("backup", 3, f"backup:{day}")),
+            (now.day == 1 and now.hour >= 6, "Rückblick", plan("reflection", 8, f"reflection:{now:%Y-%m}"))]
+        self.each(*((name, fn) for on, name, fn in parts if on))
+
+    def deadlines(self, key: str) -> None:
         app = self.app
-        now = datetime.now(BERLIN)
-        if now.hour >= app.cfg.whatsapp.briefing_hour:
-            app.ledger.add("briefing", {}, priority=6, dedupe_key=f"briefing:{now.date().isoformat()}")
-        wa = app.cfg.whatsapp
-        if wa.enabled and wa.weekly_plan and now.weekday() == 6 and now.hour >= wa.weekly_plan_hour:
-            app.ledger.add("weekly_plan", {}, priority=6, dedupe_key=f"weekly:{now.date().isoformat()}")
-        kc = app.cfg.kairos
-        if kc.enabled and kc.reminders and now.hour >= kc.remind_hour:
-            try:
-                app.kairos.remind()
-            except Exception as exc:
-                log.warning("Kairos-Erinnerungen: %s", exc)
-        try:
-            from .reflect import due
-            upto = due(app)
-            if upto:
-                app.ledger.add("learn", {}, priority=7, dedupe_key=f"learn:{upto}")
-        except Exception as exc:
-            log.warning("Lernen aus Gesprächen: %s", exc)
-        if app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21:
-            app.ledger.add("ahead", {}, priority=7, dedupe_key=f"ahead:{now.date().isoformat()}")
-        if now.hour >= 10 and not app.db.one("SELECT 1 FROM meta WHERE key=?", (key := f"fristen:{now.date().isoformat()}",)):
-            for name, fn in (("Bewerbungen", app.applications.remind), ("Verträge", app.contracts.remind)):
-                try:
-                    fn()
-                except Exception as exc:
-                    log.warning("%s: %s", name, exc)
-            with app.db.tx() as c:  # erst danach: Endet der Prozess dazwischen, sieht er noch einmal nach
-                c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")
-                c.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, iso()))
-        if app.cfg.checks.enabled:
-            try:
-                app.checks.enqueue_due()
-            except Exception as exc:
-                log.warning("Prüfaufgaben: %s", exc)
-        bk = app.cfg.backup
-        if bk.enabled and bk.repo and now.hour >= bk.schedule_hour:
-            app.ledger.add("backup", {}, priority=3, dedupe_key=f"backup:{now.date().isoformat()}")
-        if now.day == 1 and now.hour >= 6:
-            app.ledger.add("reflection", {}, priority=8, dedupe_key=f"reflection:{now.strftime('%Y-%m')}")
+        if app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):
+            return
+        self.each(("Bewerbungen", app.applications.remind), ("Verträge", app.contracts.remind))
+        with app.db.tx() as c:  # erst danach: Endet der Prozess dazwischen, sieht er noch einmal nach
+            c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")
+            c.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, iso()))
 
     # ---------------- Inbox ----------------
     def scan_inbox(self) -> None:

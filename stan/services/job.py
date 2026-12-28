@@ -22,7 +22,7 @@ import time
 
 from ..llm.client import LLMUnavailable
 from ..ops.work import Later
-from ..util import addresses, clip
+from ..util import addresses, cell, clip
 from .round import Kind, NotYet, Round, urls_in
 
 log = logging.getLogger("stan.job")
@@ -54,12 +54,12 @@ def add_remark(app, task_id: str, text: str) -> None:
     key = f"zusatz:{task_id}"
     with app.db.tx() as c:
         row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps((json.loads(row["value"]) if row else []) + [text], ensure_ascii=False)))
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps((cell(row["value"], []) if row else []) + [text], ensure_ascii=False)))
 
 
 def _remarks(app, task_id: str) -> list[str]:
     row = app.db.one("SELECT value FROM meta WHERE key=?", (f"zusatz:{task_id}",))
-    return json.loads(row["value"]) if row else []
+    return cell(row["value"], []) if row else []
 
 
 def title(p: dict) -> str:

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from ..ops.work import duty
-from ..util import clip
+from ..util import cell, clip
 from .about import repo
 
 KEY, GIVE_UP_S = "update:läuft", 30 * 60
@@ -56,7 +56,7 @@ def news(root: Path, since: str) -> list[str]:
 
 def _state(app) -> dict | None:
     r = app.db.one("SELECT value FROM meta WHERE key=?", (KEY,))
-    return json.loads(r["value"]) if r else None
+    return cell(r["value"]) if r else None
 
 
 def _save(app, key: str, value: str | None) -> None:

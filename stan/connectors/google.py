@@ -42,7 +42,7 @@ import httpx
 
 from ..ops import undo
 from ..ops.journal import fixed, second_try
-from ..util import atomic_write_text, clip, iso, payload_hash
+from ..util import atomic_write_text, cell, clip, iso, payload_hash, read_json
 from .net import waiting
 from .web import page_links
 
@@ -256,7 +256,7 @@ class Google:
         r = self.app.db.one("SELECT kind, ext_id, data FROM ext_refs WHERE handle=?", (handle.upper(),))
         if not r or (kind and r["kind"] != kind):
             raise GoogleError(f"Unbekannte Kennung {handle}")
-        return r["ext_id"], json.loads(r["data"])
+        return r["ext_id"], cell(r["data"], {})
 
     def there(self, handle: str) -> bool:
         return bool(self.app.db.one("SELECT 1 FROM ext_refs WHERE handle=?", (handle.upper(),)))
@@ -273,7 +273,8 @@ class Google:
     def _client(self) -> dict:
         if not self.client_file.exists():
             raise GoogleNotConnected(f"{self.client_file} fehlt – OAuth-Client aus der Google Cloud Console hier ablegen")
-        data = json.loads(self.client_file.read_text(encoding="utf-8"))
+        if not (data := read_json(self.client_file, {})):
+            raise GoogleNotConnected(f"{self.client_file} ist nicht lesbar – OAuth-Client aus der Google Cloud Console dort noch einmal ablegen")
         return data.get("installed") or data.get("web") or data
 
     def _save_token(self, tok: dict) -> None:
@@ -282,7 +283,9 @@ class Google:
     def _load_token(self) -> dict:
         if not self.token_file.exists():
             raise GoogleNotConnected("Google nicht verbunden – auf dem PC `stan google login` ausführen")
-        return json.loads(self.token_file.read_text(encoding="utf-8"))
+        if not (tok := read_json(self.token_file, {})).get("refresh_token"):
+            raise GoogleNotConnected("Google-Anmeldung ist nicht mehr lesbar – auf dem PC `stan google login` ausführen")
+        return tok
 
     def login(self, open_browser: bool = True, port: int = 0) -> dict:
         """Interaktive Anmeldung (läuft lokal auf dem PC). Gibt die erteilten Scopes zurück."""
@@ -482,7 +485,7 @@ class Google:
     def _labelled(self, ids: list[str], add: list[str], remove: list[str], changes: list[list]) -> None:
         """Nach getaner Arbeit: den gemerkten Stand nachziehen und mitschreiben, was sich geändert hat."""
         for r in self.app.db.query(f"SELECT ext_id, data FROM ext_refs WHERE kind='mail' AND ext_id IN ({','.join('?' * len(ids))})", tuple(ids)):
-            if (have := json.loads(r["data"] or "{}").get("labels")) is not None:
+            if (have := cell(r["data"], {}).get("labels")) is not None:
                 self.ref("mail", r["ext_id"], {"labels": [*(x for x in have if x not in remove), *(x for x in add if x not in have)]})
         for label, on, mine in changes:
             if mine := [i for i in mine if i in ids]:
@@ -863,7 +866,7 @@ class Google:
         """Entwürfe, denen dieses Dokument als Anhang beiliegt. Der Anhang ist eine Kopie und ändert sich nicht mit."""
         def known() -> list[str]:
             return [r["handle"] for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='draft'")
-                    if document_id in (json.loads(r["data"] or "{}").get("files") or [])]
+                    if document_id in (cell(r["data"], {}).get("files") or [])]
         out = known()
         if out:
             try:
@@ -1067,7 +1070,7 @@ class Google:
         """Der Zeitraum ist vollständig gelesen: Was STAN dort noch kennt, der Kalender aber nicht mehr, wurde inzwischen gelöscht oder verschoben."""
         gone = []
         for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='event' AND instr(data, '\"weg\"')=0"):
-            at = json.loads(r["data"] or "{}").get("start")
+            at = cell(r["data"], {}).get("start")
             if at and r["handle"] not in there and start <= datetime.fromisoformat(at) < end:
                 gone.append(r["handle"])
         self._vanished(gone)

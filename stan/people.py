@@ -14,7 +14,7 @@ import json
 import re
 import time
 
-from .util import iso, phone
+from .util import cell, iso, phone
 
 BASIS = {"read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "send_file", "table_query", "describe_table", "calc", "chat_search",
          "create_file", "edit_document", "diagramm", "remember", "forget", "an_owner"}
@@ -54,7 +54,7 @@ class People:
 
     @staticmethod
     def _row(r) -> dict:
-        return {**dict(r), "phones": json.loads(r["phones"]), "darf": json.loads(r["darf"]), "aktiv": bool(r["aktiv"]), "teilt": bool(r["teilt"])}
+        return {**dict(r), "phones": cell(r["phones"], []), "darf": cell(r["darf"], []), "aktiv": bool(r["aktiv"]), "teilt": bool(r["teilt"])}
 
     def all(self, everyone: bool = False) -> list[dict]:
         self._adopt()
@@ -148,7 +148,7 @@ class People:
 
     def _read(self, key: str):
         r = self.app.db.one("SELECT value FROM meta WHERE key=?", (key,))
-        return json.loads(r["value"]) if r else None
+        return cell(r["value"]) if r else None
 
     def work_for(self, conv_id: str, pid: str | None, order: str = "") -> None:
         self._meta(f"fuer:{conv_id}", {"pid": pid, "ts": time.time(), "auftrag": order} if pid else None)

@@ -9,7 +9,7 @@ from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
-from ..util import changing, clip, dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
+from ..util import changing, clip, dump_yaml, first, iso, read_text, read_yaml, sha256_bytes, split_frontmatter
 from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
 
 SOURCE_REF = {"type": "object", "properties": {"source_type": {"enum": ["document", "knowledge", "event", "decision"]},
@@ -50,7 +50,7 @@ def _event_append(app, args, scope):
                    connections=args.get("connections"), source_refs=args.get("source_refs"))
     year = int(args["date"][:4])
     path = app.memory.events_file(scope, year)
-    old = (read_yaml(path, {}) or {}).get("events") or []
+    old = app.memory.events_in(path)
     new = old + [ev]
     app.memory.check_append_only(old, new)
     h = _write(app, path, app.memory.serialize_events(new))
@@ -63,7 +63,7 @@ def _event_amend(app, args, scope):
     if not found:
         raise OperationError("Event nicht gefunden")
     path, ev = found
-    events = (read_yaml(path, {}) or {}).get("events") or []
+    events = app.memory.events_in(path)
     new_events = []
     for e in events:
         if e["event_id"] == args["event_id"]:
@@ -120,7 +120,7 @@ def _record_remove(app, args, scope):
     """Falsch Festgehaltenes wieder streichen. Der bisherige Stand bleibt im Archiv daneben."""
     if found := app.memory.find_event(scope, args["id"]):
         path = found[0]
-        rest = [e for e in read_yaml(path)["events"] if e["event_id"] != args["id"]]
+        rest = [e for e in app.memory.events_in(path) if e["event_id"] != args["id"]]
         old = _archive(app, path)
         _write(app, path, app.memory.serialize_events(rest))
     else:
@@ -151,7 +151,7 @@ def _set_dotted(d: dict, dotted: str, value):
 def _identity_set(app, args, scope):
     """identity.yaml ändern – nur mit ausdrücklicher Owner-Bestätigung."""
     p = app.layout.identity
-    doc = read_yaml(p, {}) or {}
+    doc = app.memory.identity()
     _set_dotted(doc, args["key"], args["value"])
     if doc.get("status") not in ("confirmed", "partial"):  # sonst stünde es nirgends, wo er es sieht
         doc["status"] = "partial"
@@ -170,7 +170,7 @@ def _identity_describe(app, args, scope):
 def _ontology_add(app, args, scope):
     """Bestätigten Begriff in die Ontologie aufnehmen (neue ontology_revision)."""
     p = app.layout.ontology
-    doc = read_yaml(p, {}) or {}
+    doc = app.memory.ontology()
     doms = doc.setdefault("core_domains", {})
     items = doms.setdefault(args["domain"], [])
     if args["term"] not in items:
@@ -185,17 +185,21 @@ def _proposals_path(app):
     return app.layout.root / "staging" / "ontology_proposals.yaml"
 
 
+def _proposed(path) -> dict:
+    return {"proposals": [], **read_yaml(path, {}, {"proposals": [{"domain": "", "term": ""}]})}
+
+
 def _drop_proposal(app, domain, term):
     p = _proposals_path(app)
-    data = read_yaml(p, {"proposals": []})
-    data["proposals"] = [x for x in data.get("proposals", []) if not (x["domain"] == domain and x["term"] == term)]
+    data = _proposed(p)
+    data["proposals"] = [x for x in data["proposals"] if not (x["domain"] == domain and x["term"] == term)]
     _write(app, p, dump_yaml(data))
 
 
 def _ontology_propose(app, args, scope):
     """Unbekannten Begriff als proposed in Staging vormerken (keine Ontologieänderung)."""
     p = _proposals_path(app)
-    data = read_yaml(p, {"proposals": []}) or {"proposals": []}
+    data = _proposed(p)
     if not any(x["domain"] == args["domain"] and x["term"] == args["term"] for x in data["proposals"]):
         data["proposals"].append({"domain": args["domain"], "term": args["term"], "reason": args.get("reason", ""),
                                   "proposed_at": iso(), "status": "proposed"})
@@ -207,7 +211,7 @@ def _ontology_propose(app, args, scope):
 def _active_add(app, args, scope):
     """Eintrag in active_context.md unter einer Sektion anhängen (keine Ziel-/Strategieänderung)."""
     p = app.layout.active_context
-    text = p.read_text(encoding="utf-8") if p.exists() else "# Aktiver Kontext\n"
+    text = read_text(p, "# Aktiver Kontext\n")
     header = f"## {args['section']}"
     line = f"- {args['text'].strip()}" + (f" (bis {args['due']})" if args.get("due") else "")
     if header in text:
@@ -224,7 +228,7 @@ def _active_add(app, args, scope):
 def _active_change(app, args, scope):
     """Einen Eintrag im aktiven Kontext erledigen/entfernen oder ändern (Suche über einen eindeutigen Textteil)."""
     p = app.layout.active_context
-    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+    lines = read_text(p).splitlines() if p.exists() else []
     want = args["match"].strip().lower()
     hits = [i for i, l in enumerate(lines) if l.startswith("- ") and want in l.lower()]
     exact = [i for i in hits if lines[i][2:].strip().lower() == want]
@@ -305,7 +309,7 @@ def _active_describe(app, args, scope):
 def _project_note(app, args, scope):
     """Datierte Statusnotiz an ein Projekt anhängen."""
     p = app.memory.project_path(args["project_id"])
-    text = p.read_text(encoding="utf-8") if p.exists() else f"# {args['project_id']}\n"
+    text = read_text(p, f"# {args['project_id']}\n")
     if "## Log" not in text:
         text = text.rstrip("\n") + "\n\n## Log\n"
     text = text.rstrip("\n") + f"\n- {iso()[:10]}: {args['text'].strip()}\n"
@@ -317,8 +321,8 @@ def _project_write(app, args, scope):
     """Projektdatei ersetzen (Owner-Bestätigung)."""
     p = app.memory.project_path(args["project_id"])
     if args.get("zurueck"):  # letzte archivierte Fassung; die jetzige geht dafür ins Archiv, also ist auch das umkehrbar
-        now = p.read_text(encoding="utf-8").strip() if p.exists() else ""
-        kept = [x.read_text(encoding="utf-8") for x in sorted((p.parent / "archiv").glob(f"*-{p.name}"), reverse=True)]
+        now = read_text(p).strip() if p.exists() else ""
+        kept = [read_text(x) for x in sorted((p.parent / "archiv").glob(f"*-{p.name}"), reverse=True)]
         args = {**args, "content": next((x for x in kept if x.strip() != now), "")}
         if not args["content"]:
             raise OperationError("Davon gibt es keine frühere Fassung")
@@ -328,7 +332,7 @@ def _project_write(app, args, scope):
         old = _archive(app, p)
         _remove(p)
         return OpResult({"ok": True, "archiviert": args["project_id"]}, target_ref=str(_rel(app, old)))
-    if p.exists() and p.read_text(encoding="utf-8").strip() not in ("", args["content"].strip()):  # die alte Fassung bleibt im Archiv
+    if p.exists() and read_text(p).strip() not in ("", args["content"].strip()):  # die alte Fassung bleibt im Archiv
         _archive(app, p)
     h = _write(app, p, args["content"])
     return OpResult({"ok": True}, target_ref=str(_rel(app, p)), after_hash=h)
@@ -336,7 +340,7 @@ def _project_write(app, args, scope):
 
 def _archive(app, p):
     old = p.parent / "archiv" / f"{iso()[:19].replace(':', '')}-{p.name}"
-    _write(app, old, p.read_text(encoding="utf-8"))
+    _write(app, old, read_text(p))
     return old
 
 
@@ -347,7 +351,7 @@ def _project_target(app, args, scope):
 
 def _project_describe(app, args, scope):
     p = app.memory.project_path(args["project_id"])
-    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    old = read_text(p, "")
     if args.get("zurueck"):
         return f"Projekt {args['project_id']}: frühere Fassung zurückholen", clip(old, 600)
     return f"Projekt {args['project_id']} ersetzen", _diff(old, args["content"], p.name)
@@ -385,7 +389,7 @@ def _knowledge_publish(app, args, scope):
         meta["revision"] = int(old_meta.get("revision", 1)) + 1
         meta.setdefault("supersedes_revision", old_meta.get("revision", 1))
         rev_dir = p.parent / ".revisions" / kid
-        _write(app, rev_dir / f"{old_meta.get('revision', 1)}.md", p.read_text(encoding="utf-8"))
+        _write(app, rev_dir / f"{old_meta.get('revision', 1)}.md", read_text(p))
     else:
         meta["revision"] = 1
     meta["scope"] = scope
@@ -404,7 +408,7 @@ def _knowledge_status(app, args, scope):
     p = app.memory.knowledge_path(scope, args["knowledge_id"])
     if not p.exists():
         raise OperationError("Knowledge nicht gefunden")
-    meta, body = split_frontmatter(p.read_text(encoding="utf-8"))
+    meta, body = split_frontmatter(read_text(p))
     meta["claims_status"] = args["claims_status"]
     from ..util import join_frontmatter
     h = _write(app, p, join_frontmatter(meta, body))
@@ -429,7 +433,7 @@ def register(ex) -> None:
                        "lessons": {"type": "string"}, "connections": {"type": "array", "items": {"type": "string"}},
                        "source_refs": {"type": "array", "items": SOURCE_REF}}},
         _event_append, roles=allr, side_effects=["events/<year>.yaml append"],
-        applied=lambda app, a, s, since: next(({"event_id": x["event_id"]} for x in (read_yaml(app.memory.events_file(s, int(a["date"][:4])), {}) or {}).get("events") or []
+        applied=lambda app, a, s, since: next(({"event_id": x["event_id"]} for x in app.memory.events_in(app.memory.events_file(s, int(a["date"][:4])))
                                                if x["description"] == a["description"] and str(x["date"]) == a["date"] and x["type"] == a["type"]), None)))
     ex.register(Operation("event.amend", {
         "type": "object", "required": ["event_id", "changes"], "additionalProperties": False,

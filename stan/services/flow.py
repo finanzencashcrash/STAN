@@ -19,7 +19,7 @@ from ..agent.numbers import unsupported
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..util import BERLIN, clip, new_id, printable
 from .quality import changed as _changed
-from .skills import SLOT_RE, SkillError
+from .skills import SLOT_RE, SkillError, read_skill
 
 log = logging.getLogger("stan.skills")
 
@@ -246,7 +246,7 @@ class Flow:
         args = {}
         if schema["properties"] and step.get("instruction"):  # ohne Anweisung ist alles fest
             messages, _ = self._ask(i, step, TOOL_STEP.format(tool=name) + more)
-            args = self.app.llm.json(messages, schema, max_tokens=max(700, self.cfg.step_tokens // 2), priority="background", wait_s=WAIT_S)
+            args = self.app.llm.json(messages, schema, max_tokens=max(700, self.cfg.step_tokens // 2), checked="_corrected", priority="background", wait_s=WAIT_S)
             self._said(messages, json.dumps(args, ensure_ascii=False))
         for exc in jsonschema.Draft202012Validator(schema).iter_errors(args):
             if why := not_there(exc):  # nichts anlegen oder ändern, das es so nicht gibt
@@ -297,7 +297,7 @@ class Flow:
         messages, may_miss = self._ask(i, step)
         seen = _seen(messages)
         room = max(self.cfg.step_tokens, min(2 * self.cfg.step_tokens, self.app.cfg.llm.context_tokens - 200 - len(seen) // 3))
-        got = self.app.llm.text_in(messages, RESULT_SCHEMA, max_tokens=room, priority="background", wait_s=WAIT_S)
+        got = self.app.llm.text_in(messages, RESULT_SCHEMA, max_tokens=room, checked="check gleich danach, mit den Unterlagen", priority="background", wait_s=WAIT_S)
         out = self._apart(got.text)
         if got.finish_reason == "length":  # lieber anhalten als ein halbes Anschreiben weiterreichen
             raise SkillError(f"der Text wurde nach {len(out)} Zeichen nicht fertig. Den Schritt in zwei teilen oder kürzer verlangen")
@@ -374,7 +374,7 @@ class Flow:
             self._keep(o)
 
     def _json(self, messages: list[dict], schema: dict) -> dict:
-        return self.app.llm.json(messages, schema, max_tokens=2 * self.cfg.step_tokens, priority="background", wait_s=WAIT_S)
+        return self.app.llm.json(messages, schema, max_tokens=2 * self.cfg.step_tokens, checked="proofread am fertigen Text" if schema is CHANGES_SCHEMA else "", priority="background", wait_s=WAIT_S)
 
     def _read_out(self, i: int, step: dict) -> str:
         """Mehrere Angaben in einem Zug, jede unter ihrem Namen."""
@@ -462,8 +462,8 @@ def _as_started(app, sk: dict, state: dict) -> dict:
     if did == [s["title"] for s in sk["steps"][:len(did)]]:
         return sk
     for _, path in sorted(app.skills.versions(sk["name"]).items(), reverse=True):
-        old = json.loads(path.read_text(encoding="utf-8"))
-        if not old.get("kind") and did == [s["title"] for s in old["steps"][:len(did)]]:
+        old = read_skill(path)
+        if old and not old.get("kind") and did == [s["title"] for s in old["steps"][:len(did)]]:
             return old
     raise SkillError(f"{sk['name']} wurde geändert, während er lief, und die begonnene Fassung gibt es nicht mehr. Bitte noch einmal starten")
 

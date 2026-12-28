@@ -6,11 +6,10 @@ Mails mit Antwortbedarf, offene Freigaben. Fällt eine Quelle aus, bleibt der Re
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timedelta
 
-from ..util import BERLIN, first
+from ..util import BERLIN, cell, first
 
 log = logging.getLogger("stan.weekly")
 
@@ -45,7 +44,7 @@ def week_sections(app, days: int = 7) -> list[tuple[str, list[str]]]:
         rows = app.db.query("SELECT handle, data FROM ext_refs WHERE kind='mail' ORDER BY created_at DESC LIMIT 200")
         need = []
         for r in rows:
-            d = json.loads(r["data"])
+            d = cell(r["data"], {})
             if d.get("antwort_noetig") and app.google.waiting_for_reply(r["handle"]):
                 need.append(f"{r['handle']} {d.get('from', '')[:40]}: {d.get('subject', '')[:70]}")
         out.append(("Mails mit Antwortbedarf", need))

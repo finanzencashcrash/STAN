@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from ..connectors.google import GoogleError
 from ..llm.client import LLMError
 from ..ops.work import duty
-from ..util import BERLIN, clip, iso, parse_iso, utcnow
+from ..util import BERLIN, cell, clip, iso, parse_iso, utcnow
 
 log = logging.getLogger("stan.mail")
 AHEAD_H = 24  # so weit im Voraus kennt er die Termine auch ohne Google
@@ -191,7 +191,7 @@ def calendar_reminders(app) -> int:
         if not exc.away:
             raise
         row, away = app.db.one("SELECT value FROM meta WHERE key='kalender:voraus'"), exc
-        ahead = [e for e in json.loads(row["value"]) if datetime.fromisoformat(e["start"]) > now] if row else []
+        ahead = [e for e in cell(row["value"], []) if datetime.fromisoformat(e["start"]) > now] if row else []
     sent = 0
     for e in ahead:
         if datetime.fromisoformat(e["start"]) > now + timedelta(minutes=mins):

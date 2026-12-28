@@ -25,7 +25,7 @@ import jsonschema
 from ..schemas import fits
 from ..ops import undo
 from ..ops.trust import DIRECT, OWN, below
-from ..util import atomic_write_text, changing, iso
+from ..util import atomic_write_text, cell, changing, damaged, iso, read_json, shaped
 
 log = logging.getLogger("stan.skills")
 
@@ -58,6 +58,22 @@ MAX_STEPS = 20
 
 class SkillError(Exception):
     pass
+
+
+FORM = {"name": "", "title": "", "goal": "", "input": "", "text": "", "trigger": [""], "documents": [""],
+        "steps": [{"title": "", "instruction?": "", "tool?": "", "uses?": [""], "fields?": {}, "revise?": "", "text?": "", "bind?": {}}]}
+
+
+def read_skill(path) -> dict | None:
+    """Ein Ablauf aus seiner Datei, nur ganz oder gar nicht: Ohne einen seiner Schritte täte er etwas anderes."""
+    for again in (False, True):
+        sk, bad = shaped(read_json(path, {}), FORM)
+        bad += [f"{k} fehlt" for k in ("name", "title", "goal", "steps") if sk.get(k) is None] if sk else []
+        if not sk or not bad:
+            return sk or None
+        if again or not damaged(path, "; ".join(bad[:3])):
+            return None
+    return None
 
 
 def step_schema(doc_ids: list[str] | None = None) -> dict:
@@ -201,10 +217,8 @@ class SkillStore:
             return []
         out = []
         for p in sorted(self.dir.glob("*.json")):
-            try:
-                out.append(json.loads(p.read_text(encoding="utf-8")))
-            except (OSError, ValueError) as exc:
-                log.warning("Skill %s unlesbar: %s", p.name, exc)
+            if sk := self._read(p.stem):
+                out.append(sk)
         return out
 
     def names(self) -> list[str]:
@@ -214,20 +228,17 @@ class SkillStore:
         p = self._path(name)
         if not p.exists():
             return None
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:  # beschädigte Datei: die letzte lesbare Fassung
-            log.warning("Skill %s unlesbar: %s", name, exc)
-            for _, was in sorted(self.versions(name).items(), reverse=True):
-                try:
-                    return json.loads(was.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-            raise SkillError(f"{name} ist beschädigt und eine frühere Fassung gibt es nicht") from exc
+        if sk := self._read(name):
+            return sk
+        raise SkillError(f"{name} ist beschädigt und eine frühere Fassung gibt es nicht")
+
+    def _read(self, name: str) -> dict | None:
+        """Der Ablauf, bei einer beschädigten Datei die letzte lesbare Fassung."""
+        return next((sk for p in (self._path(name), *(was for _, was in sorted(self.versions(name).items(), reverse=True))) if (sk := read_skill(p))), None)
 
     def _fate(self, name: str) -> dict:
         r = self.app.db.one("SELECT value FROM meta WHERE key=?", (f"ablauf:{name}",))
-        return json.loads(r["value"]) if r else {}
+        return cell(r["value"], {}) if r else {}
 
     def fared(self, name: str, **what) -> None:
         """Merken, welche Fassung zuletzt ganz durchgelaufen ist (gut) und welche hängen blieb (kaputt)."""
@@ -240,11 +251,8 @@ class SkillStore:
         now, n = self.get(name), self._fate(name).get("gut")
         if not now or not n or n == now.get("version") or n not in (was := self.versions(name)):
             return None
-        try:
-            sk = json.loads(was[n].read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        return None if sk.get("kind") else sk
+        sk = read_skill(was[n])
+        return sk if sk and not sk.get("kind") else None
 
     def usable(self, name: str) -> dict | None:
         """Womit gearbeitet wird: die heutige Fassung, es sei denn, sie blieb schon hängen und eine frühere lief durch."""
@@ -341,7 +349,7 @@ class SkillStore:
             raise SkillError(f"Fassung {n} von {name} gibt es nicht. Vorhanden: {', '.join(map(str, was)) or 'keine frühere'}")
         if not n and not now:
             raise SkillError(f"Skill {name} gibt es nicht" + (f". Gelöscht, frühere Fassungen: {', '.join(map(str, was))} (zurückholen mit version)" if was else ""))
-        return json.loads(was[n].read_text(encoding="utf-8")) if n else dict(now)
+        return (read_skill(was[n]) or {}) if n else dict(now)
 
     @staticmethod
     def _rewrite(sk: dict, a: dict) -> None:

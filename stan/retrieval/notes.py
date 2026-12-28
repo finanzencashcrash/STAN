@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.utils import getaddresses
 
-from ..util import BERLIN, clip, fold, read_yaml, sha256_bytes, utcnow
+from ..util import BERLIN, cell, clip, fold, sha256_bytes, utcnow
 
 log = logging.getLogger("stan.search")
 SCHEMA = """
@@ -104,12 +104,12 @@ def _projects(app, scope):
 
 
 def _contacts(app, scope):
-    for p in sorted(app.layout.contacts.glob("*.yaml")):
-        d = {k: v for k, v in (read_yaml(p, {}) or {}).items() if v and k not in ("updated_at", "contact_id")}
-        name = str(d.get("name") or p.stem.replace("_", " "))
+    for ref, d in app.memory.contacts().items():
+        d = {k: v for k, v in d.items() if v and k not in ("updated_at", "contact_id")}
+        name = str(d.get("name") or ref.replace("_", " "))
         mails = re.findall(r"[^\s,;<>\"']+@[^\s,;<>\"']+", json.dumps(d, ensure_ascii=False))
         firm = [str(d[k]) for k in ("firma", "company", "organisation") if d.get(k)]
-        yield Note(p.stem, "Kontakt", name, "Kontakt: " + ", ".join(f"{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}" for k, v in d.items()), (*_person(name), *mails, *firm, *map(_firm, firm)))
+        yield Note(ref, "Kontakt", name, "Kontakt: " + ", ".join(f"{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}" for k, v in d.items()), (*_person(name), *mails, *firm, *map(_firm, firm)))
 
 
 def _events(app, scope):
@@ -153,7 +153,7 @@ def _draft(handle: str, d: dict) -> Note:
 def _refs(app, scope):
     """Mails, Entwürfe und Termine, die STAN schon gesehen hat."""
     for r in app.db.query("SELECT handle, kind, data FROM ext_refs WHERE kind IN ('mail', 'draft') ORDER BY created_at DESC LIMIT ?", (KEEP,)):
-        d = json.loads(r["data"] or "{}")
+        d = cell(r["data"], {})
         if not d.get("weg") and (note := _mail(r["handle"], d) if r["kind"] == "mail" else _draft(r["handle"], d)):
             yield note
 
@@ -161,7 +161,7 @@ def _refs(app, scope):
 def _calendar(app, scope):
     now, by_title = utcnow(), defaultdict(list)
     for r in app.db.query("SELECT handle, data FROM ext_refs WHERE kind='event'"):
-        d = json.loads(r["data"] or "{}")
+        d = cell(r["data"], {})
         if d.get("weg") or not d.get("start"):
             continue
         away = (datetime.fromisoformat(d["start"]).astimezone(BERLIN) - now).total_seconds()

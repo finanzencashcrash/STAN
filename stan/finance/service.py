@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from ..util import BERLIN
+from ..util import BERLIN, atomic_write_bytes
 from . import engine as E
 from . import intake as I
 from . import parse
@@ -77,8 +77,7 @@ class FinanceService:
         out = []
         for name, data, _ in files or []:
             p = d / name
-            p.write_bytes(data)
-            os.chmod(p, 0o600)
+            atomic_write_bytes(p, data, mode=0o600)
             out.append(str(p))
         return out
 

@@ -16,7 +16,7 @@ import time
 from datetime import date, datetime
 
 from ..ops.work import duty
-from ..util import BERLIN, clip, iso
+from ..util import BERLIN, cell, clip, iso
 from . import syllabus
 
 LATER = "9999-12-31"  # Karten einer Einheit, die noch nicht dran war
@@ -113,12 +113,12 @@ class Courses:
                 c.execute("UPDATE course_units SET status='offen', opened=NULL WHERE status IN ('bereit', 'dran')")
                 c.execute("DELETE FROM course_units WHERE course_id IN (SELECT id FROM courses WHERE document_id IS NOT NULL)")
                 if row := c.execute("SELECT value FROM meta WHERE key='lernen:takt'").fetchone():  # Fragen waren die Voreinstellung, nicht sein Wunsch
-                    c.execute("UPDATE meta SET value=? WHERE key='lernen:takt'", (json.dumps({k: v for k, v in json.loads(row["value"]).items() if k != "art"}),))
+                    c.execute("UPDATE meta SET value=? WHERE key='lernen:takt'", (json.dumps({k: v for k, v in cell(row["value"], {}).items() if k != "art"}),))
 
     # ---------------- Einstellungen ----------------
     def rhythm(self) -> dict:
         r = self.db.one("SELECT value FROM meta WHERE key='lernen:takt'")
-        return RHYTHM | (json.loads(r["value"]) if r else {})
+        return RHYTHM | (cell(r["value"], {}) if r else {})
 
     def set_rhythm(self, **new) -> dict:
         r = self.rhythm() | {k: v for k, v in new.items() if v is not None}
@@ -132,7 +132,7 @@ class Courses:
     # ---------------- Kurse ----------------
     def list(self, scope: str = "owner", status: str | None = None) -> list[dict]:
         rows = self.db.query("SELECT * FROM courses WHERE scope=? ORDER BY id", (scope,))
-        return [dict(r) | {"kurs": f"KU{r['id']}", "focus": json.loads(r["focus"])} for r in rows if status in (None, r["status"])]
+        return [dict(r) | {"kurs": f"KU{r['id']}", "focus": cell(r["focus"], [])} for r in rows if status in (None, r["status"])]
 
     def get(self, ref: str | int, scope: str = "owner") -> dict | None:
         n = int(str(ref).upper().removeprefix("KU"))
@@ -256,7 +256,7 @@ class Courses:
         if src:
             ask += "\n\n<quelle>\n" + "\n\n".join(f"[{s['locator']}]\n{s['text']}" for s in src) + "\n</quelle>"
         d = self.app.quality.json([{"role": "system", "content": SYSTEM.format(owner=self.app.cfg.owner_name, n=n, source=FROM_BOOK if src else FROM_HEAD)}, {"role": "user", "content": ask}],
-                                  schema, max_tokens=5500, priority="background", wait_s=900)
+                                  schema, own_numbers=True, max_tokens=5500, priority="background", wait_s=900)
         cards = d["karten"]
         if src:  # Zahlen, die nicht im Buch stehen, sind erfunden. Nur das Beispiel darf eigene haben
             known = _numbers("\n".join(s["text"] for s in src))

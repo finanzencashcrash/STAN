@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..sqlite import Connection
-from ..util import fold, inside_query, iso, split_frontmatter, stem, substring_index
+from ..util import fold, inside_query, iso, read_text, split_frontmatter, stem, substring_index
 from . import notes
 
 SCHEMA = """
@@ -300,7 +300,7 @@ class SearchService:
         kd = self.app.layout.knowledge_dir(self.scope)
         if kd.exists():
             for p in kd.glob("*.md"):
-                meta, _ = split_frontmatter(p.read_text(encoding="utf-8"))
+                meta, _ = split_frontmatter(read_text(p))
                 if meta.get("knowledge_id"):
                     self.index_knowledge(meta["knowledge_id"])
                     n_know += 1

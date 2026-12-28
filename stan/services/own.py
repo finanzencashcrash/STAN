@@ -21,7 +21,7 @@ from pathlib import Path
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, ORDERED, OWN, below
 from ..ops.work import duty
-from ..util import BERLIN, clip, parse_iso
+from ..util import BERLIN, cell, clip, parse_iso
 
 log = logging.getLogger("stan.own")
 
@@ -31,7 +31,7 @@ RESTART, TEMPO, GIVE_UP_S = "neustart:läuft", "tempo:läuft", 90 * 60
 
 def _get(app, key: str) -> dict | None:
     r = app.db.one("SELECT value FROM meta WHERE key=?", (key,))
-    return json.loads(r["value"]) if r else None
+    return cell(r["value"]) if r else None
 
 
 def _put(app, key: str, value: dict | None) -> None:

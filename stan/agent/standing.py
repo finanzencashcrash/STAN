@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from ..services.own import approvals
-from ..util import BERLIN, approx_tokens, compact_ids, utcnow
+from ..util import BERLIN, approx_tokens, compact_ids, spared, utcnow
 
 HEAD = "<stand>\n{}\n</stand>"
 UPDATE = "<stand neu>\n{}\n</stand neu>"
@@ -74,24 +74,22 @@ def _document(app, scope: str, m: dict, room: int) -> str:
     return "\n".join(lines)
 
 
-def parts(app, conv, working_set: list[str], budget_tokens: int) -> dict[str, Part]:
-    """Der heutige Stand, nach Themen."""
-    out: dict[str, Part] = {}
-    out["merkliste"] = _facts(app, conv.scope)
-    if conv.summary:
-        out["frueher"] = Part("Frühere Unterhaltung (Stichpunkte)", [conv.summary])
-    out["datum"] = _dates()
-    if conv.role == "owner":
-        out["vermerkt"] = _open_items(app)
-        out["freigaben"] = _approvals(app)
-    docs = [m for m in app.documents.look(conv.scope).active if not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
+def _documents(app, scope: str) -> Part:
+    docs = [m for m in app.documents.look(scope).active if not app.documents.is_log(m)]  # Protokolle alter Läufe nur auf Nachfrage
     lines = [f"- [{m['document_id']}] {m.get('title')} ({m.get('filename', '').rsplit('.', 1)[-1]})" for m in docs]
-    out["dokumente"] = Part("Dokumente" + (f", die neuesten {OLDER_DOCS} von {len(lines)}, alle: list_documents" if len(lines) > OLDER_DOCS else ""), lines[-OLDER_DOCS:], set(lines))
+    return Part("Dokumente" + (f", die neuesten {OLDER_DOCS} von {len(lines)}, alle: list_documents" if len(lines) > OLDER_DOCS else ""), lines[-OLDER_DOCS:], set(lines))
+
+
+def parts(app, conv, working_set: list[str], budget_tokens: int) -> dict[str, Part]:
+    """Der heutige Stand, nach Themen. Lässt sich eines gerade nicht lesen, fehlt nur dieses: Geantwortet wird immer."""
+    owner = conv.role == "owner"
+    out = {k: p for k, on, fn in (
+        ("merkliste", True, lambda: _facts(app, conv.scope)), ("frueher", conv.summary, lambda: Part("Frühere Unterhaltung (Stichpunkte)", [conv.summary])), ("datum", True, _dates),
+        ("vermerkt", owner, lambda: _open_items(app)), ("freigaben", owner, lambda: _approvals(app)), ("dokumente", True, lambda: _documents(app, conv.scope))) if on and (p := spared(f"Stand: {k}", fn))}
     used, in_use = 0, []
     for did in working_set:
-        if not (m := app.documents.manifest(conv.scope, did)):
+        if not (m := app.documents.manifest(conv.scope, did)) or not (text := spared(f"Stand: {did}", lambda: _document(app, conv.scope, m, budget_tokens - used))):
             continue
-        text = _document(app, conv.scope, m, budget_tokens - used)
         used += approx_tokens(text)
         in_use.append(did)
         out[f"dok:{did}"] = Part(f"Einzelheiten zu {did}", [text])

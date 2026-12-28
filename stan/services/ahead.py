@@ -12,7 +12,7 @@ import logging
 import re
 import time
 
-from ..util import clip
+from ..util import cell, clip
 
 log = logging.getLogger("stan.ahead")
 TOOLS = ["mail_search", "mail_read", "calendar_list", "search", "read_document", "chat_search", "list_reminders", "weather"]
@@ -122,7 +122,7 @@ def think(app, heartbeat=None) -> str | None:
     talk = "\n".join(f"{who}: {text}" for who, text in lines)
     base = overview(app)
     row = app.db.one("SELECT value FROM meta WHERE key='ahead_last'")
-    last = json.loads(row["value"]) if row else {}
+    last = cell(row["value"], {}) if row else {}
     res = look(app, {"title": "Mitdenken", "instruction": TASK, "last_ts": last.get("ts"), "last_result": last.get("text")}, TOOLS,
                heartbeat=heartbeat, guide=f"{base}\n\n<gespraech>\n{talk}\n</gespraech>",
                evidence="\n".join([base, *(text for who, text in lines if who == "Owner")]))

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ..sqlite import Connection
+from ..util import cell
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS eingang (
@@ -63,7 +64,7 @@ class Post:
 
     def left(self) -> list[dict]:
         """Was beim letzten Mal nicht mehr beantwortet wurde, älteste zuerst."""
-        return [{**dict(r), "daten": json.loads(r["daten"]),
+        return [{**dict(r), "daten": cell(r["daten"], {}),
                  "anhang": [(a["name"], a["inhalt"]) for a in self._do("SELECT * FROM anhang WHERE eingang=? ORDER BY nr", (r["id"],))]}
                 for r in self._do("SELECT * FROM eingang ORDER BY id")]
 

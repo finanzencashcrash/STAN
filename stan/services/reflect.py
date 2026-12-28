@@ -13,7 +13,7 @@ import json
 import logging
 from datetime import timedelta
 
-from ..util import iso, utcnow
+from ..util import cell, iso, utcnow
 
 log = logging.getLogger("stan.reflect")
 QUIET_MIN, BATCH, FIRST_DAYS = 10, 60, 30
@@ -153,13 +153,13 @@ def learn(app) -> list[dict]:
             out.append(new)
     _mark(app, "learned_upto", str(rows[-1]["id"]))
     if out:
-        _mark(app, "learned_news", json.dumps(json.loads(_mark(app, "learned_news") or "[]") + out, ensure_ascii=False))
+        _mark(app, "learned_news", json.dumps(cell(_mark(app, "learned_news"), []) + out, ensure_ascii=False))
     return out
 
 
 def news(app) -> str:
     """Einmalige Zeile unter der nächsten Antwort: was STAN sich gemerkt hat – damit nichts heimlich passiert."""
-    items = json.loads(_mark(app, "learned_news") or "[]")
+    items = cell(_mark(app, "learned_news"), [])
     if not items:
         return ""
     _mark(app, "learned_news", "[]")

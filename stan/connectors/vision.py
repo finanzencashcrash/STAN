@@ -42,12 +42,27 @@ class Vision:
 
     def describe(self, data: bytes, mime: str = "image/jpeg", question: str | None = None) -> str:
         q = (question or "").strip() or "Was ist auf dem Bild? Gib sichtbare Texte und Zahlen wörtlich wieder."
-        return self._ask(SYSTEM, data, mime, q[:1000])
+        return self._sound(SYSTEM, data, mime, q[:1000])
+
+    def _sound(self, system: str, data: bytes, mime: str, q: str, extra: dict | None = None) -> str:
+        """Auch das Bildmodell gibt nichts Ungeprüftes heraus. Was auf dem Bild steht, darf falsch sein (ein Brief mit falschem Wochentag); geprüft wird, ob es eine Beschreibung ist."""
+        from ..services.quality import hard
+        ask = q
+        for left in (2, 1, 0):
+            text = self._ask(system, data, mime, ask, extra)
+            if not (bad := self.app.quality.form(text, q)):
+                return text
+            if not left:
+                break
+            ask = f"{q}\n\n[Dein letzter Versuch: {'; '.join(bad)[:600]}. Steht es genau so auf dem Bild, schreib es noch einmal so und nenne es ein Zitat. Sonst berichtige es.]"
+        if left := hard(text):
+            raise VisionError(f"Bildbeschreibung unbrauchbar: {left[0][:200]}")
+        return text
 
     def sort(self, data: bytes, mime: str, day: str, folders: list[str]) -> dict:
         """Kurz sagen, was drauf ist, und einen Ordner wählen. Ohne lesbare Antwort bleibt die Beschreibung, nur ohne Ordner."""
         q = f"{day}\nExisting folders: {json.dumps(folders, ensure_ascii=False)}"
-        raw = self._ask(SORT, data, mime, q, {"response_format": {"type": "json_schema", "json_schema": {"name": "bild", "strict": True, "schema": SORT_SCHEMA}},
+        raw = self._sound(SORT, data, mime, q, {"response_format": {"type": "json_schema", "json_schema": {"name": "bild", "strict": True, "schema": SORT_SCHEMA}},
                                               "max_tokens": max(1000, self.cfg.max_tokens)})
         try:
             d = json.loads(raw)

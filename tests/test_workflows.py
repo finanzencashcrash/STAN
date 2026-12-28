@@ -1537,4 +1537,7 @@ def test_a_damaged_workflow_file_falls_back_to_the_last_readable_version(e):
     e.app.skills.save(_wf(WRITE, FILE))
     e.app.skills.save(_wf({**WRITE, "title": "Neu"}, FILE))
     e.app.skills._path("brief-ablauf").write_text('{"name": "brief-abl')
-    assert e.app.skills.get("brief-ablauf")["version"] == 1
+    assert e.app.skills.get("brief-ablauf")["version"] == 2  # die Sicherheitskopie der heutigen Fassung
+    e.app.keep.close()
+    e.app.skills._path("brief-ablauf").write_text('{"name": "brief-abl')
+    assert e.app.skills.get("brief-ablauf")["version"] == 1  # ohne sie die davor

@@ -373,9 +373,139 @@ class Note(Way):
         loc = self.app.documents.segments("owner", d)[0]["locator"]
         self.out.append(self.app.courses.explain({"course_id": None, "scope": "owner", "document_id": d, "locator": loc, "question": "Wann?", "answer": "Am 5."}, "Wie genau?"))
 
+SHORT = ("termin", "schluss")
+FACT = "Zur Übergabe am 5. Januar 2027 um 10 Uhr mit Frau Petersen den Ausweis und den Vertrag mitnehmen"
+
+
+class Check(Way):
+    """Wiederkehrende Prüfaufgabe: Was sie meldet, geht ungefragt an den Owner."""
+    def act(self, props, schema, messages, body):
+        can = actions(schema)
+        if "report" in can:
+            return {"action": "report", "relevant": True, "text": self.t(*PROSE, messages=messages)}
+
+    def go(self):
+        c = self.app.checks.create({"title": "Umzug", "instruction": ORDER, "kind": "once", "date": "2027-06-01", "time": "18:00"}, self.e.conv().conv_id)
+        self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True})
+        self.work("check_run")
+
+
+class Ahead(Way):
+    """Mitdenken: der Hinweis, der einmal am Tag von selbst kommt."""
+    def act(self, props, schema, messages, body):
+        from spielmodell import fill
+        if "nutzen" in props:
+            got = fill(schema)
+            return got | {"nutzen": "gross", "geklaert_durch": "", "stuecke": {k: {**v, "zitate": [1, 2]} for k, v in got["stuecke"].items()}}
+        if "report" in actions(schema):
+            return {"action": "report", "relevant": True, "text": self.t(*SHORT, messages=messages), "belege": [{"quelle": "Merkliste", "zitat": "Januar 2027 um 10 Uhr mit Frau Petersen"}, {"quelle": "Merkliste", "zitat": "den Ausweis und den Vertrag mitnehmen"}]}
+
+    def go(self):
+        r = self.app.executor.run("fact.add", {"text": FACT}, role="owner")
+        assert r.ok, r.message
+        self.app.ledger.add("ahead", {}, max_attempts=1)
+        self.work("ahead")
+
+
+class Notice(Triage):
+    """Die Meldung zu einer neuen Mail."""
+    def act(self, props, schema, messages, body):
+        if "antwort_noetig" in props:
+            return {"kategorie": "persönlich", "wichtig": True, "antwort_noetig": False, "zusammenfassung": self.t(*SHORT, messages=messages), "frist": "", "termin_titel": "", "termin_datum": "", "termin_start": "", "termin_ende": "", "termin_ort": ""}
+        return None
+
+
+def book(way):
+    from stan.sandbox import add_document
+    way.app.cfg.learning.enabled = True
+    return add_document(way.app, "Umzugsbuch.txt", f"Kapitel 1 Übergabe\n\n{ORDER} {LONG} {GOOD['schluss']}\n\n{ORDER}".encode())
+
+
+class Cards(Way):
+    """Lernkarten aus einem Dokument."""
+    def act(self, props, schema, messages, body):
+        if "karten" in props:
+            return {"karten": [{"frage": "Was ist bei der Übergabe wichtig?", "antwort": self.t(*SHORT, messages=messages), "fundstelle": props["karten"]["items"]["properties"]["fundstelle"]["enum"][0]}]}
+
+    def go(self):
+        d = book(self)
+        self.app.ledger.add("make_cards", {"document_id": d, "max_cards": 3, "conv_id": None})
+        self.work("make_cards")
+        self.out += [r["answer"] for r in self.app.db.query("SELECT answer FROM cards")]
+
+
+class Grade(Way):
+    """Bewertung einer Antwort beim Abfragen."""
+    def act(self, props, schema, messages, body):
+        if "feedback" in props:
+            return {"bewertung": "teilweise", "feedback": self.t(*SHORT, messages=messages)}
+
+    def go(self):
+        self.out.append(self.app.learning._grade_llm({"question": "Was ist bei der Übergabe am 5. Januar 2027 wichtig?", "answer": ORDER}, "Um 10 Uhr da sein.")[1])
+
+
+class Knowledge(Way):
+    """Wissen, das STAN aus einem Dokument festhält und später als belegt zitiert."""
+    def act(self, props, schema, messages, body):
+        if "proposed_terms" in props:
+            return {"title": "Umzug", "domain": props["domain"]["enum"][0], "summary": "Übergabe mit Frau Petersen.", "proposed_terms": [],
+                    "sections": {k: self.t(*PROSE, messages=messages) if n == 0 else "nicht enthalten" for n, k in enumerate(props["sections"]["properties"])}}
+
+    def go(self):
+        self.app.ledger.add("compile_document", {"document_id": book(self)})
+        self.work("compile_document")
+        self.out += [p.read_text(encoding="utf-8") for p in self.app.layout.knowledge_dir("owner").glob("*.md")]
+
+
+class Fact(Way):
+    """Was STAN sich aus einem Gespräch dauerhaft merkt. Steht danach in jeder Anfrage."""
+    def act(self, props, schema, messages, body):
+        if props and all(re.fullmatch(r"n\d+", k) for k in props):
+            return {k: {"bleibt": "fakt", "eintraege": [{"beleg": "Übergabe ist am 5. Januar 2027 um 10 Uhr", "text": self.t(*SHORT, messages=messages), "ersetzt": "0"}]} if n == 0 else {"bleibt": "nichts", "eintraege": []} for n, k in enumerate(props)}
+
+    def go(self):
+        from stan.services import reflect
+        self.app.sessions.add(self.e.conv().conv_id, "user", ORDER.replace("Fass mir den Umzug zusammen. ", ""))
+        reflect.learn(self.app)
+        self.out += [f["text"] for f in self.app.memory.facts()]
+
+
+class Taught(Way):
+    """Eine Lehre aus einem Auftrag: ändert, wie er künftig arbeitet."""
+    def act(self, props, schema, messages, body):
+        return None
+
+    def _act(self, props, schema, messages, body):
+        if "lehren" in props:
+            return {"lehren": [{"lage": "Umzug und Übergabe zusammenfassen", "besser": self.t(*SHORT, messages=messages), "beleg": "Übergabe am 5. Januar 2027"}]}
+        return super()._act(props, schema, messages, body)
+
+    def go(self):
+        self.app.selfcheck.learn({"goal": ORDER, "schritte": ["mail_search: Übergabe am 5. Januar 2027 um 10 Uhr mit Frau Petersen, Ausweis und Vertrag"]})
+        self.out += [r["besser"] for r in self.app.db.query("SELECT besser FROM lessons")]
+
+
+class Picture(Way):
+    """Beschreibung eines Bildes: wird geschickt und beim Bild gespeichert."""
+    def act(self, props, schema, messages, body):
+        return self.t(*SHORT, messages=[{**m, "content": m["content"] if isinstance(m["content"], str) else " ".join(x.get("text", "") for x in m["content"])} for m in messages])
+
+    def go(self):
+        import io
+
+        import httpx
+        from PIL import Image
+        self.app.cfg.vision.enabled = True
+        net, self.app.http_transport = self.app.http_transport, httpx.MockTransport(self.model)
+        Image.new("RGB", (40, 40), "white").save(f := io.BytesIO(), "PNG")
+        self.out.append(self.app.vision.describe(f.getvalue(), "image/png", f"Was steht auf dem Zettel? {ORDER}"))
+        self.app.http_transport = net
+
 
 WAYS = {"chat": Chat, "pdf": File, "docx": Docx, "xlsx": Xlsx, "datei": Md, "mail": Mail, "nachricht": Message, "job": Job, "job_datei": JobFile, "liste": ListText, "liste_datei": ListFile,
-        "ablauf": Flow, "recherche": Research, "mailantwort": Triage, "lektion": Lesson, "lernfrage": Note}
+        "ablauf": Flow, "recherche": Research, "mailantwort": Triage, "lektion": Lesson, "lernfrage": Note,
+        "pruefaufgabe": Check, "mitdenken": Ahead, "mailmeldung": Notice, "karten": Cards, "bewertung": Grade, "wissen": Knowledge, "gemerkt": Fact, "lehre": Taught, "bild": Picture}
+NEW = ("mitdenken", "mailmeldung", "karten", "bewertung", "wissen", "gemerkt", "lehre", "bild")
 
 
 def fits(way: str, fault: str) -> bool:
@@ -383,7 +513,9 @@ def fits(way: str, fault: str) -> bool:
         return False
     if way == "xlsx":
         return fault == "summe"
-    if fault == "vermerk" and way in ("chat", "job", "liste", "lernfrage"):
+    if way in NEW and FAULTS[fault][0] not in ((*SHORT, "kosten", "lang") if way == "wissen" else SHORT) or fault == "kennung" and way in NEW:
+        return False
+    if fault == "vermerk" and way in ("chat", "job", "liste", "lernfrage", "pruefaufgabe", *NEW):
         return False  # dem Owner selbst darf er sagen: Hier ist der fertige Entwurf
     if fault == "kennung" and way in ("lektion", "lernfrage", "recherche", "mailantwort"):
         return False

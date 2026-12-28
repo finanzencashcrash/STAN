@@ -519,7 +519,7 @@ class Advisor:
         schema = self._schema()
         used, results, last = set(), 0, ""
         for _ in range(ROUNDS):
-            d, last = checked(app.llm.json(msgs, schema, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=900), schema)
+            d, last = checked(app.llm.json(msgs, schema, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=900, checked="quality.fixed gleich danach"), schema)
             if last:
                 msgs += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": f"Ungültig: {last}"}]
                 continue

@@ -368,7 +368,7 @@ class Round:
         fit_messages(self.messages, self.n_ctx - NOTE_TOKENS - 100)
         room = int(self.n_ctx - 100 - size(self.messages))
         try:
-            d = self.app.llm.json(self.messages, schema, slot=self.slot, max_tokens=max(700, min(LONG_STEP_TOKENS if self.cuts == 1 else STEP_TOKENS, room)), priority="background", wait_s=900)
+            d = self.app.llm.json(self.messages, schema, slot=self.slot, max_tokens=max(700, min(LONG_STEP_TOKENS if self.cuts == 1 else STEP_TOKENS, room)), checked="_mend und proofread, mit allen gelesenen Quellen", priority="background", wait_s=900)
         except (LLMUnavailable, LLMBusy):
             raise
         except LLMBadOutput as exc:  # zu lang: einmal mit mehr Platz, dann in Teilen. Daran bleibt kein Auftrag hängen, die nächste Runde fängt frisch an

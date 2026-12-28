@@ -21,9 +21,9 @@ from pathlib import Path
 from .. import PIPELINE_VERSION, schemas
 from ..ops import undo
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
-from ..util import CALL, changing, compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from ..util import CALL, changing, compact_ids, dump_yaml, iso, new_id, read_json, sha256_bytes
 from . import more, parsers
-from .catalog import Catalog
+from .catalog import Catalog, record
 from .parsers import ParseError, parse, sniff_kind
 
 log = logging.getLogger("stan.documents")
@@ -106,6 +106,9 @@ def _origin(meta: dict) -> dict:
     return {"filename": meta["filename"], "source": meta.get("source"), "received_at": meta["received_at"]}
 
 
+SEGMENTS = [{"locator": "", "text": "", "heading?": ""}]
+
+
 class DocumentService:
     def __init__(self, app):
         self.app = app
@@ -141,7 +144,7 @@ class DocumentService:
         return self.L.manifests_dir(scope) / f"{document_id}.yaml"
 
     def manifest(self, scope: str, document_id: str) -> dict | None:
-        return read_yaml(self.manifest_path(scope, document_id.upper()))
+        return record(self.manifest_path(scope, document_id.upper())) or None
 
     def list(self, scope: str = "owner", include_superseded: bool = False) -> list[dict]:
         return self._catalog(scope).copies(include_superseded)
@@ -555,11 +558,12 @@ class DocumentService:
         return "\n\n".join(out)
 
     def segments(self, scope: str, document_id: str) -> list[dict]:
-        base = self.L.scope_root(scope)
+        base, rel = self.L.scope_root(scope), Path("documents") / "derived" / document_id.upper() / "segments.json"
         try:
-            return json.loads(safe_read_bytes(base, Path("documents") / "derived" / document_id.upper() / "segments.json"))
+            safe_read_bytes(base, rel)  # keine Verknüpfungen
         except FileNotFoundError:
             return []
+        return read_json(base / rel, [], SEGMENTS)
 
     def read_locator(self, scope: str, document_id: str, locator: str | None = None, max_chars: int = 6000,
                      offset: int = 0) -> dict:

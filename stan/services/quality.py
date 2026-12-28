@@ -1,5 +1,8 @@
 """Die Qualitätsinstanz: Hier muss alles durch, was STAN aus der Hand gibt, ob Antwort, Datei, Mail, Nachricht oder Bericht.
 
+Niemand muss daran denken: Jeder Datensatz des Modells kommt schon geprüft aus dem Client (record), und freien Text gibt es nur über write. Wer selbst prüft, sagt es dazu, und
+stan/doors.py passt auf, dass kein Weg daran vorbeiführt, auch keiner, den STAN sich selbst baut.
+
 Drei Stufen, damit es nicht spürbar Zeit kostet:
 1. Nachrechnen (faults): Wochentage, Summen, Platzhalter, Doppeltes, Kauderwelsch, Zahlen und Adressen ohne Quelle. Kostet Millisekunden, läuft bei jeder Ausgabe.
 2. Berichtigen (mend): Ist etwas gefunden, nennt das Modell nur die Stellen, die sich ändern, und das Programm setzt sie ein. Das dauert Sekunden statt eines ganzen
@@ -16,7 +19,7 @@ import re
 
 from ..agent.numbers import unsupported
 from ..documents.brief import MACHINE, leftovers
-from ..flaws import cut_off, garbled, guarded, measured, strings
+from ..flaws import cut_off, fits, garbled, guarded, measured, texts
 from ..llm.client import LLMBadOutput, LLMError
 from ..agent.steps import variant
 from ..util import MAIL, clip, mail_in
@@ -101,7 +104,7 @@ class Quality:
         for _ in range(2):
             talk = [*talk, {"role": "user", "content": MEND.format(bad="\n".join(f"- {x}" for x in bad[:10]))}]
             try:
-                got = self.app.llm.json(talk, CHANGES, slot=slot, max_tokens=1600, **how).get("aenderungen") or []
+                got = self.app.llm.json(talk, CHANGES, slot=slot, max_tokens=1600, checked="mend rechnet das Ergebnis nach", **how).get("aenderungen") or []
             except LLMBadOutput as exc:
                 log.info("Berichtigung kam nicht an: %s", exc)
                 return text
@@ -127,13 +130,14 @@ class Quality:
     def write(self, messages: list[dict], kind: str = "antwort", more: str = "", look: str = "", also=None, stop=None, scope: str = "owner", slot: int | None = None, max_tokens: int | None = None, **how) -> str:
         """Freien Text schreiben lassen, geprüft und berichtigt. look: was das ist; dann folgt der Blick am Schluss. stop(text): Das ist gar kein Ergebnis, nichts prüfen."""
         ask = self.app.llm.prose if how.get("priority") == "background" else self.app.llm.chat  # im Gespräch liest der Owner beim Schreiben mit
-        got = ask(messages, slot=slot, max_tokens=max_tokens, **how)
+        how_raw = {**how, "checked": "fixed gleich danach"}
+        got = ask(messages, slot=slot, max_tokens=max_tokens, **how_raw)
         text = (got.text or "").strip()
         if not text or stop and stop(text):
             return text
         if got.finish_reason == "length" and max_tokens:  # abgerissen: Der Rest kommt noch, sonst stünde ein halber Text da
             end = "Der Text riss ab, der Platz war voll. Schreib nur noch das Ende, höchstens zwei Sätze, und knüpf genau dort an."
-            text = joined(text, (ask([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": end}], slot=slot, max_tokens=300, **how).text or "").strip())
+            text = joined(text, (ask([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": end}], slot=slot, max_tokens=300, **how_raw).text or "").strip())
         talk = [*messages, {"role": "assistant", "content": text}]
         text = self.fixed(talk, text, kind, more, also, scope, slot, **how)
         if look and (bad := self.look([*messages, {"role": "assistant", "content": text}], look, slot, **how)):
@@ -141,25 +145,49 @@ class Quality:
             text = self.fixed([*messages, {"role": "assistant", "content": text}], text, kind, more, also, scope, slot, **how)
         return text
 
-    def json(self, messages: list[dict], schema: dict, slot: int | None = None, **how) -> dict:
-        """Dasselbe für Texte in einem Datensatz, etwa eine Lektion mit Karten: Die Berichtigungen landen in dem Feld, in dem die Stelle steht."""
-        d = self.app.llm.json(messages, schema, slot=slot, **how)
-        known, whole = "\n".join(m["content"] for m in messages if isinstance(m["content"], str)), "\n\n".join(strings(d))
-        if not whole.strip() or not (bad := [*self.form(whole, known, "datei"), *(f"steht in keiner Quelle: {x}" for x in self.sourceless(whole, known) if "@" in x or "://" in x)]):  # leer kann stimmen: Zu Verzeichnissen gibt es nichts zu lernen
-            return d
+    def json(self, messages: list[dict], schema: dict, slot: int | None = None, own_numbers: bool = False, **how) -> dict:
+        """Ein Datensatz mit Texten. Geprüft ist er wie jeder andere; own_numbers: Er darf eigene Zahlen haben, etwa im Rechenbeispiel einer Lektion."""
+        d = self.app.llm.json(messages, schema, slot=slot, checked="record gleich danach", **how)
         how.pop("max_tokens", None)
-        try:
-            got = self.app.llm.json([*messages, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": MEND.format(bad="\n".join(f"- {x}" for x in bad[:10]))}],
-                                    CHANGES, slot=slot, max_tokens=1600, **how).get("aenderungen") or []
-        except LLMBadOutput:
-            return d
-        return _within(d, got)
+        return self.record(messages, schema, d, slot, own_numbers, **how)
+
+    def record(self, messages: list[dict], schema: dict, d: dict, slot: int | None = None, own_numbers: bool = False, **how) -> dict:
+        """Hier geht jeder Datensatz des Modells durch (LLMClient.json). Jedes Feld mit freiem Text wird nachgerechnet; Berichtigungen landen in dem Feld, in dem die Stelle steht.
+        Was danach noch sicher unbrauchbar ist, kommt nicht heraus: Der Aufrufer behandelt es wie jede misslungene Antwort."""
+        known = "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
+
+        def check(x: dict) -> list[str]:
+            out = []
+            for text, room in texts(x, schema):
+                bad = [*self.form(text, known, "datei"), *(f"steht in keiner Quelle: {y}" for y in self.sourceless(text, known) if not own_numbers or "@" in y or "://" in y)]
+                if room and len(text) >= room - 1 and not re.search(r"[.!?…)“\"\]]\s*$", text):  # der Platz im Feld war zu Ende, nicht der Satz
+                    bad.append(f"bricht nach {len(text)} Zeichen mitten im Satz ab, kürzer fassen: „…{text[-60:]}“")
+                out += bad
+            return list(dict.fromkeys(out))
+        talk = messages
+        for _ in range(2):
+            if not (bad := check(d)):
+                return d
+            talk = [*talk, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": MEND.format(bad="\n".join(f"- {x}" for x in bad[:10]))}]
+            try:
+                got = self.app.llm.json(talk, CHANGES, slot=slot, max_tokens=1600, checked="record rechnet das Ergebnis nach", **how).get("aenderungen") or []
+            except LLMBadOutput as exc:
+                log.info("Berichtigung kam nicht an: %s", exc)
+                break
+            new = _within(d, got)
+            log.info("Endkontrolle: %d Mängel in einem Datensatz, %d Stellen berichtigt", len(bad), len(got))
+            if new == d or fits(new, schema):  # besteht darauf, oder die Änderung passt nicht ins Feld
+                break
+            d = new
+        if left := [x for text, _ in texts(d, schema) for x in hard(text) if text not in known]:
+            raise LLMBadOutput(f"unbrauchbar: {'; '.join(left)[:300]}")
+        return d
 
     # ---------------- 3. Der eine Blick am Schluss ----------------
     def look(self, messages: list[dict], what: str, slot: int | None = None, **how) -> list[str]:
         """Die schweren Mängel laut Modell. Geht das gerade nicht, hält es die Arbeit nicht auf."""
         try:
-            got = self.app.llm.json([*messages, {"role": "user", "content": LOOK.format(what=what)}], FAULTS, slot=slot, max_tokens=700, **how).get("maengel") or []
+            got = self.app.llm.json([*messages, {"role": "user", "content": LOOK.format(what=what)}], FAULTS, slot=slot, max_tokens=700, checked="nennt nur Stellen, die falsch sind", **how).get("maengel") or []
         except LLMError as exc:
             log.info("Endkontrolle ausgelassen: %s", exc)
             return []

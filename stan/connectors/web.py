@@ -24,7 +24,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from ..util import iso, utcnow
+from ..util import cell, iso, utcnow
 
 NEWS_SCHEMA = """CREATE TABLE IF NOT EXISTS news_items (
   item_id TEXT PRIMARY KEY, feed TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, published TEXT,
@@ -409,8 +409,7 @@ class Web:
             return None
         key = f"weather_geo:{c.weather_place.lower()}"
         row = self.app.db.one("SELECT value FROM meta WHERE key=?", (key,))
-        if row:
-            d = json.loads(row["value"])
+        if row and {"lat", "lon", "name"} <= set(d := cell(row["value"], {})):
             return d["lat"], d["lon"], d["name"]
         with self.app.http(timeout=15) as h:
             r = h.get("https://geocoding-api.open-meteo.com/v1/search",

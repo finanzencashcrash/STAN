@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ..ops.work import WORK
 from ..sqlite import Connection
-from ..util import BERLIN, clip, fold, inside_query, iso, new_id, parse_iso, stem, substring_index
+from ..util import BERLIN, cell, clip, fold, inside_query, iso, new_id, parse_iso, stem, substring_index
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -166,7 +166,7 @@ class SessionStore:
     @staticmethod
     def _conv(r) -> Conversation:
         return Conversation(r["conv_id"], r["channel"], r["peer"], r["scope"], r["role"], r["summary"],
-                            json.loads(r["working_set"]), json.loads(r["state"] or "{}"))
+                            cell(r["working_set"], []), cell(r["state"], {}))
 
     def get(self, conv_id: str) -> Conversation | None:
         r = self.conn.execute("SELECT * FROM conversations WHERE conv_id=?", (conv_id,)).fetchone()
@@ -191,7 +191,7 @@ class SessionStore:
     def history(self, conv_id: str, limit: int = 40) -> list[dict]:
         rows = self.conn.execute("SELECT id, role, content, meta, created_at FROM messages WHERE conv_id=? AND archived=0 "
                                  "ORDER BY id DESC LIMIT ?", (conv_id, limit)).fetchall()
-        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": json.loads(r["meta"]), "ts": r["created_at"]}
+        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": cell(r["meta"], {}), "ts": r["created_at"]}
                 for r in reversed(rows)]
 
     def span(self, conv_id: str) -> tuple[int, int]:
@@ -202,7 +202,7 @@ class SessionStore:
     def standing(self, conv_id: str) -> dict | None:
         """Der Stand, wie er im Gespräch steht (agent/standing.py)."""
         r = self.conn.execute("SELECT data FROM standing WHERE conv_id=?", (conv_id,)).fetchone()
-        return json.loads(r["data"]) if r else None
+        return cell(r["data"]) if r else None
 
     def set_standing(self, conv_id: str, st: dict | None) -> None:
         with self.conn:
@@ -219,7 +219,7 @@ class SessionStore:
             "SELECT m.id, m.role, m.content, m.meta FROM messages m JOIN conversations c ON c.conv_id=m.conv_id "
             "WHERE m.id>? AND c.scope=? AND c.role=? AND m.created_at>=? ORDER BY m.id LIMIT ?",
             (after, scope, role, iso(utcnow() - timedelta(days=days)), limit)).fetchall()
-        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in rows]
+        return [{"id": r["id"], "role": r["role"], "content": r["content"], "meta": cell(r["meta"], {})} for r in rows]
 
     def tail(self, scope: str, role: str, limit: int) -> list[dict]:
         """Die letzten Nachrichten über alle Kanäle dieser Rolle, älteste zuerst."""
@@ -231,7 +231,7 @@ class SessionStore:
         """Gemessene Zeiten der letzten Antworten, älteste zuerst (ohne Inhalte)."""
         rows = self.conn.execute("SELECT created_at, meta FROM messages WHERE role='assistant' AND meta LIKE '%\"zeit\"%' "
                                  "ORDER BY id DESC LIMIT ?", (n,)).fetchall()
-        return [(f"{parse_iso(r['created_at']).astimezone(BERLIN):%d.%m. %H:%M}", json.loads(r["meta"])["zeit"]) for r in reversed(rows)]
+        return [(f"{parse_iso(r['created_at']).astimezone(BERLIN):%d.%m. %H:%M}", cell(r["meta"], {}).get("zeit", {})) for r in reversed(rows)]
 
     def latest(self, scope: str, role: str) -> Conversation | None:
         """Das Gespräch, in dem zuletzt geschrieben wurde."""
@@ -254,7 +254,7 @@ class SessionStore:
             if drop:
                 self.conn.execute(f"UPDATE messages SET archived=1 WHERE id IN ({','.join('?' * len(drop))})",
                                   [r["id"] for r in drop])
-        return [{"role": r["role"], "content": r["content"], "meta": json.loads(r["meta"] or "{}")} for r in drop]
+        return [{"role": r["role"], "content": r["content"], "meta": cell(r["meta"], {})} for r in drop]
 
     def set_summary(self, conv_id: str, summary: str) -> None:
         with self.conn:

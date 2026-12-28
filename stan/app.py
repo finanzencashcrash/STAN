@@ -9,7 +9,8 @@ from functools import cached_property
 from pathlib import Path
 
 from .bootstrap import init_root
-from .config import Config, load_config
+from .config import Config, config_file, load_config
+from .ops import keep
 from .ops.approvals import Approvals
 from .ops.audit import Audit
 from .ops.db import Database
@@ -39,6 +40,7 @@ class App:
     def __init__(self, cfg: Config, *, run_reconcile: bool = True):
         self.cfg = cfg
         self.layout = Layout(cfg.root)
+        self.keep = keep.root(self.layout)  # erst heilen, dann öffnen
         init_root(cfg.root)
         self.code_version = compute_code_version()
         self.db = Database(self.layout.ops_db)
@@ -80,6 +82,7 @@ class App:
 
     @classmethod
     def from_config(cls, path: str | None = None, root: str | None = None, **kw) -> "App":
+        keep.settings(config_file(path))
         return cls(load_config(path, root), **kw)
 
     def http(self, timeout: float = 20.0, patient: bool = True):
@@ -134,7 +137,7 @@ class App:
     @cached_property
     def llm(self):
         from .llm.client import LLMClient
-        return LLMClient(self.cfg.llm)
+        return LLMClient(self.cfg.llm, quality=lambda: self.quality)
 
     @cached_property
     def embedder(self):

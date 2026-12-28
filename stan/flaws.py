@@ -138,6 +138,15 @@ def strings(d) -> list[str]:
     return [x for v in (d.values() if isinstance(d, dict) else d if isinstance(d, list) else ()) for x in strings(v)]
 
 
+def texts(d, schema: dict) -> list[tuple[str, int]]:
+    """Alle Felder mit freiem Text und wie lang sie sein dürfen. Auswahlfelder, Kennungen und Datumsangaben prüft schon das Schema."""
+    if isinstance(d, dict):
+        return [x for k, v in d.items() for x in texts(v, (schema.get("properties") or {}).get(k) or {})]
+    if isinstance(d, list):
+        return [x for v in d for x in texts(v, schema.get("items") or {})]
+    return [(d, schema.get("maxLength") or 0)] if isinstance(d, str) and d.strip() and not {"enum", "const", "pattern"} & schema.keys() else []
+
+
 def without_marks(text: str) -> str:
     """Letzte Rettung, wenn auch der dritte Anlauf Steuerzeichen enthält: Alles dahinter gehört nicht mehr zur Antwort."""
     if m := re.search(r"<\|(?:im_end|endoftext|im_start|eot_id|end_of_text)\|>", text):

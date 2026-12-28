@@ -54,7 +54,7 @@ def open_loops(app, horizon_days: int = 14) -> dict:
                 out["entscheidungen_review"].append(f"{dcs.get('title')} – Review {rd}")
     for a in app.approvals.pending():
         out["freigaben"].append(f"[{a.short_code}] {a.summary}")
-    inbox = read_yaml(app.layout.root / "staging" / "review_inbox.yaml", {"items": []}) or {"items": []}
+    inbox = {"items": [], **read_yaml(app.layout.root / "staging" / "review_inbox.yaml", {}, {"items": [{"created_at": ""}]})}
     for it in inbox.get("items", []):
         if it.get("status") == "open" and _news_today(app, f"review:{it.get('key') or it.get('created_at')}", today.isoformat()):
             out["review_inbox"].append(review_line(it))

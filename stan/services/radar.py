@@ -36,7 +36,7 @@ def review_inbox_path(app):
 
 def add_review(app, item: dict) -> None:
     p = review_inbox_path(app)
-    data = read_yaml(p, {"items": []}) or {"items": []}
+    data = {"items": [], **read_yaml(p, {}, {"items": [{"created_at": ""}]})}
     key = item.get("key")
     if key and any(x.get("key") == key for x in data["items"]):
         return

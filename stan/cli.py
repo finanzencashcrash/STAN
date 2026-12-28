@@ -14,11 +14,17 @@ import time
 from pathlib import Path
 
 from .config import DEFAULT_CONFIG, DEFAULT_CONFIG_YAML, load_config
+from .util import atomic_write_text
 
 
 def _app(args, **kw):
     from .app import App
     return App.from_config(args.config, args.root, **kw)
+
+
+def _settings(path: Path, text: str) -> None:
+    """Einstellungen und Zugangsdaten: ganz oder gar nicht, und nur für den Owner lesbar. Eine Verknüpfung bleibt eine."""
+    atomic_write_text(Path(os.path.realpath(path)), text, mode=0o600)
 
 
 def cmd_init(args) -> int:
@@ -29,7 +35,7 @@ def cmd_init(args) -> int:
         text = DEFAULT_CONFIG_YAML
         if args.root:
             text = text.replace("root: ~/stan-data", f"root: {args.root}")
-        cfg_path.write_text(text, encoding="utf-8")
+        _settings(cfg_path, text)
         print(f"Konfiguration angelegt: {cfg_path}")
     sec = cfg_path.parent / "secrets.env"
     existing = sec.read_text(encoding="utf-8") if sec.exists() else ""
@@ -41,8 +47,7 @@ def cmd_init(args) -> int:
         # ntfy-Topics sind öffentlich adressierbar – ein zufälliger Name ist das Geheimnis
         lines.append(f"STAN_NTFY_TOPIC=stan-{secrets.token_hex(12)}")
     if lines:
-        with open(sec, "a", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+        _settings(sec, "".join(x + "\n" for x in [*existing.splitlines(), *lines]))
         print(f"Secrets ergänzt: {sec}")
     os.chmod(sec, 0o600)
     cfg = load_config(cfg_path, args.root)
@@ -70,7 +75,7 @@ def cmd_passwd(args) -> int:
         text = re.sub(r"(?m)^(\s*)password_hash:.*$", lambda m: f"{m.group(1)}password_hash: \"{h}\"", text, count=1)
     else:
         text += f"\nweb:\n  password_hash: \"{h}\"\n"
-    cfg.config_path.write_text(text, encoding="utf-8")
+    _settings(cfg.config_path, text)
     print("Passwort gesetzt.")
     return 0
 
@@ -98,7 +103,12 @@ def cmd_serve(args) -> int:
     from .services import heal
     ending = threading.Event()
     threading.Thread(target=heal.guard, args=(app, ending), name="stan-waechter", daemon=True).start()
-    threading.Thread(target=wache.proven, args=(ending,), name="stan-wache", daemon=True).start()
+
+    def watch() -> None:
+        for why in wache.finish(app.cfg.root / wache.ROOM):
+            logging.warning("Eine unterbrochene Änderung am eigenen Programm wurde verworfen: %s", why)
+        wache.proven(ending)
+    threading.Thread(target=watch, name="stan-wache", daemon=True).start()
 
     def rescued(why: str, when: str) -> None:
         with duty(app):
@@ -151,8 +161,7 @@ def cmd_kairos(args) -> int:
         lines = sec.read_text().splitlines() if sec.exists() else []
         tok = new_token()
         lines = [ln for ln in lines if not ln.startswith("STAN_KAIROS_TOKEN=")] + [f"STAN_KAIROS_TOKEN={tok}"]
-        sec.write_text("\n".join(lines) + "\n")
-        os.chmod(sec, 0o600)
+        _settings(sec, "\n".join(lines) + "\n")
         ip = app.cfg.kairos.host or tailscale_ip()
         print("Neues Token (in Kairos → Einstellungen → STAN einfügen):\n")
         print(f"  {tok}\n")
@@ -182,8 +191,7 @@ def cmd_extension(args) -> int:
             return 1
         sec = app.cfg.secrets_path
         lines = [ln for ln in (sec.read_text(encoding="utf-8").splitlines() if sec.exists() else []) if not ln.startswith(f"{args.name}=")]
-        sec.write_text("\n".join([*lines, f"{args.name}={value}"]) + "\n", encoding="utf-8")
-        os.chmod(sec, 0o600)
+        _settings(sec, "\n".join([*lines, f"{args.name}={value}"]) + "\n")
         print("Gespeichert. Sag STAN, dass er es noch einmal versuchen soll.")
         return 0
     entries = ext.entries()
@@ -535,7 +543,7 @@ def cmd_push(args) -> int:
             new, n = re.subn(r"(?m)^notify:[ \t]*(#.*)?$", "notify:\n  ntfy_url: https://ntfy.sh", text, count=1)
         if not n:
             new = text.rstrip() + "\n\nnotify:\n  ntfy_url: https://ntfy.sh\n"
-        cfg.config_path.write_text(new, encoding="utf-8")
+        _settings(cfg.config_path, new)
         cfg = load_config(args.config, args.root)
         print("Push ist eingeschaltet. Er gilt nach: systemctl --user restart stan\n")
     print("Am Handy: App „ntfy“ installieren, auf + tippen und diesen Kanal abonnieren (nicht weitergeben, er ist wie ein Passwort):\n\n"

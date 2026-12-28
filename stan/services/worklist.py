@@ -405,7 +405,7 @@ class Batch:
 
     def _ask(self, messages: list[dict], form: dict) -> dict:
         self.beat()
-        return self.app.llm.json(messages, form, slot=self.slot, max_tokens=self.app.cfg.skills.step_tokens * 2, priority="background", wait_s=WAIT_S)
+        return self.app.llm.json(messages, form, slot=self.slot, checked="_faults je Eintrag, mit seinen Quellen", max_tokens=self.app.cfg.skills.step_tokens * 2, priority="background", wait_s=WAIT_S)
 
     def _form(self, docs: list[str], drafts: list[str]) -> dict:
         lack, plan = {"fehlt": {"type": "string", "maxLength": 300}}, self.p["plan"]

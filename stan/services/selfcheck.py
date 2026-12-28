@@ -33,7 +33,7 @@ import jsonschema
 from ..schemas import fits
 from ..llm.client import LLMError
 from ..ops.work import duty, step
-from ..util import BERLIN, clip, first_of, iso, parse_iso, utcnow
+from ..util import BERLIN, atomic_write_text, cell, clip, first_of, iso, parse_iso, utcnow
 
 log = logging.getLogger("stan.selfcheck")
 REVIEW_EVERY, MAX_RESCUES, STILL_MIN, STILL_PC_MIN, FAILING_H, MAX_LESSONS = 4, 2, 150, 200, 3, 60
@@ -84,7 +84,7 @@ class Watch(logging.Handler):
             self.last.append(line)
             if r.levelno >= logging.WARNING:
                 if self.path.exists() and self.path.stat().st_size > 300_000:
-                    self.path.write_text("\n".join(self.path.read_text(encoding="utf-8").splitlines()[-400:]) + "\n", encoding="utf-8")
+                    atomic_write_text(self.path, "\n".join(self.path.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]) + "\n")
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(line, ensure_ascii=False) + "\n")
         except Exception:  # Mitschreiben darf nie selbst etwas kaputt machen
@@ -228,7 +228,7 @@ class SelfCheck:
     # ---------------- Rundherum ----------------
     def _get(self, key: str) -> dict:
         r = self.app.db.one("SELECT value FROM meta WHERE key=?", (f"aufsicht:{key}",))
-        return json.loads(r["value"]) if r else {}
+        return cell(r["value"], {}) if r else {}
 
     def _set(self, key: str, value: dict | None) -> None:
         with self.app.db.tx() as c:
@@ -262,7 +262,7 @@ class SelfCheck:
         names = {"mail_poll": "Der Mailabruf", "sent_poll": "Der Abruf gesendeter Mails", "cal_reminder": "Der Kalenderabruf", "news_poll": "Der Nachrichtenabruf"}
         wa, away = app.channels.get("whatsapp"), 0.0
         for r in app.db.query("SELECT key, value FROM meta WHERE key LIKE 'aufsicht:abruf:%'"):
-            d, name = json.loads(r["value"]), r["key"].split(":", 2)[2]
+            d, name = {"n": 0, "seit": time.time(), **cell(r["value"], {})}, r["key"].split(":", 2)[2]
             mine = name in ("mail_poll", "sent_poll", "cal_reminder")
             if d["n"] < 5 or time.time() - d["seit"] <= FAILING_H * 3600 or time.time() - d.get("zuletzt", time.time()) > 60 * max(120, 2.5 * d.get("minuten", 5)) or mine and getattr(app.google, "expired", False):
                 continue
@@ -293,7 +293,7 @@ class SelfCheck:
         if not self.watching or not self.watching.path.exists():
             return []
         out = []
-        for line in self.watching.path.read_text(encoding="utf-8").splitlines():
+        for line in self.watching.path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 out.append(json.loads(line))
             except ValueError:  # beim Stromausfall halb geschrieben

@@ -3,18 +3,23 @@
 STAN kann sein eigenes Programm ändern. Geht das schief, könnte er sich nicht mehr reparieren und nicht einmal mehr antworten. Deshalb:
 - Vor jedem Start (ExecStartPre) wird die installierte Fassung geladen, jede Datei. Geht das nicht oder stürzt sie immer wieder ab, kommt die letzte gute zurück.
 - Läuft eine Fassung eine Weile, gilt sie als gut und wird als Kopie behalten.
-- Ändert er seinen Programmordner, wird sofort geprüft, ob alles noch lädt (connectors/pc.py), sonst gilt die Änderung nicht.
+- Ändert er seinen Programmordner, geschieht das in einer Kopie (connectors/pc.py). Übernommen wird nur, was dort lädt und den Probelauf besteht.
 Diese Datei liegt auch einzeln neben der Programmumgebung und darf deshalb nichts aus stan benutzen.
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 HEALTHY_S, TRIES = 120, 5
@@ -130,19 +135,81 @@ def report(tell) -> None:
         note.unlink()
 
 
-class Guarded:
-    """Eine Änderung am Programmordner gilt nur, wenn danach noch alles lädt und der Probelauf klappt."""
+ROOM = "programmprobe"
 
-    def __init__(self, folder: Path | None):
+
+class Guarded:
+    """Eine Änderung am eigenen Programm entsteht in einer Kopie. Erst wenn die ganz lädt, der Probelauf klappt und kein neuer Weg an den Prüfungen vorbeiführt (probe.py, doors.py), wird sie übernommen.
+    So gibt es keinen Augenblick, in dem das echte Programm kaputt ist. Stirbt STAN mittendrin, bringt finish() es beim nächsten Start zu Ende."""
+
+    def __init__(self, folder: Path | None, room: Path | None = None):
         self.folder = folder / "stan" if folder else None
         self.before = _files(self.folder) if self.folder else {}
+        self.trial = self.lock = None
+        if self.folder and room:
+            room.mkdir(parents=True, exist_ok=True)
+            self.trial = Path(tempfile.mkdtemp(prefix="p-", dir=room))
+            self.lock = _locked(self.trial)
+            shutil.copytree(self.folder, self.trial / "stan", ignore=shutil.ignore_patterns("__pycache__"))
+            (self.trial / "ziel.json").write_text(json.dumps({"ordner": str(self.folder), "vorher": {k: _mark(v) for k, v in self.before.items()}}), encoding="utf-8")
+
+    def swap(self) -> list[str]:
+        """Für bubblewrap: Der Befehl sieht an der Stelle des Programms die Kopie."""
+        return ["--bind", str(self.trial / "stan"), str(self.folder)] if self.trial else []
+
+    def rejects(self, name: str, data: bytes) -> str:
+        """Leer, wenn das Programm mit dieser Fassung der Datei noch läuft, sonst der Grund. Am echten Programm ist noch nichts geschehen."""
+        try:
+            _put(self.trial / "stan" / name, data)
+            return self._verdict(self.trial)
+        finally:
+            self.close()
+
+    def settle(self) -> str:
+        """Nach einem Befehl: Was er in der Kopie geändert hat, übernehmen oder verwerfen. Leer, wenn alles in Ordnung ist."""
+        why = ""
+        if self.trial:
+            try:
+                after = _files(self.trial / "stan")
+                if after != self.before and not (why := self._verdict(self.trial)):
+                    _apply(self.folder, after, {k: _mark(v) for k, v in self.before.items()})
+                    self.before = _files(self.folder)
+            finally:
+                self.close()
+        return why or self.undo_if_broken()  # ein Programm außerhalb des Käfigs (systemd-run, Editor) kann das echte getroffen haben
+
+    def _verdict(self, trial: Path) -> str:
+        if not (why := broken(trial, True)):
+            return self._around(trial)
+        shutil.rmtree(trial / "stan")
+        for name, data in self.before.items():
+            _put(trial / "stan" / name, data)
+        return "" if broken(trial, True) else why  # war vorher schon kaputt: Wer Stück für Stück repariert, dem nichts wegnehmen
+
+    def _around(self, trial: Path) -> str:
+        """Neue Wege an den Prüfungen vorbei. Was vorher schon so war, hält keine andere Änderung auf."""
+        def found(folder: Path) -> list[str]:
+            try:
+                r = subprocess.run([sys.executable, "-I", "-B", str(trial / "stan" / "doors.py"), str(folder)], capture_output=True, text=True, timeout=60, cwd="/")
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            return r.stdout.splitlines()
+        old = Counter(_unnumbered(x) for x in found(self.folder)) if (trial / "stan" / "doors.py").is_file() else None
+        new = [] if old is None else [x for x in found(trial / "stan") if old.subtract([_unnumbered(x)]) or old[_unnumbered(x)] < 0]
+        return "; ".join(new[:3])
+
+    def close(self) -> None:
+        if self.trial:
+            shutil.rmtree(self.trial, ignore_errors=True)
+            self.lock.close()
+            self.trial = None
 
     def undo_if_broken(self) -> str:
-        """Leer, wenn alles in Ordnung ist. Sonst der Grund, und der Stand davor ist wieder da."""
+        """Ohne Käfig gibt es keine Kopie: Dann wird danach geprüft, und bei einem Fehler ist der Stand davor wieder da."""
         if not self.folder or (after := _files(self.folder)) == self.before or not (why := broken(self.folder.parent, True)):
             return ""
         self._put(self.before, after)
-        if broken(self.folder.parent, True):  # war vorher schon kaputt: Wer Stück für Stück repariert, dem nichts wegnehmen
+        if broken(self.folder.parent, True):
             self._put(after, self.before)
             return ""
         return why
@@ -152,9 +219,71 @@ class Guarded:
             (self.folder / name).unlink(missing_ok=True)
         for name, data in want.items():
             if have.get(name) != data:
-                p = self.folder / name
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(data)
+                _put(self.folder / name, data)
+
+
+def _unnumbered(gap: str) -> str:
+    return re.sub(r":\d+:", ":", gap, count=1)
+
+
+def _mark(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _put(path: Path, data: bytes) -> None:
+    """Ganz oder gar nicht."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".neu-", dir=path.parent)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, path.stat().st_mode & 0o7777 if path.exists() else 0o644)
+    os.replace(tmp, path)
+
+
+def _apply(folder: Path, after: dict[str, bytes], before: dict[str, str]) -> None:
+    """Nur was sich geändert hat, und nur, wenn dort noch steht, wovon die Änderung ausging (oder schon das Neue, nach einem Absturz mittendrin)."""
+    def now(name: str) -> str | None:
+        return _mark((folder / name).read_bytes()) if (folder / name).is_file() else None
+    for name in sorted({*after, *before}):
+        new = after.get(name)
+        if (want := _mark(new) if new is not None else None) == before.get(name) or now(name) not in (before.get(name), want):
+            continue
+        if new is None:
+            (folder / name).unlink(missing_ok=True)
+        elif now(name) != want:
+            _put(folder / name, new)
+
+
+def _locked(trial: Path):
+    """Solange der Prozess lebt, gehört die Kopie ihm."""
+    f = open(trial / "sperre", "w")  # noqa: SIM115 – offen, bis die Probe vorbei ist
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return f
+
+
+def finish(room: Path) -> list[str]:
+    """Beim Start: Änderungen, mitten in denen STAN beendet wurde, zu Ende prüfen und übernehmen. Zurück kommt, was verworfen wurde und warum."""
+    out = []
+    for trial in sorted(room.glob("p-*")) if room.is_dir() else []:
+        try:
+            lock = _locked(trial)
+        except OSError:  # gehört einem, der gerade noch arbeitet
+            continue
+        with lock:
+            try:
+                note = json.loads((trial / "ziel.json").read_text(encoding="utf-8"))
+                after = _files(trial / "stan")
+                if {k: _mark(v) for k, v in after.items()} != note["vorher"]:
+                    if why := broken(trial, True):
+                        out.append(why)
+                    else:
+                        _apply(Path(note["ordner"]), after, note["vorher"])
+            except (OSError, ValueError, KeyError):  # die Kopie war noch nicht fertig, dann lief auch noch kein Befehl
+                pass
+            shutil.rmtree(trial, ignore_errors=True)
+    return out
 
 
 if __name__ == "__main__":

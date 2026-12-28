@@ -32,7 +32,7 @@ from . import openapi
 from ..ops import trust
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from ..ops.journal import outside
-from ..util import changing
+from ..util import atomic_write_text, read_json, read_text
 
 log = logging.getLogger("stan.extensions")
 
@@ -101,19 +101,11 @@ class Extensions:
 
     # ---------------- Einträge ----------------
     def entries(self) -> dict[str, dict]:
-        try:
-            return json.loads(self.file.read_text(encoding="utf-8")).get("mcpServers") or {}
-        except FileNotFoundError:
-            return {}
-        except (ValueError, AttributeError) as exc:
-            raise ExtensionError(f"{self.file} ist nicht lesbar: {exc}") from exc
+        got = read_json(self.file, {}, {"mcpServers": {}}).get("mcpServers") or {}
+        return {k: v for k, v in got.items() if isinstance(v, dict)}
 
     def save(self, entries: dict[str, dict]) -> None:
-        tmp = self.file.with_suffix(".tmp")
-        tmp.touch(mode=0o600)
-        changing(self.file)
-        tmp.write_text(json.dumps({"mcpServers": entries}, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.file)
+        atomic_write_text(self.file, json.dumps({"mcpServers": entries}, ensure_ascii=False, indent=2), mode=0o600)
 
     def missing(self, entry: dict) -> list[str]:
         """Schlüssel, auf die der Eintrag verweist und die es noch nicht gibt."""
@@ -122,10 +114,7 @@ class Extensions:
     def _secret(self, name: str) -> str:
         if os.environ.get(name):
             return os.environ[name]
-        try:
-            text = self.app.cfg.secrets_path.read_text(encoding="utf-8")
-        except OSError:
-            return ""
+        text = read_text(self.app.cfg.secrets_path)
         m = re.search(rf"^{re.escape(name)}=(.*)$", text, re.M)
         return m[1].strip().strip("\"'") if m else ""
 

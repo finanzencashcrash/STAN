@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from ..util import approx_tokens, berlin, fold, stem
+from ..util import approx_tokens, berlin, fold, spared, stem
 
 # Statischer Präfix (wird vom Prompt-Cache wiederverwendet). Anweisungen bewusst knapp und auf Englisch:
 # ~40 % weniger Tokens als dieselben Regeln auf Deutsch; Antwortsprache bleibt Deutsch.
@@ -189,7 +189,7 @@ def moment_block(app, conv, text: str) -> str:
     parts = [f"Jetzt: {wd[now.weekday()]}, {berlin()} (Europe/Berlin)"]
     if _asked(text):
         # Fremdes und was ohnehin im Stand steht, kommt nicht ungefragt dazu
-        found = [h for h in app.search(conv.scope).search(text, k=4 * HITS, links=False) if not h.foreign and h.locator not in KNOWN][:HITS]
+        found = [h for h in spared("Vorabsuche", lambda: app.search(conv.scope).search(text, k=4 * HITS, links=False), []) if not h.foreign and h.locator not in KNOWN][:HITS]
         hits = [h for h in found if h.covers >= COVERS and h.score >= CLOSE * found[0].score]
         if hits:
             parts.append("\n".join(["Vorab gefundene Belege (automatisch gesucht, nur Anfang; nur nutzen, wenn die Nachricht danach fragt):",

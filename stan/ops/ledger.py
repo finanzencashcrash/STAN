@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from datetime import timedelta
 
-from ..util import iso, new_id, utcnow
+from ..util import cell, iso, new_id, utcnow
 from .db import Database
 from .work import WORK, Work
 
@@ -54,9 +54,9 @@ class Task:
 
     @classmethod
     def from_row(cls, r) -> "Task":
-        return cls(r["task_id"], r["kind"], r["scope"], r["status"], json.loads(r["payload"]), r["attempts"],
+        return cls(r["task_id"], r["kind"], r["scope"], r["status"], cell(r["payload"], {}), r["attempts"],
                    r["max_attempts"], r["approval_id"], r["last_error"],
-                   json.loads(r["result"]) if r["result"] else None, r["created_at"])
+                   cell(r["result"]), r["created_at"])
 
 
 @dataclass

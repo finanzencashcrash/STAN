@@ -6,15 +6,14 @@ from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.journal import after
 from ..ops.trust import ORDERED, OWN, below
 from ..people import RIGHTS
-from ..util import phone, read_yaml
+from ..util import phone
 
 
 def contact_of(app, number: str) -> str | None:
     """Name des gespeicherten Kontakts mit genau dieser Nummer."""
-    for p in sorted(app.layout.contacts.glob("*.yaml")):
-        d = read_yaml(p, {}) or {}
-        if d.get("telefon") and phone(d["telefon"]) == phone(number):
-            return d.get("name") or p.stem
+    for ref, d in app.memory.contacts().items():
+        if d.get("telefon") and phone(str(d["telefon"])) == phone(number):
+            return d.get("name") or ref
     return (app.people.by_phone(number) or {}).get("name")
 
 

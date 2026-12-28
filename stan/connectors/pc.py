@@ -31,8 +31,8 @@ from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.journal import outside
 from ..ops.trust import DIRECT, LEVEL, PC_FREE
 from ..procs import finish
-from ..util import changing, clip, iso, sha256_bytes
-from ..wache import Guarded
+from ..util import atomic_write_bytes, changing, clip, iso, sha256_bytes
+from ..wache import ROOM, Guarded
 
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
                 ".config/borg", ".mozilla", ".thunderbird", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
@@ -102,16 +102,16 @@ class PC:
         """Ein fremdes Programm normal laufen lassen, nur ohne Blick auf Zugangsdaten, Browserprofile und STANs eigenen Speicher."""
         return [self.sandbox, "--bind", "/", "/", "--dev-bind", "/dev", "/dev", *self._hide(), "--die-with-parent", *argv] if self.sandbox else argv
 
-    def _argv(self, command: str, change: bool, area: bool = False) -> list[str]:
+    def _argv(self, command: str, change: bool, area: bool = False, swap: list[str] = ()) -> list[str]:
         if not self.sandbox:
             return ["/bin/bash", "-c", command]
         hide = self._hide()
         base = ["--bind", "/", "/", "--dev-bind", "/dev", "/dev"] if change and not area else self._look_only()
         if area:
             base += [y for x in self.work_folders() for y in ("--bind", str(x), str(x))]
-        return [self.sandbox, *base, *hide, "/bin/bash", "-c", command]
+        return [self.sandbox, *base, *hide, *swap, "/bin/bash", "-c", command]
 
-    def run(self, command: str, folder: str | None, change: bool, area: bool = False, minutes: int | None = None) -> dict:
+    def run(self, command: str, folder: str | None, change: bool, area: bool = False, minutes: int | None = None, swap: list[str] = ()) -> dict:
         if (area or not change) and not self.sandbox:
             raise PCError("Ohne bubblewrap gibt es keinen abgeschotteten Lesemodus")
         cwd = self.path(folder or "~")
@@ -120,7 +120,7 @@ class PC:
         keep = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL") + (("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SSH_AUTH_SOCK") if change and not area else ())
         env = {k: os.environ[k] for k in keep if k in os.environ} | {"HOME": str(self.home), "TERM": "dumb", "PAGER": "cat"}  # nie STANs eigene Zugangsdaten
         started, limit = time.monotonic(), minutes * 60 if minutes else self.cfg.timeout_s
-        p = subprocess.Popen(self._argv(command, change, area), cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(self._argv(command, change, area, swap), cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
         got, size = [], [0]
 
@@ -186,8 +186,7 @@ class PC:
         while p.exists() and p.read_bytes() != data:
             n += 1
             p = base.with_name(f"{base.stem} ({n}){base.suffix}")
-        p.write_bytes(data)
-        p.chmod(0o600)
+        atomic_write_bytes(p, data, mode=0o600)
         return p
 
     def bytes(self, p: Path) -> bytes:
@@ -228,19 +227,10 @@ class PC:
             old = self.bytes(p)
             keep = self.app.cfg.root / "pc-sicherung" / iso()[:10] / f"{sha256_bytes(old)[:12]}-{p.name}"
             keep.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            keep.write_bytes(old)
+            atomic_write_bytes(keep, old)
             (keep.parent / "liste.txt").open("a").write(f"{iso()} {keep.name} <- {p}\n")
             saved = str(keep)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".stan-", dir=p.parent)
-        tmp = Path(name)
-        with os.fdopen(fd, "wb") as f:
-            f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
-        if p.exists():
-            shutil.copymode(p, tmp)
-        else:
-            tmp.chmod(0o644)
-        os.replace(tmp, p)
+        atomic_write_bytes(p, text if isinstance(text, bytes) else text.encode("utf-8"), mode=p.stat().st_mode & 0o7777 if p.exists() else 0o644)
         return saved
 
 
@@ -250,7 +240,7 @@ def _unasked(app) -> bool:
     return not app.cfg.pc.ask and (LEVEL.get() >= DIRECT or PC_FREE.get())
 
 
-BROKE_ITSELF = "Damit würde STAN nicht mehr laufen, sein Programmordner ist wieder wie vorher: {}"
+BROKE_ITSELF = "Damit würde STAN nicht mehr richtig laufen, sein Programmordner ist deshalb wie vorher: {}\nGehören mehrere Dateien zusammen, ändere sie in einem Befehl."
 
 
 def _call(fn, *a):
@@ -260,16 +250,21 @@ def _call(fn, *a):
         raise OperationError(str(exc)) from exc
 
 
-def _own_program() -> Guarded:
+def _own_program(app) -> Guarded:
     from ..services.about import repo
-    return Guarded(repo())
+    return Guarded(repo(), app.cfg.root / ROOM if app.pc.sandbox else None)
 
 
 def _shell(app, a, scope):
     change, area = bool(a.get("aendern")), bool(a.get("bereich"))
-    own = _own_program() if change and not area else None  # im Arbeitsbereich ist der Programmordner ohnehin nur lesbar
-    out = outside(lambda: _call(app.pc.run, a["befehl"], a.get("ordner"), change, area, a.get("minuten")), harmless=not change)
-    if own and (why := own.undo_if_broken()):
+    own = _own_program(app) if change and not area else None  # im Arbeitsbereich ist der Programmordner ohnehin nur lesbar
+    try:
+        out = outside(lambda: _call(app.pc.run, a["befehl"], a.get("ordner"), change, area, a.get("minuten"), own.swap() if own else ()), harmless=not change)
+        why = own.settle() if own else ""
+    finally:
+        if own:
+            own.close()
+    if why:
         raise OperationError(f"{BROKE_ITSELF.format(why)}\nAusgabe des Befehls:\n{clip(out['ausgabe'], 1500)}")
     return OpResult(out, target_ref="pc")
 
@@ -298,6 +293,8 @@ def _checked(app, p: Path, data: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
         new = load_config(name)
+        if odd := [x for x in new.odd if x not in load_config(app.cfg.config_path).odd]:
+            raise OperationError(f"Das gilt so nicht, nichts geändert: {'; '.join(odd)}")
         if any(getattr(new.whatsapp, k) != getattr(app.cfg.whatsapp, k) for k in WHO) or new.web.password_hash != app.cfg.web.password_hash:
             raise OperationError("Wer Besitzer ist und wer schreiben darf, ändere ich nicht in den Einstellungen. Andere Personen mit eigenem Bereich: Werkzeug person was=anlegen")
     except OperationError:
@@ -347,10 +344,10 @@ def _write(app, a, scope):
     p, text = _new_text(app, a, scope)
     own = p == app.cfg.config_path.resolve()
     from ..services.about import repo
-    mine = _own_program() if p.suffix == ".py" and (root := repo()) and root / "stan" in p.parents else None
+    if (root := repo()) and root / "stan" in p.parents:  # das eigene Programm: erst in einer Kopie probieren
+        if why := Guarded(root, app.cfg.root / ROOM).rejects(str(p.relative_to(root / "stan")), text if isinstance(text, bytes) else text.encode("utf-8")):
+            raise OperationError(BROKE_ITSELF.format(why))
     saved = _call(app.pc.write, p, text)
-    if mine and (why := mine.undo_if_broken()):
-        raise OperationError(BROKE_ITSELF.format(why))
     return OpResult({"pfad": str(p), "byte" if isinstance(text, bytes) else "zeichen": len(text), **({"alte_fassung": "gesichert, zurückholen mit zurueck=true"} if saved else {}),
                      **({"hinweis": "Gilt nach dem Neustart: selbstkontrolle was=neustart dienst=stan, deine Antwort geht vorher raus."} if own else {})},
                     target_ref=f"pc:{p}")

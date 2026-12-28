@@ -20,7 +20,7 @@ from typing import Callable
 
 from ..documents.parsers import sniff_kind
 from ..ops.approvals import ALL_AT_ONCE, ApprovalError
-from ..util import clip, compact_ids
+from ..util import clip, compact_ids, spared
 from . import broker, commands, standing
 from .router import Route, route
 from .tools import TurnContext, tools_for
@@ -95,7 +95,7 @@ class Agent:
         reply.text += suffix
         if conv.role == "owner" and not reply.approvals and not text.startswith(("/", "!")):
             from ..services.reflect import news
-            reply.text += news(app)
+            reply.text += spared("Neues Gelerntes", lambda: news(app), "")
         if conv.role == "owner" and (st := app.people.working_for(conv.conv_id)) and st.get("auftrag"):  # eben begonnen: gleich anfangen
             app.people.work_for(conv.conv_id, st["pid"])
             first = self._for_person(conv, st["pid"], st["auftrag"], None, {**how, "quoted": None, "note": ""})

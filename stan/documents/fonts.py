@@ -12,6 +12,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from ..util import atomic_write_bytes
+
 log = logging.getLogger("stan.fonts")
 
 TWINS = {"arial": "Arimo", "helvetica": "Arimo", "liberation sans": "Arimo", "times new roman": "Tinos", "times": "Tinos", "liberation serif": "Tinos",
@@ -103,8 +105,6 @@ def _fetched(app, family: str) -> bool:
     folder().mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"\W+", "", family)
     for (weight, style), data in got.items():
-        tmp = folder() / f".{os.getpid()}.tmp"
-        tmp.write_bytes(data)
-        tmp.replace(folder() / f"{stem}-{weight}-{style}.ttf")
+        atomic_write_bytes(folder() / f"{stem}-{weight}-{style}.ttf", data)
     log.info("Schrift %s eingerichtet (%d Schnitte)", family, len(got))
     return True

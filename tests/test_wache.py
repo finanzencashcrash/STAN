@@ -47,9 +47,9 @@ def test_change_that_breaks_the_program_does_not_stay(e, program):
     c = ctx(e)
     c.role = "owner"
     out = run_tool(c, "pc_write", {"pfad": str(f), "inhalt": "def tick():\n    if 1:\n    return 2\n"})
-    assert "wieder wie vorher" in out and f.read_text() == good
+    assert "wie vorher" in out and f.read_text() == good
     out = run_tool(c, "pc_shell", {"befehl": f"echo '   kaputt(' >> {f}; echo x > {program}/stan/neu.py", "aendern": True})
-    assert "wieder wie vorher" in out and f.read_text() == good and not (program / "stan" / "neu.py").exists()
+    assert "wie vorher" in out and f.read_text() == good and not (program / "stan" / "neu.py").exists()
     out = run_tool(c, "pc_write", {"pfad": str(f), "inhalt": "def tick():\n    return 2\n"})
     assert "erledigt" in out and "return 2" in f.read_text()
 

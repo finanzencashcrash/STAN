@@ -212,7 +212,8 @@ class LLMClient:
     WAIT_S = 180       # so lange wartet ein Gespräch, wenn das Modell neu startet (Laden dauert bis zu zwei Minuten)
     MAX_INTERRUPTS = 5  # danach läuft eine Hintergrundanfrage zu Ende, sonst käme sie an einem gesprächigen Tag nie durch
 
-    def __init__(self, cfg: LLMConfig):
+    def __init__(self, cfg: LLMConfig, quality: Callable | None = None):
+        self.quality = quality  # Hier geht durch, was das Modell schreibt, bevor es jemand zu sehen bekommt
         self.cfg = cfg
         self._gen_lock = threading.Lock()  # ein generativer Job gleichzeitig
         self._count_lock = threading.Lock()
@@ -246,8 +247,15 @@ class LLMClient:
     def chat(self, messages: list[dict], *, slot: int | None = None, max_tokens: int | None = None,
              temperature: float | None = None, json_schema: dict | None = None,
              on_token: Callable[[str], None] | None = None, stop: list[str] | None = None,
-             priority: str = "interactive", wait_s: float | None = None, preempt: bool = True, think: int = 0) -> Completion:
-        """think: So viele Token darf das Modell vorher überlegen (0 = gar nicht). Der Gesprächsanfang im Zwischenspeicher bleibt dabei gültig."""
+             priority: str = "interactive", wait_s: float | None = None, preempt: bool = True, think: int = 0, checked: str = "") -> Completion:
+        """think: So viele Token darf das Modell vorher überlegen (0 = gar nicht). Der Gesprächsanfang im Zwischenspeicher bleibt dabei gültig.
+        checked: wie bei json. Ohne die Angabe ist der Text geprüft und berichtigt."""
+        comp = self._chat(messages, slot=slot, max_tokens=max_tokens, temperature=temperature, json_schema=json_schema, on_token=on_token, stop=stop, priority=priority, wait_s=wait_s, preempt=preempt, think=think)
+        if json_schema is None and self.quality and not checked and comp.text and comp.finish_reason != "length":
+            comp.text = self.quality().fixed([*messages, {"role": "assistant", "content": comp.text}], comp.text, slot=slot, priority=priority, wait_s=wait_s)
+        return comp
+
+    def _chat(self, messages: list[dict], *, slot, max_tokens, temperature, json_schema, on_token, stop, priority: str, wait_s, preempt: bool, think: int) -> Completion:
         if slot is None and priority != "interactive":
             slot = background_slot(self.cfg.slots)  # sonst verdrängt Hintergrundarbeit den Prompt-Cache des Chats
         body: dict = {
@@ -550,9 +558,15 @@ class LLMClient:
         return self._completion(text, last, finish, t0)
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
-             priority: str = "interactive", wait_s: float | None = None, on_text: Callable[[str | None], None] | None = None) -> dict:
+             priority: str = "interactive", wait_s: float | None = None, on_text: Callable[[str | None], None] | None = None, checked: str = "") -> dict:
         """on_text bekommt den Text einer Antwort schon beim Schreiben. Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten).
-        Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
+        Was zurückkommt, ist geprüft und, wo nötig, berichtigt. Prüft es der Aufrufer selbst, weil er mehr weiß (Quellen, Empfänger, Dateiart), nennt checked, wo das geschieht.
+        Wer nichts sagt, bekommt die Prüfung: Vergessen kann man sie nicht (stan/doors.py)."""
+        d = self._record(messages, schema, slot=slot, max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text)
+        return d if checked or not self.quality else self.quality().record(messages, schema, d, slot=slot, priority=priority, wait_s=wait_s)
+
+    def _record(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text: Callable[[str | None], None] | None) -> dict:
+        """Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
         before = None
         for n in range(3):
             ask, odd = messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}], None
@@ -591,10 +605,10 @@ class LLMClient:
             got.text = json.loads('"' + re.sub(r'(?<!\\)((?:\\\\)*)\\(u[0-9a-fA-F]{0,3})?$', r"\1", got.text[begun.end():]) + '"', strict=False)
         return got
 
-    def text_in(self, messages: list[dict], schema: dict, **kw) -> Completion:
+    def text_in(self, messages: list[dict], schema: dict, *, checked: str = "", **kw) -> Completion:
         """Ein langer Text in einem Datensatz, geprüft wie jede strukturierte Ausgabe. Reicht nur der Platz nicht, kommt der Anfang zurück (finish_reason length)."""
         try:
-            return Completion(text=json.dumps(self.json(messages, schema, **kw), ensure_ascii=False), finish_reason="stop")
+            return Completion(text=json.dumps(self.json(messages, schema, checked=checked, **kw), ensure_ascii=False), finish_reason="stop")
         except LLMBadOutput as exc:
             if not exc.partial:
                 raise

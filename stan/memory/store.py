@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from ..paths import Layout, check_scope
-from ..util import (dump_yaml, iso, join_frontmatter, new_id, read_yaml, sha256_bytes, sha256_file,
+from ..util import (dump_yaml, iso, join_frontmatter, new_id, read_text, read_yaml, sha256_bytes, sha256_file,
                     split_frontmatter, canonical_json)
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{2,80}$")
@@ -24,28 +24,32 @@ def event_hash(ev: dict) -> str:
     return sha256_bytes(canonical_json(ev).encode())
 
 
+CONTACT = {"name": "", "telefon": ""}
+EVENTS = {"events": [{"event_id": "", "date": "", "description": ""}]}
+
+
 class MemoryStore:
     def __init__(self, layout: Layout):
         self.L = layout
 
     # ---------- Identity / Ontology ----------
     def identity(self) -> dict:
-        return read_yaml(self.L.identity, {}) or {}
+        return read_yaml(self.L.identity, {}, {"goals": [""], "preferences": {}, "decision_principles": [""], "name": ""}) or {}
 
     def ontology(self) -> dict:
-        return read_yaml(self.L.ontology, {}) or {}
+        return read_yaml(self.L.ontology, {}, {"core_domains": {}}) or {}
 
     def ontology_terms(self) -> set[str]:
         terms: set[str] = set()
         for dom, items in (self.ontology().get("core_domains") or {}).items():
             terms.add(dom)
-            terms.update(items or [])
+            terms.update(x for x in items if isinstance(x, str)) if isinstance(items, list) else None
         return terms
 
     # ---------- Active / Projects ----------
     def active_context(self) -> str:
         p = self.L.active_context
-        return p.read_text(encoding="utf-8") if p.exists() else ""
+        return read_text(p, "")
 
     # ---------- Merkliste („merk dir …“): kurze Fakten und Vorlieben, stehen immer im Prompt ----------
     def facts_path(self, scope: str = "owner") -> Path:
@@ -57,7 +61,7 @@ class MemoryStore:
             return []
         rx = re.compile(r"^- \[(N\d+)\] (.*?)(?: \((\d{4}-\d{2}-\d{2})\))?$")
         return [{"id": m.group(1), "text": m.group(2), "date": m.group(3)}
-                for m in (rx.match(l) for l in p.read_text(encoding="utf-8").splitlines()) if m]
+                for m in (rx.match(l) for l in read_text(p).splitlines()) if m]
 
     def open_items(self) -> list[tuple[str, str]]:
         """Einträge des aktiven Kontexts als (Abschnitt, Text)."""
@@ -73,8 +77,12 @@ class MemoryStore:
         out = {}
         if self.L.projects.exists():
             for p in sorted(self.L.projects.glob("*.md")):
-                out[p.stem] = p.read_text(encoding="utf-8")
+                out[p.stem] = read_text(p)
         return out
+
+    def contacts(self) -> dict[str, dict]:
+        """Alle Kontakte nach Kennung. Was sich nicht lesen lässt, fehlt allein."""
+        return {p.stem: d for p in sorted(self.L.contacts.glob("*.yaml")) if (d := read_yaml(p, {}, CONTACT))}
 
     def project_path(self, project_id: str) -> Path:
         if not ID_RE.match(project_id):
@@ -90,16 +98,19 @@ class MemoryStore:
         files = [self.events_file(scope, year)] if year else sorted(d.glob("*.yaml")) if d.exists() else []
         out: list[dict] = []
         for f in files:
-            data = read_yaml(f, {}) or {}
-            out.extend(data.get("events") or [])
+            out.extend(self.events_in(f))
         return out
+
+    @staticmethod
+    def events_in(path: Path) -> list[dict]:
+        return read_yaml(path, {}, EVENTS).get("events") or []
 
     def find_event(self, scope: str, event_id: str) -> tuple[Path, dict] | None:
         d = self.L.events_dir(scope)
         if not d.exists():
             return None
         for f in sorted(d.glob("*.yaml")):
-            for ev in (read_yaml(f, {}) or {}).get("events") or []:
+            for ev in self.events_in(f):
                 if ev.get("event_id") == event_id:
                     return f, ev
         return None
@@ -127,7 +138,7 @@ class MemoryStore:
 
     def decisions(self, scope: str = "owner") -> list[dict]:
         d = self.L.decisions_dir(scope)
-        return [read_yaml(p, {}) for p in sorted(d.glob("*.yaml"))] if d.exists() else []
+        return [x for p in sorted(d.glob("*.yaml")) if (x := read_yaml(p, {}))] if d.exists() else []
 
     # ---------- Knowledge ----------
     def knowledge_path(self, scope: str, knowledge_id: str) -> Path:
@@ -139,14 +150,14 @@ class MemoryStore:
         p = self.knowledge_path(scope, knowledge_id)
         if not p.exists():
             return None
-        return split_frontmatter(p.read_text(encoding="utf-8"))
+        return split_frontmatter(read_text(p))
 
     def knowledge_list(self, scope: str = "owner") -> list[dict]:
         d = self.L.knowledge_dir(scope)
         out = []
         if d.exists():
             for p in sorted(d.glob("*.md")):
-                meta, _ = split_frontmatter(p.read_text(encoding="utf-8"))
+                meta, _ = split_frontmatter(read_text(p))
                 out.append(meta)
         return out
 

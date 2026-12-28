@@ -22,7 +22,7 @@ from functools import cached_property
 
 from ..llm.client import LLMError, LLMUnavailable
 from ..ops.work import DUTY, PATIENT, WORK, Later
-from ..util import clip, iso, new_id, phone
+from ..util import cell, clip, iso, new_id, phone
 
 log = logging.getLogger("stan.channels")
 
@@ -240,8 +240,8 @@ class ChannelHub:
     def owner_address(self) -> str | None:
         cfg, wa = self.app.cfg.whatsapp, self.get("whatsapp")
         if row := self.app.db.one("SELECT value FROM meta WHERE key='wa_owner_chat'"):
-            d = json.loads(row["value"])
-            if d["peer"] in cfg.owner_numbers or d["self"] and cfg.self_chat:  # gilt nur, solange dieser Chat noch als Owner zählt
+            d = cell(row["value"], {})
+            if d.get("chat") and (d.get("peer") in cfg.owner_numbers or d.get("self") and cfg.self_chat):  # gilt nur, solange dieser Chat noch als Owner zählt
                 return d["chat"]
         return wa.owner_target() if hasattr(wa, "owner_target") else (cfg.owner_numbers[:1] or [None])[0]
 

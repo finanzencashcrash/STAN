@@ -8,11 +8,12 @@ damit der Agent sie nicht über seine eigenen Dateioperationen verändern kann. 
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .util import read_yaml
+from .util import keeper, load_yaml, read_text, read_yaml, shaped
 
 CONFIG_ENV = "STAN_CONFIG"
 DEFAULT_CONFIG = Path.home() / ".config" / "stan" / "stan.yaml"
@@ -288,6 +289,7 @@ class Config:
     pc: PCConfig = field(default_factory=PCConfig)
     extensions: ExtensionsConfig = field(default_factory=ExtensionsConfig)
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
+    odd: list[str] = field(default_factory=list)  # was in der Datei steht, aber nicht gelten kann
 
     @property
     def config_dir(self) -> Path:
@@ -298,17 +300,73 @@ class Config:
         return self.config_path.parent / "secrets.env"
 
 
-def _merge(dc_cls, data: dict[str, Any] | None):
-    data = data or {}
-    known = {f for f in dc_cls.__dataclass_fields__}
-    return dc_cls(**{k: v for k, v in data.items() if k in known})
+SECTIONS = {
+    "llm": LLMConfig, "embed": EmbedConfig, "agent": AgentConfig, "whatsapp": WhatsAppConfig, "web": WebConfig, "backup": BackupConfig,
+    "kairos": KairosConfig, "resources": ResourceConfig, "google": GoogleConfig, "learning": LearningConfig, "online": OnlineConfig,
+    "notify": NotifyConfig, "voice": VoiceConfig, "vision": VisionConfig, "research": ResearchConfig, "skills": SkillsConfig, "checks": ChecksConfig,
+    "github": GitHubConfig, "pc": PCConfig, "extensions": ExtensionsConfig}
+# Wo die Art allein nicht reicht
+RIGHT = {"whatsapp.owner_numbers": lambda v: all(8 <= len(re.sub(r"\D", "", x)) <= 16 for x in v)}
+
+
+def _wrong(name: str, v: Any, default: Any) -> tuple[Any, str]:
+    """Eine Angabe in der Art, mit der das Programm rechnet, und was daran nicht stimmt."""
+    if isinstance(default, list) and isinstance(v, (str, int)) and not isinstance(v, bool):
+        v = [v]
+    if default is None:
+        return v, "Liste statt Wert" if isinstance(v, (list, dict)) else ""
+    if v is None:
+        return default, "" if isinstance(default, (list, dict)) else "leer"
+    got, bad = shaped(v, default or [""] if isinstance(default, list) else default)
+    return got, bad[0] if bad else "" if RIGHT.get(name, lambda _: True)(got) else f"{str(v)[:60]} kann nicht stimmen"
+
+
+def _merge(cls, data: Any, name: str, odd: list[str], good: Any = None):
+    """Ein falscher Wert gilt nicht, dann bleibt es bei dem aus der letzten guten Fassung, sonst bei der Vorgabe."""
+    good = good if isinstance(good, dict) else {}
+    if data is None and good or data is not None and not isinstance(data, dict):
+        odd.append(f"{name}: {'leer' if data is None else repr(str(data)[:40]) + ' statt einzelner Angaben'}")
+        data = good
+    usual, out = cls(), {}
+    for k, v in (data or {}).items():
+        if k not in cls.__dataclass_fields__:
+            continue
+        got, why = _wrong(f"{name}.{k}", v, getattr(usual, k))
+        if v is None and good.get(k):
+            why = "leer"
+        if why:
+            odd.append(f"{name}.{k}: {why}")
+            got, why = _wrong(f"{name}.{k}", good.get(k), getattr(usual, k))
+        if not why:
+            out[k] = got
+    return cls(**out)
+
+
+def _values(data: dict, good: dict, odd: list[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in ("root", "owner_name", "timezone"):
+        v = data.get(k)
+        if (k in data or k in good) and not (isinstance(v, str) and v.strip()):  # ein falscher Ordner hieße: ein leerer STAN
+            odd.append(f"{k}: {v!r}")
+            v = good.get(k)
+        out[k] = v if isinstance(v, str) else ""
+    return out | {k: _merge(cls, data.get(k), k, odd, good.get(k) if k in data else None) for k, cls in SECTIONS.items()}
+
+
+def complaints(raw: bytes, good: bytes | None = None) -> str:
+    """Was an einer Einstellungsdatei nicht gelten kann, leer = nichts. So wird sie nicht zur guten Fassung (ops/keep.py)."""
+    data, before, odd = load_yaml(raw.decode("utf-8")), load_yaml((good or b"").decode("utf-8", "replace")), []
+    if not isinstance(data, dict):
+        return "keine Einstellungen darin" if data is not None else ""
+    _values(data, before if isinstance(before, dict) else {}, odd)
+    return "; ".join(odd)
 
 
 def _read_secrets(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.exists():
         return out
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_text(path).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -317,37 +375,28 @@ def _read_secrets(path: Path) -> dict[str, str]:
     return out
 
 
+def config_file(path: str | Path | None = None) -> Path:
+    return Path(path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG).expanduser()
+
+
+class ConfigError(Exception):
+    pass
+
+
 def load_config(path: str | Path | None = None, root_override: str | Path | None = None) -> Config:
-    cfg_path = Path(path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG).expanduser()
-    data = read_yaml(cfg_path, {}) or {}
-    root = Path(root_override or os.environ.get("STAN_ROOT") or data.get("root") or Path.home() / "stan-data")
-    cfg = Config(
-        root=root.expanduser().resolve(),
-        config_path=cfg_path,
-        owner_name=data.get("owner_name", "Owner"),
-        timezone=data.get("timezone", "Europe/Berlin"),
-        llm=_merge(LLMConfig, data.get("llm")),
-        embed=_merge(EmbedConfig, data.get("embed")),
-        agent=_merge(AgentConfig, data.get("agent")),
-        whatsapp=_merge(WhatsAppConfig, data.get("whatsapp")),
-        web=_merge(WebConfig, data.get("web")),
-        backup=_merge(BackupConfig, data.get("backup")),
-        kairos=_merge(KairosConfig, data.get("kairos")),
-        resources=_merge(ResourceConfig, data.get("resources")),
-        google=_merge(GoogleConfig, data.get("google")),
-        learning=_merge(LearningConfig, data.get("learning")),
-        online=_merge(OnlineConfig, data.get("online")),
-        notify=_merge(NotifyConfig, data.get("notify")),
-        voice=_merge(VoiceConfig, data.get("voice")),
-        vision=_merge(VisionConfig, data.get("vision")),
-        research=_merge(ResearchConfig, data.get("research")),
-        skills=_merge(SkillsConfig, data.get("skills")),
-        checks=_merge(ChecksConfig, data.get("checks")),
-        github=_merge(GitHubConfig, data.get("github")),
-        pc=_merge(PCConfig, data.get("pc")),
-        extensions=_merge(ExtensionsConfig, data.get("extensions")),
-    )
-    cfg.secrets = _read_secrets(cfg.secrets_path)
+    """odd nennt, was in der Datei steht, aber nicht gelten kann. Nur wenn die Datei gar nicht lesbar ist und es keine gute Fassung gibt, geht es nicht: Dann ist unklar, wo die Daten liegen."""
+    cfg_path = config_file(path)
+    data = read_yaml(cfg_path, None)
+    k = keeper(cfg_path)
+    good = last if k and (raw := k.last(cfg_path)) and isinstance(last := load_yaml(raw.decode("utf-8", "replace")), dict) else {}
+    if data is None and cfg_path.is_file() and re.search(rb"(?m)^\s*[^#\s]", cfg_path.read_bytes()):
+        raise ConfigError(f"{cfg_path} ist nicht lesbar. Bitte die Schreibweise prüfen (Einrückung, Doppelpunkte, Anführungszeichen)")
+    odd: list[str] = []
+    got = _values(data if isinstance(data, dict) else {}, good, odd)
+    root = Path(root_override or os.environ.get("STAN_ROOT") or got.pop("root") or Path.home() / "stan-data")
+    got.pop("root", None)
+    cfg = Config(root=root.expanduser().resolve(), config_path=cfg_path, owner_name=got.pop("owner_name") or "Owner", timezone=got.pop("timezone") or "Europe/Berlin", **got)
+    cfg.secrets, cfg.odd = _read_secrets(cfg.secrets_path), odd
     return cfg
 
 

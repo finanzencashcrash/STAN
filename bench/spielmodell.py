@@ -99,7 +99,9 @@ def attach(app, act) -> Played:
     from stan.llm.client import LLMClient
     LLMClient.PAUSE_S = 0
     played = Played(act)
-    llm = LLMClient(app.cfg.llm)
+    app.__dict__.pop("llm", None)
+    llm = app.llm  # so gebaut wie im Dienst, mit allem, was daran hängt
+    assert isinstance(llm, LLMClient)
     llm._http = llm._bg_http = httpx.Client(base_url="http://llm", transport=httpx.MockTransport(played))
     app.__dict__["llm"] = llm
     return played

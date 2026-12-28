@@ -14,7 +14,6 @@ import shutil
 import socket
 import statistics
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +21,7 @@ from pathlib import Path
 import httpx
 
 from ..procs import finish
+from ..util import atomic_write_text
 
 UNIT = "stan-llm"
 GAIN = 1.03  # darunter ist es Messrauschen
@@ -88,11 +88,7 @@ def write_env(path: Path, values: dict[str, str]) -> Path:
         else:
             lines.append(line)
     lines += [f'{k}="{v}"' for k, v in left.items()]
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-    shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    atomic_write_text(path, "\n".join(lines) + "\n", mode=path.stat().st_mode & 0o7777)
     return old
 
 

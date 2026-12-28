@@ -33,7 +33,7 @@ def refresh(app) -> bool:
     mark = f"{slot}:{sha256_bytes(repr(messages).encode())}"
     if getattr(app, "warm_mark", None) == mark:
         return False
-    app.llm.chat(messages, slot=slot, max_tokens=1, priority="ahead", wait_s=300)
+    app.llm.chat(messages, slot=slot, max_tokens=1, priority="ahead", wait_s=300, checked="liest nur voraus, schreibt nichts")
     app.warm_mark = mark
     return True
 
@@ -63,7 +63,7 @@ def _startup(app, wait_s: float) -> dict:
         if cfg.warmup and slot < max(1, cfg.slots - 1) and not app.sessions.latest("owner", "owner"):  # der letzte Slot gehört der Hintergrundarbeit
             try:
                 app.llm.chat([{"role": "system", "content": system}, {"role": "user", "content": "."}],
-                             slot=slot, max_tokens=1, priority="background", preempt=False)
+                             slot=slot, max_tokens=1, priority="background", preempt=False, checked="liest nur voraus, schreibt nichts")
                 out["vorgewärmt"].append(slot)
             except Exception as exc:
                 log.info("Vorwärmen Slot %s fehlgeschlagen: %s", slot, exc)

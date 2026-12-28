@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..sqlite import Connection
-from ..util import iso, utcnow
+from ..util import cell, iso, utcnow
 
 SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, received_at TEXT NOT NULL)",
@@ -68,7 +68,7 @@ class KairosStore:
     def pending_items(self) -> list[dict]:
         with self.lock:
             rows = self.conn.execute("SELECT id, kind, payload FROM outbox WHERE delivered_at IS NULL ORDER BY created_at").fetchall()
-        return [{"id": r["id"], "kind": r["kind"], **json.loads(r["payload"])} for r in rows]
+        return [{"id": r["id"], "kind": r["kind"], **cell(r["payload"], {})} for r in rows]
 
     def withdraw(self, item_id: str) -> bool:
         """Vorgemerktes zurücknehmen, solange Kairos es noch nicht geholt hat."""

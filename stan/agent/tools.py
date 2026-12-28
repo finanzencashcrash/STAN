@@ -313,8 +313,7 @@ def t_memory(ctx, a):
         return _fmt([{k: d.get(k) for k in ("decision_id", "date", "domain", "title", "result_status", "review_date")}
                      for d in app.memory.decisions(ctx.scope)[::-1]])
     if what == "contacts":
-        from ..util import read_yaml
-        return _fmt([{k: v for k, v in (read_yaml(p, {}) or {}).items() if k not in ("updated_at", "contact_id")} for p in sorted(app.layout.contacts.glob("*.yaml"))])
+        return _fmt([{k: v for k, v in d.items() if k not in ("updated_at", "contact_id")} for d in app.memory.contacts().values()])
     if what == "identity":
         return _fmt(app.memory.identity())
     return "unbekannt"

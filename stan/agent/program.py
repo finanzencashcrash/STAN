@@ -358,7 +358,7 @@ THINK_TOKENS = 1600  # bei 14 Token je Sekunde knapp zwei Minuten
 
 def think(llm, messages: list[dict], budget: int = THINK_TOKENS, **how) -> str:
     """Eine Frage mit Bedenkzeit. Sonst antwortet das Modell sofort, weil es sich bei Alltäglichem lange im Kreis dreht; hier hat es ein festes Maß dafür."""
-    return llm.chat(messages, max_tokens=budget + 700, think=budget, **how).text
+    return llm.chat(messages, max_tokens=budget + 700, think=budget, checked="nur Notizen, geprüft wird die Antwort danach", **how).text
 
 
 def ponder(llm, messages: list[dict], question: str, n_ctx: int, **how) -> str:

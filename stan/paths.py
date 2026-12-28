@@ -12,7 +12,7 @@ import re
 import stat
 from pathlib import Path, PurePosixPath
 
-from .util import changing, disk_full
+from .util import changing, disk_full, kept
 
 SCOPE_RE = re.compile(r"^(owner|person_[a-z0-9_]{1,40})$")
 
@@ -119,6 +119,7 @@ def safe_write_bytes(base: Path, rel: str | os.PathLike, data: bytes, *, exclusi
         else:
             os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         os.fsync(dfd)
+        kept(base.joinpath(*parts), data)
     except BaseException as exc:
         try:
             os.unlink(tmp, dir_fd=dfd)

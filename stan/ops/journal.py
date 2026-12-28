@@ -19,7 +19,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from ..util import RUN, iso, new_id, utcnow
+from ..util import RUN, iso, keeper, new_id, utcnow
 
 log = logging.getLogger("stan.journal")
 BIG = 1024 * 1024  # größere Dateien liegen als Kopie daneben statt in der Datenbank
@@ -218,6 +218,8 @@ class Journal:
 
     def _restore(self, r) -> None:
         p = Path(r["ort"])
+        if k := keeper(p):
+            k.touch(p)
         try:
             if r["art"] == "kopie":
                 shutil.copyfile(self.big / bytes(r["vorher"]).decode(), p.with_name(p.name + ".zurueck"))
@@ -229,6 +231,8 @@ class Journal:
                 return
             os.chmod(p.with_name(p.name + ".zurueck"), r["nr"] or 0o640)
             os.replace(p.with_name(p.name + ".zurueck"), p)
+            if k and r["vorher"] is not None and r["art"] != "kopie":
+                k.good(p, bytes(r["vorher"]))
         except OSError as exc:
             log.warning("%s nicht zurückgeholt: %s", p, exc)
 

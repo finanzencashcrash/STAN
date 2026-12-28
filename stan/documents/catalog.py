@@ -16,6 +16,17 @@ from ..util import file_mark, read_yaml
 SWEEP_S = 1.0  # spätestens dann fällt auch auf, was jemand von Hand in einer Datei geändert hat
 
 
+# Worauf sich das Programm bei jedem Dokument verlässt
+RECORD = {"document_id": "", "original_sha256": "", "filename": "", "title": "", "source_kind": "", "status": "", "received_at": "", "doc_type": "", "aliases": [""], "warnings": [""], "dataset_ids": [""],
+          "knowledge_ids": [""], "provenance": [{"source?": {}, "received_at?": "", "filename?": ""}], "superseded_by": "", "supersedes": "", "original_path": ""}
+
+
+def record(path: Path) -> dict:
+    """Die Karteikarte eines Dokuments. Ist sie nicht zu retten, fehlt dieses eine Dokument, nicht die ganze Ablage."""
+    m = read_yaml(path, {}, RECORD)
+    return m if m.get("document_id") == path.stem and m.get("original_sha256") else {}
+
+
 class Catalog:
     def __init__(self, folder: Path):
         self.folder = folder
@@ -64,7 +75,7 @@ class Catalog:
                     if old and old[0] == now:
                         seen[entry.name] = old
                     else:
-                        seen[entry.name] = (now, read_yaml(Path(entry.path), {}))
+                        seen[entry.name] = (now, record(Path(entry.path)))
                         dirty = True
             if dirty or len(seen) != len(self._files):
                 self._files = seen

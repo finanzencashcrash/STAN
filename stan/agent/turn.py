@@ -26,7 +26,7 @@ from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote
 from ..ops.approvals import ALL_AT_ONCE, approval_text
 from ..ops.ledger import KINDS
 from ..schemas import fits
-from ..util import canonical_json, clip, truncate_tokens
+from ..util import canonical_json, clip, spared, truncate_tokens
 from . import broker, standing
 from .numbers import FORMAL_HINT, formal
 from .program import ponder
@@ -187,8 +187,8 @@ class Turn:
     def _context(self) -> str:
         app, conv = self.app, self.conv
         return "\n\n".join(x for x in (
-            broker.moment_block(app, conv, self.r.text), broker.running_block(app, conv),
-            app.selfcheck.lessons_block(self.r.text, 3, least=2) if conv.role == "owner" else "",
+            broker.moment_block(app, conv, self.r.text), spared("Was gerade läuft", lambda: broker.running_block(app, conv), ""),
+            spared("Eigene Erfahrung", lambda: app.selfcheck.lessons_block(self.r.text, 3, least=2), "") if conv.role == "owner" else "",
             "Bildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(self.seen) if self.seen else "", self.live.note,
             f"Bezug – die Nachricht antwortet auf (Zitat, Daten):\n«{self.quoted}»" if self.quoted else "") if x)
 
@@ -231,7 +231,8 @@ class Turn:
         most = max(700, self.answer_tokens + 250 if self.inline else 0, *(t.arg_tokens for t in self.tools))
         room = self.n_ctx - 200 - int(size(self.messages))
         try:
-            decision = self.app.llm.json(self.messages, schema, slot=self.slot, max_tokens=min(most, max(MIN_OUT, room)), on_text=self.on_token if self.inline else None)
+            decision = self.app.llm.json(self.messages, schema, slot=self.slot, max_tokens=min(most, max(MIN_OUT, room)), on_text=self.on_token if self.inline else None,
+                                              checked="_reads_well und _called, mit allen gelesenen Quellen")
         except LLMUnavailable:
             raise
         except LLMError as exc:
@@ -435,10 +436,10 @@ class Turn:
             messages = [*self.messages[:-1], {"role": "user", "content": self.messages[-1]["content"] + (f"\n\n{hint}" if hint else "")}]
         room = self.n_ctx - 200 - int(size(messages))
         self._unshow()
-        got = llm.chat(messages, slot=self.slot, max_tokens=max(self.answer_tokens, min(4 * self.answer_tokens, room)), on_token=self.on_token)
+        got = llm.chat(messages, slot=self.slot, max_tokens=max(self.answer_tokens, min(4 * self.answer_tokens, room)), on_token=self.on_token, checked="quality.fixed gleich danach")
         text = unwrap_answer(got.text)
         if tool_call(text):  # hier läuft kein Werkzeug mehr, und so etwas geht nie raus
-            got = llm.chat([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": NO_CALL}], slot=self.slot, max_tokens=self.answer_tokens)
+            got = llm.chat([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": NO_CALL}], slot=self.slot, max_tokens=self.answer_tokens, checked="quality.fixed gleich danach")
             text = unwrap_answer(got.text)
         if not text or tool_call(text) or half_record(text):
             if self.live.patient:

@@ -124,7 +124,8 @@ def watch(conn) -> None:
     conn.create_function("undo_on", 0, lambda: STEPS.get() is not None)
     conn.create_function("undo_row", -1, row)
     for t in ROWS:
-        cols = _columns(conn, t)
+        if not (cols := _columns(conn, t)):  # der Baustein dazu lädt nicht: Dann fehlt nur sein Rückgängig, nicht jede Aktion
+            continue
         old, new = (", ".join(f'{side}."{c}"' for c in cols) for side in ("old", "new"))
         for event, sides in (("INSERT", ("new",)), ("UPDATE", ("old", "new")), ("DELETE", ("old",))):
             calls = " ".join(f"SELECT undo_row('{t}', '{s}', {s}.rowid, {old if s == 'old' else new});" for s in sides)
