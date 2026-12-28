@@ -206,16 +206,17 @@ def _elsewhere(ctx) -> str:
 
 def t_search(ctx, a):
     other = _elsewhere(ctx)
-    only = f"Hier stehen nur Dokumente und Wissen. Passt nichts, dort nachsehen: {other}." if other else ""
+    only = f"Mails und Termine stehen hier nur, soweit STAN sie schon gesehen hat. Fehlt etwas oder zählt der heutige Stand, dort nachsehen: {other}." if other else ""
     hits = ctx.app.search(ctx.scope).search(a["query"], k=a.get("k", 6), document_ids=a.get("document_ids") or None)
     if not hits:
         return _fmt({"treffer": [], "hinweis": "Keine Belege gefunden. Andere Begriffe versuchen oder das Dokument direkt mit "
                                                "read_document lesen; sonst die Lücke benennen, nicht raten. " + only})
     out = []
-    hits = [h for h in hits if h.score >= 0.35 * hits[0].score]  # weit abgeschlagen heißt: hat mit der Frage nichts zu tun
+    hits = [h for h in hits if h.via or h.score >= 0.35 * hits[0].score]  # weit abgeschlagen heißt: hat mit der Frage nichts zu tun. Verbundenes hat, auch wenn dort andere Wörter stehen
     for n, h in enumerate(hits):  # die besten ausführlich, von den übrigen die Stelle um den Treffer: Jedes Stück zu viel kostet Lesezeit
         ctx.touch(h.document_id)
-        out.append({"beleg": h.cite(), "titel": h.title, **({"status": h.status} if h.status != "active" else {}),
+        ctx.foreign = ctx.foreign or h.foreign or _others_wrote(ctx, h.document_id)
+        out.append({"beleg": h.cite(), "titel": h.title, **({"status": h.status} if h.status != "active" else {}), **({"verbunden_mit": h.via} if h.via else {}),
                     "text": h.excerpt(900 if n < 2 else 420)})
     return _fmt({"treffer": out, **({"hinweis": only} if only else {})})
 
@@ -357,14 +358,20 @@ def direct(ctx) -> bool:
 OWN_SOURCES = {"whatsapp", "web", "cli", "pc", "inbox", "erstellt", "bearbeitet", "skill"}
 
 
-def _read_from(ctx, document_id: str) -> None:
-    """Merken, ob ein gelesenes Dokument vom Owner kommt oder von anderen (Mailanhang, Recherche)."""
+def _others_wrote(ctx, document_id: str | None) -> bool:
+    """Kommt dieses Dokument von anderen (Mailanhang, Recherche)?"""
+    if not document_id:
+        return False
     m = ctx.app.documents.manifest(ctx.scope, document_id) or {}
-    src = [p.get("source") or {} for p in m.get("provenance") or []]
-    if any(s.get("kind") == "table_edit" or s.get("channel") in OWN_SOURCES for s in src):
-        ctx.own = True
-    else:
+    return not any(s.get("kind") == "table_edit" or s.get("channel") in OWN_SOURCES for s in (p.get("source") or {} for p in m.get("provenance") or []))
+
+
+def _read_from(ctx, document_id: str) -> None:
+    """Merken, ob ein gelesenes Dokument vom Owner kommt oder von anderen."""
+    if _others_wrote(ctx, document_id):
         ctx.foreign = True
+    else:
+        ctx.own = True
 
 
 def t_task_done(ctx, a):
@@ -1265,7 +1272,7 @@ def _skill_def_schema(c) -> dict:
 
 
 TOOLS: dict[str, Tool] = {t.name: t for t in [
-    Tool("search", "Suche in gespeicherten Dokumenten und Wissen (nicht in Mails, Kalender oder Chat). Liefert Belege mit Fundstelle.",
+    Tool("search", "Sucht in allem Gespeicherten zugleich: Dokumente, Wissen, Bewerbungen, Verträge, Kontakte, Projekte, bekannte Mails und Termine.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": S, "document_ids": {"type": "array", "items": {"enum": _doc_ids(c)}, "maxItems": 5}}}, t_search),
     Tool("read_document", "Dokument lesen (auch Tabellen, Scans und Bilder). Ohne locator ab Anfang; lange Texte mit offset weiterlesen. frage: Bild daraufhin noch einmal ansehen. "

@@ -507,7 +507,7 @@ def test_german_compounds_and_endings_are_found(e):
     c = e.conv()
     e.app.sessions.add(c.conv_id, "user", "Mein Handyvertrag läuft im Mai aus")
     e.app.sessions.add(c.conv_id, "user", "Heute gibt es Nudeln")
-    assert [x["text"] for x in e.app.sessions.search("owner", "Vertrag")] == ["Mein Handyvertrag läuft im Mai aus"]
+    assert e.app.sessions.search("owner", "Vertrag")[0]["text"] == "Mein Handyvertrag läuft im Mai aus"
     assert e.app.sessions.search("owner", "Verträge")
 
 

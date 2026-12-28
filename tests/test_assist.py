@@ -241,7 +241,7 @@ def test_chat_search_finds_archived_turns_and_respects_scope(app):
     other = app.sessions.get_or_create("whatsapp", "491700000002", "person_anna", "shared")
     app.sessions.add(other.conv_id, "user", "Bachelorarbeit von Anna: Marketing")
     hits = app.sessions.search("owner", "was hab ich zur Bachelorarbeit gesagt")
-    assert len(hits) == 1 and "Lieferketten" in hits[0]["text"] and hits[0]["von"] == "du"
+    assert "Lieferketten" in hits[0]["text"] and hits[0]["von"] == "du" and [h["text"] for h in hits[1:]] == ["Notiert."]  # die Antwort daneben gehört dazu
     assert all("Anna" not in h["text"] for h in hits)
     assert app.sessions.search("person_anna", "Bachelorarbeit")[0]["text"].startswith("Bachelorarbeit von Anna")
     app.llm.steps = [{"action": "chat_search", "args": {"query": "Bachelorarbeit Thema"}}, {"action": "answer"}]

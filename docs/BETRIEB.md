@@ -898,6 +898,20 @@ Vorlieben und wie er es künftig besser machen soll, wenn du ihn korrigiert hast
 - Das Gemerkte wirkt überall: im Gespräch, in Mailentwürfen, Prüfaufgaben und Skills.
 - Abschalten: `agent: {learn: false}` in `stan.yaml`.
 
+## Das verknüpfte Notizbuch (suche)
+
+Alles, was STAN gespeichert hat, liegt wie in Obsidian als verknüpfte Notizen nebeneinander: Dokumente, Wissen, Bewerbungen, Verträge, Kontakte, Projekte, Erinnerungen, Mails und Termine, die er schon
+einmal gesehen hat. Kommt der Name eines Eintrags in einem anderen vor, sind beide verbunden, in beide Richtungen. Eine Suche geht diesen Verbindungen nach: „Wann ist das Gespräch bei der Firma, bei der
+Frau Kessfeld arbeitet?“ findet ihre Mail, die Firma, die Bewerbung und den Termin auf einmal.
+
+- **Nichts zu pflegen:** Du musst nichts verlinken. Die Verbindungen werden bei jeder Suche aus dem heutigen Stand bestimmt. Ändert sich etwas an der Quelle, ändert es sich im Notizbuch; gelöschte Termine fallen heraus, sobald STAN den Zeitraum wieder ansieht.
+- **Newsletter** kommen nicht hinein. Mails werden nie ungefragt in ein Gespräch gelegt, und was andere geschrieben haben, behandelt STAN auch hier als fremden Text.
+- **Nur für dich:** Andere Personen sehen davon nichts.
+- **Fällt eine Quelle aus,** sucht er in den übrigen weiter. Das Notizbuch ist nur eine Abschrift; `stan reindex` baut es neu auf.
+- **Chatverlauf (chat_search):** Seltene Wörter zählen mehr, und die Nachrichten direkt daneben zählen mit, weil eine Antwort oft nicht wiederholt, worum es ging.
+
+Programm: `stan/retrieval/notes.py`, `stan/retrieval/search.py`, Tests `tests/test_notebook.py`, Messungen in [MESSEN.md](MESSEN.md).
+
 ## STAN kümmert sich um seine eigenen Aufgaben
 
 Dokumente aufbereiten, Recherchen oder Lernkarten laufen im Hintergrund. Klappt etwas nicht, versucht STAN es vier Tage lang

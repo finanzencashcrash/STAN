@@ -53,6 +53,10 @@ STOP = {"was", "wie", "wann", "hab", "habe", "ich", "dir", "du", "mir", "mich", 
         "erinnerst", "dich", "besprochen", "worüber", "noch", "mal", "ist", "war"}
 
 
+LOOK_AT = 80      # so viele Nachrichten je Weg werden genau angesehen
+BESIDE = 0.5      # was eine Nachricht für die daneben zählt
+
+
 @dataclass
 class Conversation:
     conv_id: str
@@ -104,10 +108,11 @@ class SessionStore:
 
     def search(self, scope: str, query: str, *, peer: str | None = None, days: int | None = None,
                limit: int = 8) -> list[dict]:
-        """Chatverlauf durchsuchen. Nur Konversationen desselben Scopes (Fremde sehen nie Owner-Chats)."""
-        import re
-        words = [w for w in re.findall(r"\w{2,}", query.lower()) if w not in STOP][:8]
-        if not words:
+        """Chatverlauf durchsuchen. Nur Konversationen desselben Scopes (Fremde sehen nie Owner-Chats). Gewichtet wird wie bei den Dokumenten: seltene Wörter und was beieinander steht zählen mehr.
+        Eine Nachricht zählt auch für die beiden daneben, denn die Antwort nennt oft nicht noch einmal, worum es ging."""
+        from ..retrieval.search import Term, ranking, words
+        asked = [w for w in words(query) if w not in STOP][:16]
+        if not asked:
             return []
         where, params = ["c.scope=?"], [scope]
         if peer:
@@ -118,38 +123,30 @@ class SessionStore:
             from ..util import utcnow
             where.append("m.created_at>=?")
             params.append(iso(utcnow() - timedelta(days=days)))
-        sel = "SELECT m.id, m.role, m.content, m.created_at, c.channel FROM "
+        sel, only = "SELECT m.id, m.conv_id, m.role, m.content, m.created_at, c.channel FROM ", " AND ".join(where)
+        join = "JOIN conversations c ON c.conv_id=m.conv_id"
+        terms = [Term(fold(stem(w)), flexible := len(w) >= 4 and not w.isdigit(), fts=f'"{stem(w)}"*' if flexible else f'"{w}"', inside=flexible) for w in asked]
         rows: dict[int, sqlite3.Row] = {}
-
-        def take(found) -> bool:
-            for r in found:
-                if len(rows) < limit:
-                    rows.setdefault(r["id"], r)
-            return len(rows) >= limit
-
-        def exact(joiner: str):
-            match = joiner.join(f'"{stem(w)}"*' for w in words)
-            return self.conn.execute(sel + "messages_fts f JOIN messages m ON m.id=f.rowid JOIN conversations c ON c.conv_id=m.conv_id "
-                                     f"WHERE messages_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(messages_fts) LIMIT ?", [match, *params, limit])
-
-        def inside(joiner: str):  # auch mitten im Wort: „Vertrag“ findet „Mietvertrag“
-            parts = [fold(stem(w)) for w in words]
-            if self.inside and all(len(p) >= 3 for p in parts):
-                like = joiner.join("m.id IN (SELECT rowid FROM messages_tri WHERE messages_tri MATCH ?)" for _ in parts)
-                parts = [inside_query(p) for p in parts]
-            else:
-                like = joiner.join("instr(fold(m.content), ?) > 0" for _ in parts)
-            return self.conn.execute(sel + f"messages m JOIN conversations c ON c.conv_id=m.conv_id WHERE ({like}) AND {' AND '.join(where)} "
-                                     "ORDER BY m.id DESC LIMIT ?", [*parts, *params, limit])
-
         with self.conn.lock:
-            # erst alles zusammen, und nur wenn das nichts findet, einzelne Wörter
-            if not (self.fts and take(exact(" AND "))):
-                take(inside(" AND "))
-            if not rows:
-                take(exact(" OR ") if self.fts else inside(" OR "))
-        return [{"wann": r["created_at"][:16].replace("T", " "), "von": "du" if r["role"] == "user" else "STAN",
-                 "kanal": r["channel"], "text": clip(r["content"], 500)} for r in rows.values()]
+            total = self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            if self.fts:
+                for t in terms:
+                    t.seen = self.conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?", (t.fts,)).fetchone()[0]
+                found = self.conn.execute(sel + f"messages_fts f JOIN messages m ON m.id=f.rowid {join} WHERE messages_fts MATCH ? AND {only} ORDER BY bm25(messages_fts) LIMIT {LOOK_AT}",
+                                          [" OR ".join(t.fts for t in terms), *params])
+                rows |= {r["id"]: r for r in found}
+            parts = [t.stem for t in terms if len(t.stem) >= 3 and (not self.fts or t.seen <= max(LOOK_AT, total / 20))]  # auch mitten im Wort: „Vertrag“ findet „Mietvertrag“
+            for p in parts:
+                like, arg = ("m.id IN (SELECT rowid FROM messages_tri WHERE messages_tri MATCH ?)", inside_query(p)) if self.inside else ("instr(fold(m.content), ?) > 0", p)
+                rows |= {r["id"]: r for r in self.conn.execute(sel + f"messages m {join} WHERE {like} AND {only} ORDER BY m.id DESC LIMIT {LOOK_AT // 2}", [arg, *params])}
+            beside = {i + d for i in rows for d in (-1, 1)} - rows.keys()
+            around = {r["id"]: r for r in self.conn.execute(sel + f"messages m {join} WHERE m.id IN ({','.join('?' * len(beside))}) AND {only}", [*beside, *params])} if beside else {}
+        points = {i: p for i, (p, _, _) in ranking(terms, {i: ("", r["content"]) for i, r in rows.items()}, total).items()}
+        rows |= around
+        rated = {i: points.get(i, 0) + BESIDE * max((points.get(j, 0) for j in (i - 1, i + 1) if j in rows and rows[j]["conv_id"] == r["conv_id"]), default=0) for i, r in rows.items()}
+        best = [i for i in sorted(rated, key=lambda i: (-rated[i], -i)) if rated[i] > 0][:limit]
+        return [{"wann": (r := rows[i])["created_at"][:16].replace("T", " "), "von": "du" if r["role"] == "user" else "STAN",
+                 "kanal": r["channel"], "text": clip(r["content"], 500)} for i in best]
 
     def get_or_create(self, channel: str, peer: str, scope: str, role: str) -> Conversation:
         with self.conn:

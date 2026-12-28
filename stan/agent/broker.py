@@ -177,6 +177,7 @@ def date_help() -> str:
 
 
 HITS, HIT_CHARS = 2, 600
+KNOWN = {"Merkliste", "Fokus", "Aufgaben", "Deadlines", "Notizen", "Notiz"}
 COVERS, CLOSE = 0.5, 0.7  # Trifft die Stelle die Frage oder nur ein Allerweltswort daraus? Jedes unpassende Stück kostet Lesezeit und lenkt ab; suchen kann das Modell immer selbst
 
 
@@ -187,7 +188,8 @@ def moment_block(app, conv, text: str) -> str:
     wd = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     parts = [f"Jetzt: {wd[now.weekday()]}, {berlin()} (Europe/Berlin)"]
     if _asked(text):
-        found = app.search(conv.scope).search(text, k=HITS)
+        # Fremdes und was ohnehin im Stand steht, kommt nicht ungefragt dazu
+        found = [h for h in app.search(conv.scope).search(text, k=4 * HITS, links=False) if not h.foreign and h.locator not in KNOWN][:HITS]
         hits = [h for h in found if h.covers >= COVERS and h.score >= CLOSE * found[0].score]
         if hits:
             parts.append("\n".join(["Vorab gefundene Belege (automatisch gesucht, nur Anfang; nur nutzen, wenn die Nachricht danach fragt):",

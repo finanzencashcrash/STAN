@@ -236,7 +236,7 @@ class Google:
                 # created_at = zuletzt gesehen: auch alte, gerade wiedergefundene Mails sind danach ansprechbar
                 c.execute("UPDATE ext_refs SET created_at=? WHERE handle=?", (iso(), r[0]))
                 if data:  # ergänzen: Was der Mailwächter dazu notiert hat (Einordnung, Antwortbedarf), überlebt eine spätere Suche
-                    c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps({**json.loads(r[1] or "{}"), **data}, ensure_ascii=False), r[0]))
+                    c.execute("UPDATE ext_refs SET data=? WHERE handle=?", (json.dumps({k: v for k, v in {**json.loads(r[1] or "{}"), **data}.items() if k != "weg"}, ensure_ascii=False), r[0]))
                 return r[0]
             key = f"ref_counter:{kind}"
             row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -428,7 +428,8 @@ class Google:
                 "reply_to": hd.get("reply-to", ""), "message_id": hd.get("message-id", ""), "references": hd.get("references", ""),
                 "bulk": bool(hd.get("list-unsubscribe") or hd.get("list-id") or hd.get("precedence", "").lower() in ("bulk", "list")
                              or re.search(r"no-?reply|newsletter|mailer-daemon|notifications?@", addr, re.I))}
-        info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "subject": info["subject"], "thread_id": info["thread_id"], "labels": info["labels"]})
+        info["handle"] = self.ref("mail", m["id"], {"from": info["from"], "to": info["to"][:200], "subject": info["subject"], "thread_id": info["thread_id"], "labels": info["labels"], "date": info["date"], "snippet": info["snippet"],
+                                                    **({"bulk": True} if info["bulk"] else {})})
         return info
 
     HEADERS = ("From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Id", "Precedence", "Message-ID", "References", "Reply-To")
@@ -639,6 +640,7 @@ class Google:
         self._walk(m.get("payload", {}), texts, atts)
         info["full"] = self._text(texts, mid) or info["snippet"]
         info["body"], info["quoted_chars"] = _own_text(info["full"])
+        self.ref("mail", mid, {"auszug": clip(info["body"].strip(), 1200)})  # damit die Suche sie auch ohne Gmail findet (retrieval/notes.py)
         info["attachments"] = atts
         info["links"] = page_links(self._part(texts, "text/html", mid))  # im Text einer gestalteten Mail stehen nur die Beschriftungen
         return info
@@ -951,7 +953,8 @@ class Google:
                            for p in e.get("attendees") or [] if not p.get("self") and not p.get("resource")],
                 "mine": next((ANSWERS.get(p.get("responseStatus"), "offen") for p in e.get("attendees") or [] if p.get("self") and not p.get("organizer")), ""),
                 "etag": e.get("etag", ""), "series": e.get("recurringEventId"), "recurrence": e.get("recurrence") or [], "calendar": "" if not cal or cal["main"] else cal["name"]}
-        info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"], **({"calendar": cal} if cal and not cal["main"] else {})})
+        info["handle"] = self.ref("event", e["id"], {"title": info["title"], "start": info["start"], "when": when, "location": info["location"], "description": info["description"][:300],
+                                                     "guests": [p["name"] for p in info["guests"]][:10], **({"calendar": cal} if cal and not cal["main"] else {})})
         return info
 
     def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 250) -> list[dict]:
@@ -960,6 +963,7 @@ class Google:
                   "singleEvents": "true", "orderBy": "startTime", "maxResults": max_results, "timeZone": "Europe/Berlin"}
         if query:
             params["q"] = query
+        whole = [not query]  # alles gelesen, was in diesem Zeitraum steht?
 
         def read(cal: dict) -> list[tuple[dict, dict]]:
             got, more = [], {}
@@ -972,19 +976,25 @@ class Google:
                     if cal["main"]:
                         raise
                     log.warning("Kalender %s nicht lesbar: %s", cal["name"], exc)
+                    whole.append(False)
                     break
                 got += [(e, cal) for e in data.get("items", []) if e.get("status") != "cancelled"]
                 if not data.get("nextPageToken"):
                     break
                 more = {"pageToken": data["nextPageToken"]}
+            else:
+                whole.append(False)
             return got
-        out, seen = [], set()
+        out, seen, there = [], set(), set()
         for e, cal in (x for part in self._each(read, self.calendars()) for x in part):
             info = self._event_info(e, cal)
+            there.add(info["handle"])
             key = (e.get("iCalUID") or e["id"], info["start"])
             if key not in seen:  # Einladungen stehen oft in mehreren Kalendern
                 seen.add(key)
                 out.append(info)
+        if all(whole):
+            self._tidy(start.astimezone(TZ), end.astimezone(TZ), there)
         return sorted(out, key=lambda x: datetime.fromisoformat(x["start"]))[:max_results]
 
     def event_get(self, handle: str) -> dict:
@@ -1039,7 +1049,23 @@ class Google:
         except GoogleError as exc:
             if not (exc.gone and second_try()):
                 raise
+        self._vanished([handle])
         undo.note("termin", griff=handle, vorher=old, nachher=None)
+
+    def _vanished(self, handles: list[str]) -> None:
+        """Diese Termine stehen nicht mehr im Kalender. Ihre Kennung bleibt gültig, gefunden werden sie nicht mehr."""
+        if handles:
+            with self.app.db.tx() as c:
+                c.executemany("UPDATE ext_refs SET data=json_set(data, '$.weg', 1) WHERE handle=?", [(h.upper(),) for h in handles])
+
+    def _tidy(self, start: datetime, end: datetime, there: set[str]) -> None:
+        """Der Zeitraum ist vollständig gelesen: Was STAN dort noch kennt, der Kalender aber nicht mehr, wurde inzwischen gelöscht oder verschoben."""
+        gone = []
+        for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='event' AND instr(data, '\"weg\"')=0"):
+            at = json.loads(r["data"] or "{}").get("start")
+            if at and r["handle"] not in there and start <= datetime.fromisoformat(at) < end:
+                gone.append(r["handle"])
+        self._vanished(gone)
 
     def event_differs(self, handle: str, fields: dict) -> bool:
         """Steht im Kalender etwas anderes als hier angegeben?"""

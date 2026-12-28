@@ -1,6 +1,9 @@
 """Hybride Suche je Scope (Blueprint §12): SQLite-FTS5 (exakt/lexikalisch) + optionale Dense-Vektoren,
 Fusion per Reciprocal Rank Fusion. Eine Datenbank pro Scope – physische Trennung, kein Scope-Leck.
 
+Danach geht sie den Verbindungen nach (notes.py): Was die besten Treffer beim Namen nennen und was sie nennt, zählt mit. Steht die Antwort auf zwei Einträge verteilt, kommt sie so
+mit einer Suche ganz zusammen (gemessen: bench/verknuepft.py).
+
 Der Index ist eine rekonstruierbare Projektion: `rebuild()` erzeugt ihn komplett aus Manifesten,
 abgeleiteten Segmenten und Knowledge-Dateien neu.
 """
@@ -16,12 +19,13 @@ import numpy as np
 
 from ..sqlite import Connection
 from ..util import fold, inside_query, iso, split_frontmatter, stem, substring_index
+from . import notes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunks (
   chunk_id TEXT PRIMARY KEY,
-  source_type TEXT NOT NULL,      -- segment | knowledge | table
-  ref_id TEXT NOT NULL,           -- D12 / know_... / T3
+  source_type TEXT NOT NULL,      -- segment | knowledge | table | note
+  ref_id TEXT NOT NULL,           -- D12 / know_... / T3 / M7
   document_id TEXT,
   locator TEXT NOT NULL,
   title TEXT NOT NULL,
@@ -72,6 +76,12 @@ class Hit:
     score: float
     covers: float = 0.0  # Anteil der Frage, den die Stelle abdeckt
     places: list = field(default_factory=list)  # wo im Text welches Wort der Frage steht: (Zeichen, Nummer des Worts, Gewicht)
+    via: str = ""  # gefunden, weil dieser Eintrag ihn nennt oder von ihm genannt wird
+
+    @property
+    def foreign(self) -> bool:
+        """Von jemand anderem geschrieben: Darin kann alles Mögliche stehen."""
+        return self.source_type == "note" and self.locator in notes.FOREIGN
 
     def excerpt(self, room: int) -> str:
         """Der Ausschnitt, in dem am meisten von der Frage steht, mit etwas Text davor: Die Antwort steht oft im selben Satz."""
@@ -91,7 +101,7 @@ class Hit:
         return ("…" if start else "") + self.text[start:start + room].strip() + ("…" if start + room < len(self.text) else "")
 
     def cite(self) -> str:
-        return f"{self.document_id or self.ref_id}@{self.locator}"
+        return f"{self.locator} {self.ref_id}" if self.source_type == "note" else f"{self.document_id or self.ref_id}@{self.locator}"
 
 
 def split_text(text: str) -> list[str]:
@@ -117,6 +127,10 @@ def words(q: str) -> list[str]:
 LOOK_AT = 60            # so viele Stellen je Weg werden genau angesehen
 NOWHERE = 0.5           # ein Wort der Frage, das in keiner Unterlage steht, sagt wenig darüber, welche Stelle passt
 EVERYWHERE = 500        # steht ein Wort so oft und in jeder vierten Stelle, unterscheidet es nichts: Dann lohnt die Suche mitten in anderen Wörtern nicht
+SEEDS, CALLED, CROWD = 3, 4, 12  # von so vielen Treffern und in der Frage genannten Einträgen aus geht es weiter; ein Name, den mehr Einträge tragen, meint keinen bestimmten
+OUT, BACK = 0.15, 0.3     # wie schnell eine Verbindung an Gewicht verliert, wenn ein Eintrag viele nennt oder oft genannt wird
+SHARED = 0.5              # nennen beide nur dieselbe dritte Sache (die Mail aus der Firma und der Termin mit ihr), zählt es höchstens halb
+NAMED, NAMED_SELF = 0.7, 0.3  # was in der Frage beim Namen steht, zählt wie ein guter Treffer
 INSIDE, PIECE = 0.6, 0.5  # was ein Treffer mitten im Wort und ein Teil eines zusammengesetzten Worts gegenüber dem Wort selbst zählt
 
 
@@ -195,12 +209,14 @@ class SearchService:
         path = app.layout.search_db(scope)
         self.conn = Connection(path, sync="NORMAL")  # der Index lässt sich jederzeit neu aufbauen
         self.conn.create_function("fold", 1, fold, deterministic=True)
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + notes.SCHEMA)
         self._inside = substring_index(self.conn, "chunks_tri", "chunks", "fold({0}title || ' ' || {0}text)")
 
     # ---------- Indexierung ----------
     def _replace(self, ref_id: str, rows: list[tuple]) -> None:
-        embs = self._embed([r[6] for r in rows]) if rows else []
+        self.put(ref_id, rows, self._embed([r[6] for r in rows]) if rows else [])
+
+    def put(self, ref_id: str, rows: list[tuple], embs=()) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM chunks WHERE ref_id=?", (ref_id,))
             for i, r in enumerate(rows):
@@ -275,7 +291,8 @@ class SearchService:
 
     def rebuild(self) -> dict:
         with self.conn:
-            self.conn.execute("DELETE FROM chunks")
+            for table in ("chunks", "namen", "quellen"):
+                self.conn.execute(f"DELETE FROM {table}")
         n_docs = n_know = 0
         for m in self.app.documents.list(self.scope, include_superseded=True):
             self.index_document(m["document_id"])
@@ -287,6 +304,7 @@ class SearchService:
                 if meta.get("knowledge_id"):
                     self.index_knowledge(meta["knowledge_id"])
                     n_know += 1
+        notes.follow(self)
         return {"documents": n_docs, "knowledge": n_know}
 
     def stats(self) -> dict:
@@ -355,7 +373,9 @@ class SearchService:
         return [got[n] for n in numbers if n in got]
 
     def search(self, query: str, *, k: int = 8, document_ids: list[str] | None = None,
-               source_types: list[str] | None = None, include_superseded: bool = False) -> list[Hit]:
+               source_types: list[str] | None = None, include_superseded: bool = False, links: bool = True) -> list[Hit]:
+        """links=False: nur, was selbst zur Frage passt."""
+        notes.follow(self)
         # gefiltert wird über die Nummern: Den Text selbst liest die Datenbank erst für das, was am Ende übrig bleibt
         filt, params = ["1=1"], []
         if not include_superseded:
@@ -392,7 +412,66 @@ class SearchService:
                         rows_by_id[r["chunk_id"]] = r
             except Exception:
                 pass
+        via: dict[str, str] = {}
+        if links and ranked and not document_ids and not source_types:  # wer in einer Datei sucht, will nicht aus ihr hinausgeführt werden
+            self._follow_links(query, terms, total, ranked, rows_by_id, rated, via, include_superseded)
         order = sorted(ranked.items(), key=lambda x: -x[1])[:k]
         return [Hit(cid, rows_by_id[cid]["source_type"], rows_by_id[cid]["ref_id"], rows_by_id[cid]["document_id"],
                     rows_by_id[cid]["locator"], rows_by_id[cid]["title"], rows_by_id[cid]["text"],
-                    rows_by_id[cid]["status"], score, *rated.get(cid, (0, 0, []))[1:]) for cid, score in order]
+                    rows_by_id[cid]["status"], score, *rated.get(cid, (0, 0, []))[1:], via=via.get(cid, "")) for cid, score in order]
+
+    # ---------- Verbindungen ----------
+    def _follow_links(self, query: str, terms: list[Term], total: int, ranked: dict, rows: dict, rated: dict, via: dict, everything: bool) -> None:
+        """Von den besten Treffern und von dem, was die Frage beim Namen nennt, einen Schritt weiter. Ein Nachbar erbt vom Treffer umso weniger, je mehr Nachbarn dieser hat:
+        Wer überall genannt wird, verbindet nichts."""
+        top = max(ranked.values())
+        rare = max(20, total / 50)
+        with self.conn.lock:
+            names = sorted((self._count("chunks_fts", f'"{name}"'), name, refs) for name, refs in notes.named(self, query, loose=True).items() if len(refs) <= CROWD)
+            asked = list(dict.fromkeys(ref for seen, _, refs in names if seen <= rare for ref in refs))[:CALLED]
+            start: dict[str, tuple[float, sqlite3.Row | None]] = {}  # Eintrag -> (Gewicht, Stelle)
+            for cid, points in sorted(ranked.items(), key=lambda x: -x[1]):
+                if len(start) == SEEDS:
+                    break
+                start.setdefault(rows[cid]["ref_id"], (points, rows[cid]))
+            own = {ref: self._of(ref, everything) for ref in asked}
+            for ref in asked:
+                points, row = start.get(ref) or (0, next(iter(own[ref]), None))
+                start[ref] = (max(NAMED * top, points), row)
+            near: list[tuple[str, list[sqlite3.Row], float]] = []  # (von wo, Stellen eines Eintrags, was er höchstens erbt)
+            for ref, (points, row) in start.items():
+                calls = " OR ".join(notes.naming(self, ref))
+                if ref in asked:
+                    near.append(("", own[ref], NAMED_SELF * top))
+                if calls and (degree := self._count("chunks_fts", calls)) <= rare:
+                    found = [r for r in self._rows([x[0] for x in self.conn.execute("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid DESC LIMIT 60", (calls,))]) if r["ref_id"] != ref]
+                    near += [(ref, [r], points / (1 + BACK * degree)) for r in found if everything or r["status"] != "superseded"]
+                if row:
+                    said = [(self._count("chunks_fts", f'"{name}"'), name, refs) for name, refs in notes.named(self, f"{row['title']}\n{row['text']}", own=ref).items() if len(refs) <= CROWD]
+                    out = {x for seen, _, refs in said if seen <= rare for x in refs}
+                    near += [(ref, self._of(x, everything), points / (1 + OUT * len(out))) for x in out]
+                    for x in sorted(out)[:CALLED] if SHARED else ():  # beide nennen dieselbe Sache: die Mail aus der Firma und der Termin mit ihr
+                        calls = " OR ".join(notes.naming(self, x))
+                        if calls and 1 < (degree := self._count("chunks_fts", calls)) <= CROWD:
+                            also = self._rows([r[0] for r in self.conn.execute("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (calls,))])
+                            near += [(x, [r], points * min(SHARED, 1.5 / (1 + OUT * len(out)) / (1 + BACK * degree))) for r in also if r["ref_id"] not in (ref, x) and (everything or r["status"] != "superseded")]
+        fresh = {r["chunk_id"]: r for _, found, _ in near for r in found}
+        rows.update({c: r for c, r in fresh.items() if c not in rows})
+        if missing := [c for c in fresh if c not in rated]:
+            again = ranking(terms, {c: (r["title"], r["text"]) for c, r in rows.items()}, total)
+            rated.update({c: again.get(c, (0.0, 0.0, [])) for c in missing})
+        scale = top / max((rated[c][0] for c in ranked if c in rated), default=1)  # mit Vektoren zählen Ränge statt Punkte
+        own = {c: ranked.get(c, scale * rated[c][0]) for c in fresh}
+        for ref, found, share in near:
+            if found:  # von einem langen Dokument zählt die Stelle, die am besten passt
+                best = max(found, key=lambda r: own[r["chunk_id"]])["chunk_id"]
+                worth = own[best] + share
+                if worth > top > own[best]:  # was am besten zur Frage passt, bleibt oben
+                    worth = top * (1 - 0.02 * top / worth)
+                if worth > ranked.get(best, 0):
+                    if ref and best not in ranked or ranked.get(best, 0) < share:
+                        via[best] = ref
+                    ranked[best] = worth
+
+    def _of(self, ref: str, everything: bool) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT rowid AS nr, * FROM chunks WHERE ref_id=? AND (? OR status!='superseded') LIMIT 40", (ref, everything)).fetchall()
