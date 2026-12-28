@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..ops.work import WORK
 from ..sqlite import Connection
 from ..util import BERLIN, clip, fold, inside_query, iso, new_id, parse_iso, stem, substring_index
 
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
 CREATE INDEX IF NOT EXISTS messages_open ON messages(conv_id, archived, id);
 CREATE TABLE IF NOT EXISTS standing (conv_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kennungen (key TEXT PRIMARY KEY, ts REAL NOT NULL);
 """
 
 
@@ -175,8 +178,15 @@ class SessionStore:
     def list(self) -> list[Conversation]:
         return [self._conv(r) for r in self.conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC")]
 
-    def add(self, conv_id: str, role: str, content: str, meta: dict | None = None) -> None:
+    def add(self, conv_id: str, role: str, content: str, meta: dict | None = None, key: str | None = None) -> None:
+        """key: Mit derselben Kennung kommt nichts zweimal in den Verlauf. In einer Hintergrundaufgabe von selbst: Ihr nächster Anlauf schreibt es nicht noch einmal."""
+        if key is None and (work := WORK.get()):
+            key = work.once("verlauf", conv_id, role, content)
         with self.conn:
+            if key:
+                self.conn.execute("DELETE FROM kennungen WHERE ts<?", (time.time() - 60 * 86400,))
+                if not self.conn.execute("INSERT OR IGNORE INTO kennungen VALUES (?,?)", (key, time.time())).rowcount:
+                    return
             self.conn.execute("INSERT INTO messages(conv_id, role, content, meta, created_at) VALUES (?,?,?,?,?)",
                               (conv_id, role, content, json.dumps(meta or {}, ensure_ascii=False), iso()))
             self.conn.execute("UPDATE conversations SET updated_at=? WHERE conv_id=?", (iso(), conv_id))

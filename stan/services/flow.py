@@ -297,7 +297,7 @@ class Flow:
         messages, may_miss = self._ask(i, step)
         seen = _seen(messages)
         room = max(self.cfg.step_tokens, min(2 * self.cfg.step_tokens, self.app.cfg.llm.context_tokens - 200 - len(seen) // 3))
-        got = self.app.llm.chat(messages, max_tokens=room, priority="background", wait_s=WAIT_S, json_schema=RESULT_SCHEMA)
+        got = self.app.llm.text_in(messages, RESULT_SCHEMA, max_tokens=room, priority="background", wait_s=WAIT_S)
         out = self._apart(got.text)
         if got.finish_reason == "length":  # lieber anhalten als ein halbes Anschreiben weiterreichen
             raise SkillError(f"der Text wurde nach {len(out)} Zeichen nicht fertig. Den Schritt in zwei teilen oder kürzer verlangen")

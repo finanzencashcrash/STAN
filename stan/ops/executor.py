@@ -12,18 +12,22 @@ Befehle auf dem PC gibt es nur über pc.shell (stan/connectors/pc.py): Nachsehen
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import jsonschema
 
 from ..schemas import fits
-from ..util import CALL, RUN, iso, new_id, payload_hash, reason
+from ..util import CALL, RUN, disk_full, iso, new_id, payload_hash, reason
 from . import undo
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
 from .journal import BROKEN_OFF, NOTHING
 from .ledger import Lease, LeaseLost
+from .work import WORK, Later
+
+log = logging.getLogger("stan.executor")
 
 ROLES = {"owner", "runtime", "shared", "maintenance", "system"}
 
@@ -125,6 +129,13 @@ class _Execution:
         """Das Ergebnis wird nur für Hintergrundaufgaben aufgehoben: Dort fragt nach einem Neustart jemand danach."""
         self.app.executor.settle(self.id, state, error, after, result if self.task_id else None)
 
+    def gave_way(self) -> None:
+        """Ein Ausfall mitten in der Aktion: Alles zurück, der nächste Anlauf führt sie aus. Geht selbst das gerade nicht, holt es der nächste Anlauf oder der Neustart nach."""
+        try:
+            self.app.executor.broken_off(self.id)
+        except (Exception, Later) as exc:
+            log.warning("%s später zurückgerollt: %s", self.op.name, exc)
+
     def ended(self, state: str, exc: Exception, message: str, detail: str | None = None) -> ExecResult:
         with self.app.db.tx():
             self.state(state, detail or message)
@@ -156,6 +167,12 @@ class Executor:
     def run(self, name: str, args: dict, *, scope: str = "owner", role: str = "runtime",
             task_id: str | None = None, approval_id: str | None = None, lease: Lease | None = None, _again: bool = True) -> ExecResult:
         """Prüfen, wenn nötig fragen, Absicht festhalten, ausführen, Ergebnis festhalten. Nichts davon lässt sich überspringen."""
+        work = WORK.get()
+        if work and _again and approval_id is None and RUN.get() is None and task_id in (None, work.id):  # eine Aktion der laufenden Hintergrundaufgabe: Was ihr letzter Anlauf schon getan hat, gilt
+            return work.run(name, args, payload_hash(args), lambda a: self._run(name, a, scope=scope, role=role, task_id=work.id, lease=lease))
+        return self._run(name, args, scope=scope, role=role, task_id=task_id, approval_id=approval_id, lease=lease, _again=_again)
+
+    def _run(self, name: str, args: dict, *, scope: str, role: str, task_id: str | None, approval_id: str | None = None, lease: Lease | None = None, _again: bool = True) -> ExecResult:
         app, op = self.app, self.ops.get(name)
         if why := self._refused(op, name, args, scope, role):
             return ExecResult("blocked", message=why)
@@ -174,8 +191,15 @@ class Executor:
             self._overtaken(op, args, scope, keep=appr.approval_id)
             return ExecResult("approval_required", approval=appr, message=f"Freigabe nötig: {told[0]} (Code {appr.short_code})")
 
-        now = iso()
         x = _Execution(app, op, args, scope, role, task_id, approval_id, target_ref, before)
+        try:
+            return self._do(x, lease, after, _again)
+        except Later:
+            x.gave_way()
+            raise
+
+    def _do(self, x: _Execution, lease: Lease | None, after: str | None, _again: bool) -> ExecResult:
+        app, op, name, args, scope, role, task_id, approval_id, now = self.app, x.op, x.op.name, x.args, x.scope, x.role, x.task_id, x.approval_id, iso()
         try:
             x.begin(lease, now, after)
         except (ApprovalError, LeaseLost) as exc:
@@ -201,18 +225,21 @@ class Executor:
                 return ExecResult("done", data=there, execution_id=x.id, undo=self._number(x.id, name, args, scope, there))
             if approval_id is None and _again and (there is False or op.repeatable):  # nicht angekommen, oder doppelt schadet nicht
                 x.state("failed", str(exc))
-                return self.run(name, args, scope=scope, role=role, task_id=task_id, lease=lease, _again=False)
+                return self._run(name, args, scope=scope, role=role, task_id=task_id, lease=lease, _again=False)
             return x.ended("outcome_unknown", exc, f"Ergebnis unklar: {exc}", str(exc))
         except Exception as exc:
+            disk_full(exc)
             return x.ended("outcome_unknown" if op.external else "failed", exc, reason(exc), f"{type(exc).__name__}: {exc}")
         with app.db.tx():  # ab hier gilt es, mit allem, was dazugehört
             x.state("committed", None, res.after_hash, res.data)
             nr = kept.keep(x.id, name, args, scope, res.data, steps) if steps else None
             app.journal.done(x.id)
+            noted = x.audit("committed", res.after_hash, target=res.target_ref)
         if RUN.get() is None and (more := app.journal.follow(x.id)) and isinstance(res.data, dict):
             res.data.update(more)
         self._overtaken(op, args, scope)
-        if not x.audit("committed", res.after_hash, target=res.target_ref):
+        app.audit.mirror()
+        if not noted:
             return ExecResult("outcome_unknown", data=res.data, execution_id=x.id, message="ausgeführt, aber Audit fehlgeschlagen – Incident")
         return ExecResult("done", data=res.data, execution_id=x.id, undo=nr)
 
@@ -280,8 +307,26 @@ class Executor:
         row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1", (task_id, name))
         return self._settled(row) if row else None
 
+    def outcome(self, execution_id: str) -> ExecResult | None:
+        """Was aus genau dieser früheren Ausführung geworden ist (wie _settled)."""
+        return self._settled(self.app.db.one("SELECT * FROM executions WHERE execution_id=?", (execution_id,)))
+
+    def broken_off(self, execution_id: str) -> bool:
+        """Eine Ausführung, die mittendrin endete: Auf der Platte ist danach alles wie vorher. Was außer Haus ging, klärt der nächste Anlauf (_settled). Wahr, wenn nur STANs eigene Seite betroffen war."""
+        row = self.app.db.one("SELECT operation FROM executions WHERE execution_id=?", (execution_id,))
+        op = self.ops.get(row["operation"])
+        local = bool(op) and not op.external
+        self.app.journal.back(execution_id)
+        self.settle(execution_id, "failed" if local else "outcome_unknown", BROKEN_OFF if local else "mittendrin unterbrochen")
+        return local
+
     def _settled(self, row) -> ExecResult | None:
         """Was aus einer früheren Ausführung geworden ist. None: Sie hat nicht (oder nicht ganz) gewirkt und darf jetzt noch einmal laufen."""
+        if row["state"] == "intent":  # ein Ausfall, bei dem auch das Zurückrollen nicht mehr ging
+            self.broken_off(row["execution_id"])
+            row = self.app.db.one("SELECT * FROM executions WHERE execution_id=?", (row["execution_id"],))
+        if row["state"] == "failed":
+            return None
         if row["state"] == "committed":
             self.app.journal.follow(row["execution_id"])
             return self._again(row)

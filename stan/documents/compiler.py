@@ -115,16 +115,16 @@ def compile_document(app, scope: str, document_id: str) -> list[str]:
         r = app.executor.run("knowledge.publish", {"meta": meta, "sections": sections}, scope=scope, role="system")
         if not r.ok:
             raise RuntimeError(f"Publizieren fehlgeschlagen: {r.message}")
-        kids.append(kid)
-        done[kid] = mark
-        cur = app.documents.manifest(scope, document_id)
-        cur["compiled_parts"] = done
-        app.documents._write_manifest(scope, cur)
         known = app.memory.ontology_terms()
         for term in out.get("proposed_terms") or []:
             if term not in known:
                 app.executor.run("ontology.propose", {"domain": out["domain"], "term": term,
                                                       "reason": f"aus {document_id}"}, role="system")
+        kids.append(kid)
+        done[kid] = mark  # erst wenn alles aus diesem Teil festgehalten ist
+        cur = app.documents.manifest(scope, document_id)
+        cur["compiled_parts"] = done
+        app.documents._write_manifest(scope, cur)
     m = app.documents.manifest(scope, document_id)
     m["knowledge_ids"] = sorted(set(m.get("knowledge_ids", []) + kids))
     m["status"] = "ready"

@@ -9,7 +9,18 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def _disk():
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        from .ops.work import disk
+        disk(exc)  # einer Hintergrundarbeit wird daraus eine Pause
+        raise
 
 
 class Rows:
@@ -45,11 +56,11 @@ class Connection:
         self.execute(f"PRAGMA synchronous={sync}")
 
     def execute(self, sql: str, params=()) -> Rows:
-        with self.lock:
+        with self.lock, _disk():
             return Rows(self.raw.execute(sql, params))
 
     def executemany(self, sql: str, params) -> Rows:
-        with self.lock:
+        with self.lock, _disk():
             return Rows(self.raw.executemany(sql, params))
 
     def executescript(self, sql: str) -> None:
@@ -68,12 +79,18 @@ class Connection:
         with self.lock:
             self.raw.close()
 
+    @property
+    def open(self) -> bool:
+        """Läuft gerade eine Transaktion?"""
+        return self._depth > 0
+
     # ---------- with conn: alles oder nichts ----------
     def __enter__(self) -> "Connection":
         self.lock.acquire()
         try:
             if not self._depth:
-                self.raw.execute("BEGIN IMMEDIATE")  # gleich schreiben dürfen, nicht erst mittendrin merken, dass jemand anders schreibt
+                with _disk():
+                    self.raw.execute("BEGIN IMMEDIATE")  # gleich schreiben dürfen, nicht erst mittendrin merken, dass jemand anders schreibt
         except BaseException:
             self.lock.release()
             raise
@@ -88,7 +105,8 @@ class Connection:
             if kind is None:
                 try:
                     if self.raw.in_transaction:
-                        self.raw.execute("COMMIT")
+                        with _disk():
+                            self.raw.execute("COMMIT")
                 except BaseException:  # etwa Platte voll: Bliebe die Transaktion offen, ginge danach gar nichts mehr
                     self._undo()
                     raise

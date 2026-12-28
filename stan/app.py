@@ -82,12 +82,17 @@ class App:
     def from_config(cls, path: str | None = None, root: str | None = None, **kw) -> "App":
         return cls(load_config(path, root), **kw)
 
-    def http(self, timeout: float = 20.0):
-        """HTTP-Client für Connectoren (keine automatischen Redirects, fester User-Agent)."""
+    def http(self, timeout: float = 20.0, patient: bool = True):
+        """HTTP-Client für Connectoren (keine automatischen Redirects, fester User-Agent). patient=False: Der Aufrufer wiederholt selbst."""
         import httpx
         from . import __version__
-        return httpx.Client(timeout=timeout, transport=self.http_transport, follow_redirects=False,
-                            headers={"User-Agent": f"STAN/{__version__}"})
+        from .connectors.net import Client
+        how = {"timeout": timeout, "transport": self.http_transport, "follow_redirects": False, "headers": {"User-Agent": f"STAN/{__version__}"}}
+        return Client(self, **how) if patient else httpx.Client(**how)
+
+    def offline(self) -> bool:
+        from .connectors.net import offline
+        return offline() if self.http_transport is None else False
 
     # -------- Fachdienste (lazy) --------
     @cached_property

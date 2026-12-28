@@ -21,6 +21,7 @@ import logging
 import time
 
 from ..llm.client import LLMUnavailable
+from ..ops.work import Later
 from ..util import addresses, clip
 from .round import Kind, NotYet, Round, urls_in
 
@@ -152,7 +153,7 @@ def round_(app, p: dict, kind: Kind, heartbeat, save, remarks: list[str] = (), n
         d = Round(app, p, list(remarks), last, heartbeat, save, kind, news, others).work()
     except NotYet:  # hat nur für anderes Platz gemacht
         p["ab"], d = p.get("ab", 0) + 1, None
-    except Exception:  # Modell belegt oder weg: Diese Runde zählt nicht, was sie herausgefunden hat, bleibt
+    except (Exception, Later):  # Modell belegt oder weg: Diese Runde zählt nicht, was sie herausgefunden hat, bleibt
         p["round"] -= 1
         p["worked"] = p.get("worked", 0) + int(time.monotonic() - began)
         save()

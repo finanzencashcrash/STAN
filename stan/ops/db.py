@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 
 from ..sqlite import Connection
+from .work import SCHEMA as WORK_SCHEMA
 
 SCHEMA_VERSION = 1
 
@@ -153,6 +154,8 @@ class Database:
             self.conn.executescript(schema)
             if schema is SCHEMA and "result_json" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(executions)")}:
                 self.conn.execute("ALTER TABLE executions ADD COLUMN result_json TEXT")
+            if schema is SCHEMA:
+                self.conn.executescript(WORK_SCHEMA)
             self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                               (str(SCHEMA_VERSION),))
 

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import queue
@@ -20,7 +21,8 @@ from datetime import datetime, timezone
 from functools import cached_property
 
 from ..llm.client import LLMError, LLMUnavailable
-from ..util import clip, iso, phone
+from ..ops.work import WORK
+from ..util import clip, iso, new_id, phone
 
 log = logging.getLogger("stan.channels")
 
@@ -103,6 +105,8 @@ class ChannelHub:
         self.heard: dict[str, float] = {}  # Person -> wann zuletzt mit STAN gesprochen
         self.fresh: set[str] = set()       # hat ihn gerade erst angesprochen
         app.journal.handlers["whatsapp"] = self.outgoing
+        app.journal.handlers["owner"] = lambda d, key: self._tell_owner(**{**d, "files": unpacked(d["files"])}, key=key) and None
+        app.journal.handlers["person"] = lambda d, key: self._tell("whatsapp", d["to"], d["text"], unpacked(d["files"]), key) and None
         self.stuck: dict[tuple[str, str], str] = {}  # wohin gerade nichts durchkommt und warum
 
     @cached_property
@@ -202,8 +206,11 @@ class ChannelHub:
 
     def to_person(self, p: dict, text: str, files=None) -> None:
         """An genau diese Person, an die Nummer, die für sie eingetragen ist."""
-        self.send("whatsapp", p["phones"][0], text=self.signed((p["pid"], "shared"), text))
-        self._send_files("whatsapp", p["phones"][0], files)
+        text = self.signed((p["pid"], "shared"), text)
+        if work := WORK.get():
+            work.say("person", {"to": p["phones"][0], "text": text, "files": packed(files)})
+        else:
+            self._tell("whatsapp", p["phones"][0], text, files)
 
     # ---------------- Wohin mit Meldungen ----------------
     def _owner_wrote(self, msg: Inbound, ident: tuple[str, str]) -> None:
@@ -511,10 +518,13 @@ class ChannelHub:
         except Exception as exc:
             log.warning("Antwort nicht zugestellt: %s", exc)
 
-    def _send_files(self, channel: str, to: str, files) -> None:
-        if hasattr(self.get(channel), "send_media"):
-            for name, data, mime in files or []:
-                self.send(channel, to, name=name, data=data, mime=mime)
+    def _tell(self, channel: str, to: str, text: str, files=None, key: str | None = None) -> tuple[bool, bool]:
+        """Text und Dateien zusammen in den Ausgang und gleich los. (zum ersten Mal, schon zugestellt). Mit derselben Kennung geschieht nichts zweimal."""
+        files = [f for f in files or [] if hasattr(self.get(channel), "send_media")]
+        with self._out:
+            fresh = self.post.queue_all(channel, to, text, files, key or new_id("s"))
+            self.flush(channel, to, force=True)
+            return fresh, not self.post.waiting(channel, to)
 
     def send(self, channel: str, to: str, **what) -> bool:
         """Über den Ausgang senden: Er wird sofort geleert, wenn es geht, sonst später. True = schon zugestellt."""
@@ -592,27 +602,39 @@ class ChannelHub:
         Die Meldung kommt in den Gesprächsverlauf, damit „erledigt“, „ja“ oder „schreib ihm“ danach Bezug hat.
         remember als Text: nur dieser Teil kommt in den Verlauf (Kairos-Daten bleiben draußen).
 
-        Ist WhatsApp nicht erreichbar, wird die Meldung nachgereicht und ein neutraler Push versucht."""
+        Ist WhatsApp nicht erreichbar, wird die Meldung nachgereicht und ein neutraler Push versucht. Aus einer Hintergrundaufgabe geht sie mit deren gespeichertem Stand hinaus."""
+        if work := WORK.get():
+            return work.say("owner", {"text": text, "push": push, "push_kind": push_kind, "files": packed(files), "remember": remember})
+        return self._tell_owner(text, push, push_kind, files, remember)
+
+    def _tell_owner(self, text: str, push: str | None, push_kind: str, files, remember: bool | str, key: str | None = None) -> bool:
         wa = self.get("whatsapp")
         target = self.owner_address()
-        delivered = False
+        fresh, delivered = True, False
         if wa and target:
-            delivered = self.send("whatsapp", target, text=text)
-            self._send_files("whatsapp", target, files)
+            fresh, delivered = self._tell("whatsapp", target, text, files, key)
         elif files:
             text += "\n\nDateien abgelegt: " + ", ".join(self.app.finance.export("owner", files))
         if remember:
             try:
                 c = self._owner_conv()
                 if c:
-                    self.app.sessions.add(c.conv_id, "assistant", remember if isinstance(remember, str) else text, {"announce": False, "notice": True})
+                    self.app.sessions.add(c.conv_id, "assistant", remember if isinstance(remember, str) else text, {"announce": False, "notice": True}, key=key)
             except Exception as exc:
                 log.warning("Meldung nicht im Verlauf: %s", exc)
         pusher = self.app.push
-        if pusher.enabled and (push or not delivered) and getattr(pusher.cfg, push_kind, True):
+        if fresh and pusher.enabled and (push or not delivered) and getattr(pusher.cfg, push_kind, True):
             pusher.send(push or "STAN: Neue Nachricht", "Details in WhatsApp oder in der STAN-Web-UI.",
                         click=pusher.cfg.review_url.split("#")[0])
         return delivered
+
+
+def packed(files) -> list[list[str]]:
+    return [[name, base64.b64encode(data).decode(), mime] for name, data, mime in files or []]
+
+
+def unpacked(files) -> list[tuple[str, bytes, str]]:
+    return [(name, base64.b64decode(data), mime) for name, data, mime in files or []]
 
 
 def _put_back(q: queue.Queue, item: Item) -> None:

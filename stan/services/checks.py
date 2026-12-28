@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
+from ..ops.work import step as in_one
 from ..util import BERLIN, clip, iso, sha256_bytes
 from .job import files_of, new_state, open_approvals, round_
 from .round import RULES, Kind
@@ -239,7 +240,7 @@ class Checks:
             if c["schedule"]["kind"] == "once":
                 self._once(c)
                 continue
-            self.app.ledger.add("check_run", {"check_id": c["id"]}, priority=5, max_attempts=1,
+            self.app.ledger.add("check_run", {"check_id": c["id"]}, priority=5,
                                 dedupe_key=f"check:{c['id']}:{c['next_ts']}")
             with self.app.db.tx() as t:  # verpasste Läufe (PC aus) werden zu einem zusammengefasst
                 t.execute("UPDATE checks SET next_ts=? WHERE id=?", (int(next_run(c["schedule"], now).timestamp()), c["id"]))
@@ -251,7 +252,7 @@ class Checks:
         with self.app.db.tx() as t:  # erst abhaken, sonst liefe er nach einem Absturz ein zweites Mal
             t.execute("UPDATE checks SET status='done' WHERE id=?", (c["id"],))
         if c["skill"]:
-            self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True}, priority=4, max_attempts=1)
+            self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True}, priority=4)
         else:
             start(self.app, c["instruction"], c["conv_id"] and self.app.sessions.get(c["conv_id"]), later=True,
                   notes=f"Am {c['created_at'][8:10]}.{c['created_at'][5:7]}. für jetzt bestellt ({describe(c['schedule'])}).")
@@ -259,7 +260,7 @@ class Checks:
     def run_now(self, cid: int) -> None:
         if not self.get(cid):
             raise CheckError(f"Prüfaufgabe #{cid} gibt es nicht")
-        self.app.ledger.add("check_run", {"check_id": cid, "manual": True}, priority=4, max_attempts=1)
+        self.app.ledger.add("check_run", {"check_id": cid, "manual": True}, priority=4)
 
     # ---------------- Vorschläge aus Läufen ----------------
     def propose(self, data: dict) -> None:
@@ -280,8 +281,7 @@ class Checks:
     def record(self, cid: int, result: str, *, error: bool = False, reported_hash: str | None = None) -> None:
         with self.app.db.tx() as t:
             t.execute("UPDATE checks SET last_ts=?, last_result=?, runs=runs+1, fails=CASE WHEN ? THEN fails+1 ELSE 0 END, "
-                      "last_hash=COALESCE(?, last_hash) WHERE id=?",
-                      (int(time.time()), result[:4000], int(error), reported_hash, cid))
+                      "last_hash=COALESCE(?, last_hash) WHERE id=?", (int(time.time()), result[:4000], int(error), reported_hash, cid))
 
 
 # ---------------- Ausführung ----------------
@@ -461,15 +461,32 @@ def _program(app, c: dict, sk: dict, manual: bool, heartbeat) -> tuple[bool, str
     ctx.guard = guard
     out, why = run(ctx, sk["text"], {"eingabe": c["instruction"]})
     if why:
-        app.checks.record(c["id"], f"Fehler: {why}", error=True)
-        return False, f"Prüfung „{c['title']}“: Das Programm {sk['name']} scheitert: {clip(why, 300)}" if c["fails"] + 1 == 3 or manual else None, []
+        return False, _went_wrong(app, c, f"Prüfung „{c['title']}“: Das Programm {sk['name']} scheitert: {clip(why, 300)}", why, manual), []
     ask = open_approvals(app, {"approvals": [a.approval_id for a in ctx.pending_approvals or []]})
     res = {"relevant": bool(out), "text": clip(out, 6000), "actions": [a for a in ctx.actions or [] if a["status"] == "erledigt"], "ask": ask}
-    msg = message_for(app, c, res) or (f"Prüfung „{c['title']}“: Nichts zu berichten." if manual else None)
-    app.checks.record(c["id"], res["text"] or "nichts", reported_hash=_hash(res["text"]) if msg else None)
+    msg = _settled(app, c, res, manual)
     if msg and c.get("conv_id") and app.sessions.get(c["conv_id"]):
         app.sessions.add(c["conv_id"], "assistant", msg, {"actions": res["actions"], "announce": False})
     return False, msg, ctx.files or []
+
+
+def _settled(app, c: dict, res: dict, manual: bool, unfinished: bool = False) -> str | None:
+    """Ergebnis festhalten und sagen, was zu melden ist. Beides gehört zusammen: Danach gilt dasselbe Ergebnis nicht mehr als neu."""
+    def do() -> str | None:
+        msg = message_for(app, c, res) or (f"Prüfung „{c['title']}“: {res['text'] or 'Nichts zu berichten.'}" if manual else None)
+        done = "; ".join(f"{a['op']}: {a.get('text', '')}" for a in res["actions"])
+        app.checks.record(c["id"], (res["text"] or "nichts") + (f"\nSchon erledigt: {done}" if done else ""), error=unfinished, reported_hash=_hash(res["text"]) if msg else None)
+        return msg
+    return in_one(app, f"prüfung {c['id']}", do)
+
+
+def _went_wrong(app, c: dict, text: str, why: str, manual: bool) -> str | None:
+    """Nach dem dritten Fehler in Folge eine Meldung, wer selbst danach gefragt hat, erfährt es gleich."""
+    def do() -> str | None:
+        fails = app.db.one("SELECT fails FROM checks WHERE id=?", (c["id"],))["fails"]
+        app.checks.record(c["id"], f"Fehler: {why}", error=True)
+        return text if fails + 1 == 3 or manual else None
+    return in_one(app, f"prüfung {c['id']}", do)
 
 
 def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
@@ -500,19 +517,11 @@ def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
     except (LLMBusy, LLMUnavailable, LeaseLost):
         raise  # Modell belegt oder weg ist kein Fehler der Prüfung: später hier weiter
     except Exception as exc:
-        app.checks.record(c["id"], f"Fehler: {exc}", error=True)
-        if c["fails"] + 1 == 3 or manual:
-            return False, f"Prüfung „{c['title']}“ scheitert: {str(exc)[:200]}", []
-        return False, None, []
+        return False, _went_wrong(app, c, f"Prüfung „{c['title']}“ scheitert: {str(exc)[:200]}", str(exc), manual), []
     if d is None:
         return True, None, []
     res = {**d, "actions": [a for a in run.get("did", []) if a["status"] != "wartet"], "ask": open_approvals(app, run)}
-    msg = message_for(app, c, res)
-    if manual and msg is None:
-        msg = f"Prüfung „{c['title']}“: {res['text'] or 'Nichts zu berichten.'}"
-    done = "; ".join(f"{a['op']}: {a.get('text', '')}" for a in res["actions"])
-    app.checks.record(c["id"], res["text"] + (f"\nSchon erledigt: {done}" if done else ""), error=bool(d.get("unfinished")),
-                      reported_hash=_hash(res["text"]) if msg else None)
+    msg = _settled(app, c, res, manual, bool(d.get("unfinished")))
     if msg and c.get("conv_id") and app.sessions.get(c["conv_id"]):
         # im Verlauf, damit „mach das“ oder „schreib ihm“ danach Bezug hat
         app.sessions.add(c["conv_id"], "assistant", msg, {"actions": res["actions"], "announce": False})

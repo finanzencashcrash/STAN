@@ -59,7 +59,10 @@ class Played:
         props = schema.get("properties", {})
         self.n += 1
         self.asked.append((props, body))
-        got = self.act(props, schema, body["messages"], body)
+        plain = set(props) == {"text"}  # ein freier Text, nur in ein Feld gefasst (LLMClient.prose)
+        got = self.act({}, {}, body["messages"], body) if plain else self.act(props, schema, body["messages"], body)
+        if plain:
+            got = {"text": got if isinstance(got, str) else "In Ordnung."}
         if got is None:
             got = fill(schema) if schema else "In Ordnung."
         return self.said(got if isinstance(got, str) else json.dumps(got, ensure_ascii=False), body)

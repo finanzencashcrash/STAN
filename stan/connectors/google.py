@@ -30,6 +30,7 @@ import time
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from email import message_from_bytes, policy
 from email.message import EmailMessage
@@ -42,6 +43,7 @@ import httpx
 from ..ops import undo
 from ..ops.journal import fixed, second_try
 from ..util import atomic_write_text, clip, iso, payload_hash
+from .net import waiting
 from .web import page_links
 
 log = logging.getLogger("stan.google")
@@ -367,7 +369,7 @@ class Google:
         t = self.app.http_transport
         with self._lock:
             if not self._client_for or self._client_for[0] is not t:
-                self._client_for = (t, self.app.http(timeout=30))
+                self._client_for = (t, self.app.http(timeout=30, patient=False))
             return self._client_for[1]
 
     RETRY_WAIT = 1.5
@@ -385,6 +387,8 @@ class Google:
                 unsent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))  # keine Verbindung: Es kann nichts angekommen sein
                 if method != "GET" and not unsent or attempt == tries - 1:  # sonst ist beim Schreiben unklar, ob es schon ankam
                     self._down = time.monotonic() + 300 if unsent else self._down
+                    if unsent or method == "GET":
+                        waiting(exc)
                     raise (GoogleError if unsent or method == "GET" else GoogleUncertain)(f"Google nicht erreichbar: {exc}") from exc
             else:
                 if r.status_code == 401 and not renewed:
@@ -403,6 +407,8 @@ class Google:
                 msg = r.text[:200]
             if r.status_code == 403 and "scope" in msg.lower():
                 msg += " – Berechtigung fehlt, bitte einmal `stan google login` neu ausführen"
+            if r.status_code >= 500 and method == "GET" or r.status_code == 429:
+                waiting(GoogleError(f"Google-API {r.status_code}: {msg}"))
             exc = (GoogleUncertain if r.status_code >= 500 and method != "GET" else GoogleError)(f"Google-API {r.status_code}: {msg}")
             exc.status = r.status_code
             raise exc
@@ -432,7 +438,7 @@ class Google:
         if len(items) < 2:
             return [fn(x) for x in items]
         with ThreadPoolExecutor(8) as pool:
-            return list(pool.map(fn, items))
+            return [f.result() for f in [pool.submit(copy_context().run, fn, x) for x in items]]
 
     def _meta(self, ids: list[str], headers=HEADERS) -> list[dict]:
         ask = [("format", "metadata"), *[("metadataHeaders", h) for h in headers]]

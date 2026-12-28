@@ -17,6 +17,7 @@ import time
 from datetime import date, timedelta
 
 from .. import PIPELINE_VERSION
+from ..ops.work import step
 from ..util import BERLIN, iso, utcnow
 from .course import SCHEMA as COURSES
 
@@ -165,8 +166,7 @@ class Learning:
                     continue
                 seen_q.add(k["frage"].lower())
                 good.append(k)
-            made += self.add_cards(scope, document_id, deck, good[:share],
-                                   f"{app.cfg.llm.model_id}/{PIPELINE_VERSION}")
+            made += step(app, f"karten {document_id} {n}", lambda new=good[:share]: self.add_cards(scope, document_id, deck, new, f"{app.cfg.llm.model_id}/{PIPELINE_VERSION}"))
         return made
 
     def mark_stale(self, scope: str, old_doc: str, new_doc: str) -> int:

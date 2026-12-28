@@ -12,6 +12,7 @@ from datetime import timedelta
 
 from ..util import iso, new_id, utcnow
 from .db import Database
+from .work import WORK, Work
 
 STATES = {"planned", "ready", "running", "waiting_approval", "retry_wait", "blocked", "done", "cancelled",
           "outcome_unknown"}
@@ -28,6 +29,8 @@ ROUNDS = {"job", "work_list", "check_run"}
 WITHOUT_MODEL = ["reflection", "briefing", "backup"]
 
 
+REGULAR = ("ahead", "check_run")  # kommt zu seiner Zeit von selbst wieder
+CRASHES = 3  # so oft darf eine Aufgabe STAN an derselben Stelle mitreißen, dann bleibt sie liegen
 PAUSED = "angehalten"  # so beginnt der Grund, wenn jemand oder STAN selbst eine Aufgabe mit Absicht anhält
 
 
@@ -71,6 +74,8 @@ class Ledger:
             dedupe_key: str | None = None, max_attempts: int = 3, not_before: str | None = None) -> str | None:
         now = iso()
         task_id = new_id("task")
+        if not dedupe_key and (work := WORK.get()):  # von einer Hintergrundaufgabe bestellt: ihr nächster Anlauf bestellt nicht noch einmal
+            dedupe_key = work.once("aufgabe", kind, scope)
         with self.db.tx() as c:
             if dedupe_key:
                 row = c.execute("SELECT task_id FROM tasks WHERE dedupe_key=?", (dedupe_key,)).fetchone()
@@ -168,23 +173,61 @@ class Ledger:
                       "approval_id=COALESCE(?, approval_id), updated_at=? WHERE task_id=?",
                       (status, json.dumps(result, ensure_ascii=False) if result is not None else None, error, nb,
                        approval_id, iso(now), lease.task_id))
+            self._stand(c, lease, over=status in ("done", "cancelled"))
             if progress:
                 c.execute("UPDATE tasks SET attempts=0 WHERE task_id=?", (lease.task_id,))
             elif uncounted:
                 c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1) WHERE task_id=?", (lease.task_id,))
             c.execute("DELETE FROM leases WHERE task_id=?", (lease.task_id,))
 
-    def release_all(self) -> int:
-        """Beim Start: Was beim letzten Mal mittendrin war, gehört niemandem mehr. Sonst läge es bis zu einer halben Stunde fest."""
+    @staticmethod
+    def _stand(c, lease: Lease, over: bool = False) -> None:
+        """Der Stand dieser Aufgabe wird gerade festgeschrieben, und mit ihm alles, was sie bis hier getan und gesagt hat (ops/work.py)."""
+        if (work := WORK.get()) and work.id == lease.task_id:
+            work.commit(c, over)
+
+    def put_off(self, lease: Lease, why: str, wait_s: int) -> None:
+        """Ein Ausfall, für den die Aufgabe nichts kann: Sie wartet und macht dann genau dort weiter."""
         with self.db.tx() as c:
+            Work.held_up(c, lease.task_id)
+            self.finish(lease, "retry_wait", error=why, retry_after_s=wait_s, uncounted=True)
+
+    def ended_well(self) -> None:
+        """STAN hört gerade mit Absicht auf."""
+        with self.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ordentlich beendet', ?)", (iso(),))
+
+    def release_all(self) -> list[Task]:
+        """Beim Start: Was beim letzten Mal mittendrin war, gehört niemandem mehr und geht gleich weiter. Hat eine Aufgabe STAN mehrmals an derselben Stelle mitgerissen, bleibt sie liegen,
+        sonst käme er nie wieder hoch. Diese Aufgaben kommen zurück."""
+        bad = []
+        with self.db.tx() as c:
+            well = c.execute("DELETE FROM meta WHERE key='ordentlich beendet'").rowcount
             c.execute("DELETE FROM leases")
-            return c.execute("UPDATE tasks SET status='ready', attempts=MAX(0, attempts-1), updated_at=? WHERE status='running'", (iso(),)).rowcount
+            for t in [] if well else c.execute("SELECT task_id FROM tasks WHERE status='running'").fetchall():
+                n = Work.crashed(c, t["task_id"])
+                if n == CRASHES - 1:
+                    Work.forget(c, t["task_id"])  # vielleicht lag es an dem, was das Modell gesagt hat
+                if n >= CRASHES:
+                    c.execute("UPDATE tasks SET status='blocked', last_error=?, updated_at=? WHERE task_id=?", (f"{PAUSED}: Dabei bin ich {CRASHES}-mal an derselben Stelle abgestürzt", iso(), t["task_id"]))
+                    c.execute("UPDATE werk SET abstuerze=0 WHERE task_id=?", (t["task_id"],))
+                    bad.append(t["task_id"])
+            c.execute("UPDATE tasks SET status='ready', attempts=MAX(0, attempts-1), updated_at=? WHERE status='running'", (iso(),))
+        return [self.get(t) for t in bad]
+
+    def orphans(self, owner: str) -> int:
+        """Aufgaben, deren Ende sich nicht festhalten ließ (Platte voll). Ihr Arbeiter fragt nach der nächsten, also ist er mit ihnen fertig."""
+        with self.db.tx() as c:
+            n = c.execute("UPDATE tasks SET status='ready', attempts=MAX(0, attempts-1), updated_at=? WHERE status='running' AND task_id IN (SELECT task_id FROM leases WHERE owner=?)", (iso(), owner)).rowcount
+            c.execute("DELETE FROM leases WHERE owner=?", (owner,))
+        return n
 
     def save_payload(self, lease: Lease, payload: dict) -> None:
         """Zwischenstand einer laufenden Aufgabe festhalten."""
         self.check_fence(lease)
         with self.db.tx() as c:
             c.execute("UPDATE tasks SET payload=?, updated_at=? WHERE task_id=?", (json.dumps(payload, ensure_ascii=False), iso(), lease.task_id))
+            self._stand(c, lease)
 
     def want_stop(self, task_id: str) -> None:
         """Eine laufende Liste nach dem aktuellen Eintrag anhalten."""
@@ -220,8 +263,8 @@ class Ledger:
     HEAL_AFTER_H, HEAL_ORDERED_H, HEAL_DAYS, DROP_DAYS = 6, 1, 4, 14  # Bestelltes kommt nach einer Stunde wieder dran, alles andere nach sechs
 
     def healing(self, t: Task) -> bool:
-        """Wird diese hängende Aufgabe noch von allein neu versucht? Einmalige (Mailentwürfe, Prüfungen) nie: sonst entstünde etwas doppelt."""
-        return t.max_attempts > 1 and not (t.last_error or "").startswith(PAUSED) and t.created_at > iso(utcnow() - timedelta(days=self.HEAL_DAYS))
+        """Wird diese hängende Aufgabe noch von allein neu versucht? Was regelmäßig von selbst kommt, nicht: Der nächste Lauf ersetzt es."""
+        return t.kind not in REGULAR and not (t.last_error or "").startswith(PAUSED) and t.created_at > iso(utcnow() - timedelta(days=self.HEAL_DAYS))
 
     def heal(self) -> int:
         """Hängendes ohne Zutun des Owners neu versuchen, sehr Altes fallen lassen."""
@@ -229,8 +272,10 @@ class Ledger:
         with self.db.tx() as c:
             c.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE status IN ('blocked','outcome_unknown') AND created_at<?",
                       (iso(now), iso(now - timedelta(days=self.DROP_DAYS))))
+            for t in ("werk", "antworten"):
+                c.execute(f"DELETE FROM {t} WHERE task_id NOT IN (SELECT task_id FROM tasks WHERE status NOT IN ('done','cancelled'))")
             return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? WHERE status='blocked' "
-                             "AND max_attempts>1 AND updated_at<CASE WHEN priority<=6 THEN ? ELSE ? END AND created_at>? AND COALESCE(last_error, '') NOT LIKE ?",
+                             f"AND kind NOT IN {REGULAR} AND updated_at<CASE WHEN priority<=6 THEN ? ELSE ? END AND created_at>? AND COALESCE(last_error, '') NOT LIKE ?",
                              (iso(now), iso(now - timedelta(hours=self.HEAL_ORDERED_H)), iso(now - timedelta(hours=self.HEAL_AFTER_H)), iso(now - timedelta(days=self.HEAL_DAYS)), PAUSED + "%")).rowcount
 
     def unfinished(self, scope: str | None = "owner") -> dict[str, Task]:

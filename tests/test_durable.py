@@ -233,7 +233,7 @@ def test_restart_frees_interrupted_tasks_without_counting_an_attempt(e):
     L.add("job", {"goal": "x"})
     L.acquire("w", kinds=["job"], lease_s=1800)
     assert L.acquire("neu", kinds=["job"]) is None
-    assert L.release_all() == 1
+    assert L.release_all() == []  # nichts bleibt liegen
     t, _ = L.acquire("neu", kinds=["job"])
     assert t.attempts == 1
 

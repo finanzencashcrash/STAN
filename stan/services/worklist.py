@@ -26,6 +26,7 @@ from ..connectors.google import GoogleError, GoogleUncertain
 from ..documents.ops import made_here, text_of, unfit
 from ..llm.client import LLMBadOutput, LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
+from ..ops.work import own_net
 from ..util import addresses, clip, new_id, payload_hash, reason
 from .checks import WEB, report_schema
 from .job import bundled, files_of, new_state, open_approvals, round_, run
@@ -134,6 +135,10 @@ class Batch:
     # ---------------- Ablauf ----------------
     def step(self) -> bool:
         """Ein Stück weiter: planen oder an einem Eintrag arbeiten. False, wenn nichts mehr zu tun ist."""
+        with own_net():  # fehlt das Netz, geht es derweil mit dem Rest weiter (_offline)
+            return self._step()
+
+    def _step(self) -> bool:
         p = self.p
         if self.halted():
             return False
@@ -167,9 +172,9 @@ class Batch:
         entry["sek"] = entry.get("sek", 0) + round(time.monotonic() - began, 1)
         if done:
             log.info("Liste %s, Eintrag %d: %s nach %.0f s", p["title"], i + 1, entry["state"], entry["sek"])
-        self._saved()
         self._rethink()
         self._progress()
+        self._saved()
         return self._next() is not None or bool(p.get("weg")) or any(e.get("post") or e.get("state") == "nochmal" for e in p["stand"])
 
     def _saved(self) -> None:
@@ -620,6 +625,7 @@ class Batch:
         self._saved()
         if d.get("unfinished") or not d["relevant"]:
             raise NotNow(d["text"], sure=not d.get("unfinished"))
+        self._really(entry, item)
         for x in [x for x in named(item) if x[0] == "D"] if self._plan_of("art") == "datei" else []:  # das eigene Aussehen setzt das Programm, dafür braucht es kein Modell
             if (m := self._latest(x)) and made_here(m) and app.documents.has_source("owner", m["document_id"]):
                 look = {"aussehen": self._plan_of("gestaltung"), "eigene_gestaltung": True} if (self._plan_of("gestaltung") or "").strip() else {}
@@ -647,6 +653,17 @@ class Batch:
         entry.update(state="erledigt", text="\n".join(x for x in (d["text"], entry.get("woanders")) if x), docs=entry["run"]["docs"], sent=entry["run"].get("sent") or [], neu=True,
                      approvals=entry["run"].get("approvals") or [])
         return True
+
+    def _really(self, entry: dict, item: str) -> None:
+        """Eine Datei sollte in Ordnung kommen, und das Modell meldet „fertig“, ohne sie anzufassen: Das glaubt ihm niemand, bevor sie gelesen ist."""
+        for x in [x for x in named(item) if x[0] == "D"] if self._plan_of("art") == "datei" else []:
+            if not (m := self._latest(x)) or m["document_id"] in entry["run"]["docs"] or m["document_id"] in entry.get("gelesen", []):
+                continue
+            talk = [{"role": "system", "content": self._shared()}, {"role": "user", "content": f"Eintrag:\n<eintrag>\n{self._known(entry.get('quelle') or item, 9000)[0]}\n</eintrag>"}]
+            if bad := self._judged(talk, {"doc": m["document_id"]})[0]:
+                raise NotNow("An der Datei ist nichts geändert, sie stimmt aber noch nicht: " + "; ".join(bad))
+            entry["gelesen"] = [*entry.get("gelesen", []), m["document_id"]]
+            self._saved()
 
     def _plan_of(self, key: str):
         return (self.p.get("plan") or {}).get(key)

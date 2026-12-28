@@ -12,6 +12,13 @@ from stan.config import load_config  # noqa: E402
 from stan.llm.client import Completion  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def impatient(monkeypatch):
+    """Im Test wartet niemand auf ein wackelndes Netz."""
+    from stan.connectors import net
+    monkeypatch.setattr(net, "WAITS", (0, 0))
+
+
 class FakeLLM:
     """Skriptbares LLM: `steps` liefert JSON-Schrittentscheidungen, `answers` die freien Antworten."""
 
@@ -59,6 +66,12 @@ class FakeLLM:
         if isinstance(nxt, dict) and nxt.get("action") == "answer" and "text" in nxt and "noch_offen" in str(schema):
             nxt = {"stand": "auskunft", **nxt}
         return nxt
+
+    def prose(self, messages, **kw):
+        return self.chat(messages, **kw)
+
+    def text_in(self, messages, schema, **kw):
+        return self.chat(messages, json_schema=schema, **kw)
 
     def chat(self, messages, slot=None, max_tokens=None, json_schema=None, on_token=None, **kw):
         self.calls.append(("chat", messages, None))

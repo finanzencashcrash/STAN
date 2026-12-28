@@ -233,7 +233,7 @@ class Process:
         app.__dict__["llm"] = llm
         app.channels.register("whatsapp", Phone(w, self))
         app.warm_done = True
-        for obj, names in ((app.executor, ("run", "_set_state")), (app.sessions, ("add",)), (app.channels.post, ("put", "begin", "done", "queue", "sent", "failed", "waiting"))):
+        for obj, names in ((app.executor, ("run", "settle" if hasattr(app.executor, "settle") else "_set_state")), (app.sessions, ("add",)), (app.channels.post, ("put", "begin", "done", "queue", "sent", "failed", "waiting"))):
             for name in names:
                 self._wrap(obj, name)
         self.worker = Worker(app)

@@ -31,7 +31,8 @@ import jsonschema
 
 from ..schemas import fits
 from ..llm.client import LLMError
-from ..util import BERLIN, clip, iso, parse_iso, utcnow
+from ..ops.work import step
+from ..util import BERLIN, clip, first_of, iso, parse_iso, utcnow
 
 log = logging.getLogger("stan.selfcheck")
 REVIEW_EVERY, MAX_RESCUES, STILL_MIN, STILL_PC_MIN, FAILING_H, MAX_LESSONS = 4, 2, 150, 200, 3, 60
@@ -183,11 +184,13 @@ class SelfCheck:
         return bool(p.get("rettung") or p.get("stockt") or p.get("hinweis")) or sum(not x["ok"] for x in p["log"]) >= 2
 
     def learn(self, payload: dict) -> int:
+        d = self._ask(LESSONS, f"<auftrag>\n{clip(payload['goal'], 600)}\n</auftrag>\n<schritte>\n" + "\n".join(payload["schritte"]) + "\n</schritte>", LESSON_SCHEMA, 700)
+        return step(self.app, "lehren", lambda: self._keep((d or {}).get("lehren", []), payload["schritte"]))
+
+    def _keep(self, found: list[dict], steps: list[str]) -> int:
         from .checks import _words, literal
-        steps = payload["schritte"]
-        d = self._ask(LESSONS, f"<auftrag>\n{clip(payload['goal'], 600)}\n</auftrag>\n<schritte>\n" + "\n".join(steps) + "\n</schritte>", LESSON_SCHEMA, 700)
         n = 0
-        for x in (d or {}).get("lehren", []):
+        for x in found:
             lage, besser = " ".join(x["lage"].split()), " ".join(x["besser"].split())
             # Aus gelesenen Seiten darf keine Dauerregel mit Adressen oder Befehlen werden, und ohne Fundstelle ist es Vermutung
             if not (lage and besser) or re.search(r"https?://|@|sudo|rm -", lage + besser) or not any(literal(x["beleg"], _words(s)) for s in steps):
@@ -302,6 +305,13 @@ class SelfCheck:
             own = key not in ("platte", "datenbank")
             app.channels.notify_owner(text + ("\nDas bekomme ich allein nicht gelöst. Im Anhang ist ein Fehlerbericht ohne private Inhalte: Schick ihn Claude, dann lässt es sich beheben." if own else ""),
                                       push="STAN: Problem bei mir selbst", files=[self.report(text)] if own else None)
+
+    def crashed(self, task) -> None:
+        """Eine Aufgabe hat STAN mehrmals an derselben Stelle mitgerissen und liegt jetzt still. Der Owner erfährt es, der Bericht hilft beim Beheben."""
+        what = clip(" ".join(first_of(task.payload, "title", "goal", "topic", "name", "document_id").split()), 90) or task.kind
+        self.app.channels.notify_owner(f"Bei „{what}“ bin ich mehrmals an derselben Stelle abgestürzt. Ich lasse es deshalb liegen, alles andere läuft weiter. „Mach weiter“ versucht es noch einmal. "
+                                       "Im Anhang ist ein Fehlerbericht ohne private Inhalte: Schick ihn Claude, dann lässt es sich beheben.", push="STAN: Problem bei mir selbst",
+                                       files=[self.report(f"Aufgabe {task.kind} reißt das Programm mit", task)])
 
     # ---------------- Bericht ----------------
     def shape(self, t) -> str:

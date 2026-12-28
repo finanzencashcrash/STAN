@@ -1,12 +1,14 @@
 """Was hinter jeder Art von Hintergrundaufgabe steckt. Der Worker (worker.py) holt eine Aufgabe aus dem Ledger und ruft hier ihren Eintrag auf.
 
-Ein Eintrag bekommt einen Run und sagt mit done oder more, wie es ausging. Erst danach geht die Meldung an den Owner raus: Bricht STAN dazwischen ab, fehlt höchstens
-die Nachricht, die Arbeit passiert aber nicht doppelt. Fehler fängt der Worker auf, sie zählen dort als Versuch.
+Ein Eintrag bekommt einen Run und sagt mit done oder more, wie es ausging, und mit tell, was der Auftraggeber davon hört. Beides wird zusammen festgeschrieben, wenn der Eintrag
+zurückkehrt (ops/work.py): Bricht STAN vorher ab, beginnt er von vorn und bekommt alles schon Getane zurück, bricht er danach ab, geht die Nachricht beim nächsten Start raus.
+Fehler fängt der Worker auf, sie zählen dort als Versuch.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from ..ops.ledger import Lease, Task
 
@@ -27,6 +29,11 @@ class Run:
     app: object
     task: Task
     lease: Lease
+    end: Callable[[], None] | None = None  # wie es ausging, festgeschrieben wird es am Schluss
+
+    def close(self) -> None:
+        if self.end:
+            self.end()
 
     @property
     def payload(self) -> dict:
@@ -39,16 +46,16 @@ class Run:
         self.app.ledger.save_payload(self.lease, self.payload)
 
     def done(self, result: dict | None = None) -> None:
-        self.app.ledger.finish(self.lease, "done", result=result)
+        self.end = lambda: self.app.ledger.finish(self.lease, "done", result=result)
 
     def more(self, more: bool, result: dict | None = None) -> None:
         """Nächste Runde oder fertig. Zwischen zwei Runden kommen auch andere Aufgaben an die Reihe."""
-        self.app.ledger.finish(self.lease, "ready" if more else "done", result=None if more else result, uncounted=more, progress=more)
+        self.end = lambda: self.app.ledger.finish(self.lease, "ready" if more else "done", result=None if more else result, uncounted=more, progress=more)
 
     def went(self, how: str) -> None:
         """weiter, fertig oder pause: Bei pause bleibt der Stand liegen, „weiter“ holt ihn wieder hervor."""
         if how == "pause":
-            self.app.ledger.pause(self.lease, "Der Stand ist gespeichert, „mach weiter“ setzt genau dort fort")
+            self.end = lambda: self.app.ledger.pause(self.lease, "Der Stand ist gespeichert, „mach weiter“ setzt genau dort fort")
         else:
             self.more(how == "weiter")
 
@@ -65,7 +72,7 @@ class Run:
         """Große Aufgabe: nur, wenn der Rechner Luft hat, sonst in fünf Minuten noch einmal."""
         ok, why = self.app.resources.admit_heavy()
         if not ok:
-            self.app.ledger.finish(self.lease, "retry_wait", error=why, retry_after_s=300)
+            self.end = lambda: self.app.ledger.put_off(self.lease, why, 300)
         return ok
 
     def title(self) -> str:

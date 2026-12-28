@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -72,6 +73,13 @@ def changing(path: Path | str) -> None:
         run.keep(Path(path))
 
 
+def disk_full(exc: BaseException) -> None:
+    """Nach einem misslungenen Schreiben: Liegt es an der Platte, wartet eine Hintergrundarbeit, bis sie wieder geht (ops/work.py)."""
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS):
+        from .ops.work import gone
+        gone(exc, 120)
+
+
 def payload_hash(obj: Any) -> str:
     return sha256_bytes(canonical_json(obj).encode("utf-8"))
 
@@ -88,11 +96,12 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o640) -> None:
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
-    except BaseException:
+    except BaseException as exc:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
+        disk_full(exc)
         raise
 
 

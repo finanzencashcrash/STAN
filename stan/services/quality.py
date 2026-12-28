@@ -126,13 +126,14 @@ class Quality:
 
     def write(self, messages: list[dict], kind: str = "antwort", more: str = "", look: str = "", also=None, stop=None, scope: str = "owner", slot: int | None = None, max_tokens: int | None = None, **how) -> str:
         """Freien Text schreiben lassen, geprüft und berichtigt. look: was das ist; dann folgt der Blick am Schluss. stop(text): Das ist gar kein Ergebnis, nichts prüfen."""
-        got = self.app.llm.chat(messages, slot=slot, max_tokens=max_tokens, **how)
+        ask = self.app.llm.prose if how.get("priority") == "background" else self.app.llm.chat  # im Gespräch liest der Owner beim Schreiben mit
+        got = ask(messages, slot=slot, max_tokens=max_tokens, **how)
         text = (got.text or "").strip()
         if not text or stop and stop(text):
             return text
         if got.finish_reason == "length" and max_tokens:  # abgerissen: Der Rest kommt noch, sonst stünde ein halber Text da
-            ask = "Der Text riss ab, der Platz war voll. Schreib nur noch das Ende, höchstens zwei Sätze, und knüpf genau dort an."
-            text = joined(text, (self.app.llm.chat([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": ask}], slot=slot, max_tokens=300, **how).text or "").strip())
+            end = "Der Text riss ab, der Platz war voll. Schreib nur noch das Ende, höchstens zwei Sätze, und knüpf genau dort an."
+            text = joined(text, (ask([*messages, {"role": "assistant", "content": got.text}, {"role": "user", "content": end}], slot=slot, max_tokens=300, **how).text or "").strip())
         talk = [*messages, {"role": "assistant", "content": text}]
         text = self.fixed(talk, text, kind, more, also, scope, slot, **how)
         if look and (bad := self.look([*messages, {"role": "assistant", "content": text}], look, slot, **how)):

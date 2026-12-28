@@ -42,6 +42,11 @@ class Outbox:
             done += 1
         return done
 
+    def revive(self) -> int:
+        """Beim Start: Was fünfmal nicht ging, noch einmal versuchen. Sonst bliebe ein Dokument für immer unauffindbar, weil einmal die Platte voll war."""
+        with self.db.tx() as c:
+            return c.execute("UPDATE outbox SET attempts=0 WHERE state='pending' AND attempts>=5").rowcount
+
     def pending_count(self) -> int:
         r = self.db.one("SELECT COUNT(*) n FROM outbox WHERE state='pending'")
         return r["n"] if r else 0

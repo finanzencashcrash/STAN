@@ -11,6 +11,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta
 
+from ..ops.work import step
 from ..util import BERLIN, clip, iso
 
 log = logging.getLogger("stan.applications")
@@ -111,6 +112,9 @@ class Applications:
         old = self.get(d["nr"]) if d["art"] == "vorhanden" and d["nr"] else self.find(d["firma"], d["stelle"])
         if not old and not _plain(d["firma"]):
             return ""
+        return step(self.app, f"bewerbung {info['handle']}", lambda: self._entered(info, d, old, sent))
+
+    def _entered(self, info: dict, d: dict, old: dict | None, sent: bool) -> str:
         if old:
             now = self.change(old, stand=d["stand"], stelle=old["stelle"] or d["stelle"], mail=info["handle"])
             if sent and now["stand"] in OPEN:  # selbst geschrieben: Die Wartezeit beginnt neu

@@ -109,7 +109,7 @@ def run_backup(app) -> dict:
         paths = paths + [str(cfg_dir)]
     cmd += [f"{repo}::{name}"] + paths
     r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=6 * 3600)
-    if r.returncode not in (0, 1):  # 1 = Warnung
+    if r.returncode not in (0, 1) and "already exists" not in r.stderr:  # 1 = Warnung. Schon da: Der eben unterbrochene Anlauf hat es fertig geschrieben
         raise BackupError(f"borg create fehlgeschlagen ({r.returncode}): {r.stderr[-800:]}")
     with app.db.tx() as c:
         c.execute("INSERT INTO meta(key, value) VALUES ('last_backup', ?) ON CONFLICT(key) DO UPDATE SET value=?",

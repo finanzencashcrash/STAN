@@ -60,6 +60,12 @@ class Script:
             on_token("Fertig.")
         return self.last
 
+    def prose(self, messages, **kw):
+        return self.chat(messages, **kw)
+
+    def text_in(self, messages, schema, **kw):
+        return self.chat(messages, **kw)
+
     def health(self) -> dict:
         return {"ok": True, "status": "Probelauf", "n_ctx": 16384}
 

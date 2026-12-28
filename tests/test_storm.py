@@ -14,6 +14,7 @@ from stan.app import App
 from stan.config import load_config
 from stan.documents.ops import unfit
 from stan.llm.client import LLMBadOutput, LLMUnavailable
+from stan.ops import ledger
 from stan.ops.stop import reconcile
 from stan.services import worklist
 from stan.services.worker import Worker
@@ -251,6 +252,7 @@ def test_storm(e, kind, seed, monkeypatch):
     """Jeder zehnte Schritt geht schief, dazu Stromausfälle an jeder Stelle, und nach jedem ein frisch gestartetes STAN."""
     R, on = random.Random(seed), [True]
     monkeypatch.setattr(worklist, "time", type("T", (), {"time": staticmethod(lambda: 1e10 * (R.random() + 1)), "monotonic": staticmethod(lambda: 0.0), "sleep": staticmethod(lambda s: None)}))
+    monkeypatch.setattr(ledger, "CRASHES", 99)  # hier schlägt der Zufall zu, nicht dreimal dieselbe Stelle (test_work.py)
     e.app.cfg.google.enabled = True
 
     def hit(p=.06):
@@ -276,6 +278,8 @@ def test_storm(e, kind, seed, monkeypatch):
             if kind == "neu" and "mail_draft" in may and '"entwurf"' not in text:
                 mail = written(who, FIRMS.index(who))["mail"]
                 return {"action": "mail_draft", "args": {"to": mail["an"], "subject": mail["betreff"], "body": mail["text"], "attachments": [made[-1], e.cv]}}
+            if kind == "alt" and "edit_document" in may and "Hansa" in text and not re.search(r"Ergebnis von edit_document", text):
+                return {"action": "edit_document", "args": {"document_id": re.findall(r"\bD\d+\b", text.split("<eintrag>")[-1])[0], "ersetzen": [{"alt": "halte bei der Hansa Logistik den Kontakt", "neu": "halte den Kontakt"}]}}
             return {"action": "report", "relevant": True, "text": "Fertig."}
     llm, plan = Storm(), e.app.llm.plan
     llm.plan = plan

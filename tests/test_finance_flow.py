@@ -191,11 +191,14 @@ def test_whatsapp_sends_result_files(app):
     sent = []
 
     class Ch:
+        def send_text(self, to, text):
+            pass
+
         def send_media(self, to, name, data, mime, caption=""):
             sent.append((to, name, mime))
 
     app.channels.register("whatsapp", Ch())
-    app.channels._send_files("whatsapp", "491700000001@s.whatsapp.net", [("lebensplan.png", b"x", "image/png")])
+    app.channels._tell("whatsapp", "491700000001@s.whatsapp.net", "Hier", [("lebensplan.png", b"x", "image/png")])
     assert sent == [("491700000001@s.whatsapp.net", "lebensplan.png", "image/png")]
 
 

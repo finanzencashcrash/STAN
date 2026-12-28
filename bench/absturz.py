@@ -31,7 +31,7 @@ ap.add_argument("--nur", default="")
 ap.add_argument("--jede", type=int, default=1, help="nur jede n-te Stelle")
 ap.add_argument("--json")
 ap.add_argument("--zeigen", action="store_true")
-args = ap.parse_args()
+args = ap.parse_args() if __name__ == "__main__" else ap.parse_known_args()[0]
 sys.path[:0] = [args.tree, str(HERE.parent / "tests")]
 import stan  # noqa: E402  zuerst: tests/conftest.py stellt sonst die eigene Fassung voran
 
@@ -81,33 +81,42 @@ def _home(e, folder: Path) -> None:
     e.app.cfg.pc.enabled = True
 
 
+class Raw:
+    """Die echte SQLite-Verbindung, nur dass hier etwas dazwischenkommen kann: unterhalb von allem, was STAN selbst absichert."""
+
+    def __init__(self, conn):
+        self.conn, self.seen = conn, conn.total_changes
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+    def _around(self, sql: str, do):
+        last = sql == "COMMIT" and self.conn.total_changes != self.seen
+        alone = not self.conn.in_transaction and WRITES.match(sql)
+        what = "dem Festschreiben" if last else sql.split()[0] if alone else ""
+        if what:
+            B.tick("vor " + what)
+        out = do()
+        if last or alone:
+            self.seen = self.conn.total_changes
+        if what:
+            B.tick("nach " + what)
+        return out
+
+    def execute(self, sql, params=()):
+        return self._around(sql, lambda: self.conn.execute(sql, params))
+
+    def executemany(self, sql, params):
+        return self._around(sql, lambda: self.conn.executemany(sql, params))
+
+
 def _wire():
-    end, run, many = db.Connection.__exit__, db.Connection.execute, db.Connection.executemany
+    init = db.Connection.__init__
 
-    def __exit__(self, kind, exc, tb):
-        last = self._depth == 1 and kind is None and self.raw.in_transaction and self.raw.total_changes != getattr(self, "_seen", -1)
-        if last:
-            try:
-                B.tick("vor dem Festschreiben")
-            except Gone as g:
-                end(self, Gone, g, None)
-                raise
-        end(self, kind, exc, tb)
-        self._seen = self.raw.total_changes
-        if last:
-            B.tick("nach dem Festschreiben")
-
-    def around(real):
-        def execute(self, sql, params=()):
-            alone = not self._depth and WRITES.match(sql)
-            if alone:
-                B.tick("vor " + sql.split()[0])
-            out = real(self, sql, params)
-            if alone:
-                B.tick("nach " + sql.split()[0])
-            return out
-        return execute
-    db.Connection.__exit__, db.Connection.execute, db.Connection.executemany = __exit__, around(run), around(many)
+    def __init__(self, *a, **kw):
+        init(self, *a, **kw)
+        self.raw = Raw(self.raw)
+    db.Connection.__init__ = __init__
 
     for name in ("rename", "replace", "link", "unlink"):
         def step(*a, _real=getattr(os, name), _name=name, **kw):
@@ -228,7 +237,7 @@ def everything(e) -> dict:
     return out
 
 
-STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d{6}|\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:\d\d)?|\b\d\d:\d\d(:\d\d)?\b|\b[0-9a-f]{12,}\b|\b(evt?|dec|exe|task|q)_\w+|\b1[789]\d{8}\b|\b(D|K|M|ENT|R|N|C|KU|B|V)\d+\b|\b\d{4}-\d\d-\d\d\b")
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d{6}|\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:\d\d)?|\b\d\d:\d\d(:\d\d)?\b|\b[0-9a-f]{12,}\b|\b(evt?|dec|exe|task|q)_\w+|\b1[789]\d{8}\b|\b(D|K|M|ENT|R|N|C|KU|B|V)\d+\b|\bstan-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\b|\b\d{4}-\d\d-\d\d\b")
 
 
 def plain(x) -> str:
@@ -248,7 +257,10 @@ def compare(want: dict, got: dict) -> list[str]:
     for src, dst in ((want, a), (got, b)):
         for k, v in src.items():
             dst.setdefault(STAMP.sub("~", k), []).append(sorted(plain(x) for x in v) if isinstance(v, list) else plain(v))
-    out += [f"{k}: {str(sorted(a[k], key=str))[:160]} -> {str(sorted(b[k], key=str))[:160]}" for k in a if k in b and sorted(a[k], key=str) != sorted(b[k], key=str)]
+    for k in a:
+        if k in b and (x := str(sorted(a[k], key=str))) != (y := str(sorted(b[k], key=str))):
+            i = max(0, next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y))) - 40)
+            out.append(f"{k}: …{x[i:i + 160]} -> …{y[i:i + 160]}")
     return out
 
 
@@ -410,4 +422,5 @@ def main() -> None:
         Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=1))
 
 
-main()
+if __name__ == "__main__":
+    main()

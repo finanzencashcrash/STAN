@@ -24,7 +24,8 @@ from typing import Callable
 import httpx
 
 from ..config import LLMConfig
-from ..flaws import garbled, looping, once, strings, without_marks
+from ..flaws import fits, garbled, looping, not_text, once, strings, without_marks
+from ..ops.work import WORK, gone
 
 log = logging.getLogger("stan.llm")
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
@@ -105,10 +106,29 @@ def _cut_texts(d) -> list[str]:
     return [x for v in (d.values() if isinstance(d, dict) else d if isinstance(d, list) else ()) for x in _cut_texts(v)]
 
 
+def dataset(comp: Completion, schema: dict) -> dict:
+    """Der Datensatz aus einer Antwort. Leeres, Abgebrochenes, Unlesbares und Unvollständiges gilt nicht."""
+    text = comp.text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```\w*\n?|```$", "", text).strip()
+    if not text:
+        raise LLMBadOutput("leere strukturierte Ausgabe")
+    if comp.finish_reason == "length":
+        raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", text)
+    try:
+        d = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise LLMBadOutput(f"kein gültiges JSON: {text[:120]}") from exc
+    if why := fits(d, schema) if isinstance(d, dict) else "kein Datensatz":
+        raise LLMBadOutput(f"{why}: {text[:120]}")
+    return d
+
+
 def _all(messages: list[dict]) -> str:
     return "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
 
 
+PROSE = {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {"text": {"type": "string", "minLength": 1}}}
 CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein gerades Anführungszeichen beendet den Text. Gib alles noch einmal vollständig aus "
        "und schließ jedes „ mit “.")
 
@@ -249,11 +269,27 @@ class LLMClient:
         if json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
             body["temperature"] = min(body["temperature"], 0.2) if temperature is None else temperature
+        work = WORK.get() if priority != "ahead" else None
+        if work and (had := work.answered(key := work.key(body))):  # der unterbrochene Anlauf hat das schon gefragt
+            return Completion(**had)
+        try:
+            comp = self._sound(messages, body, json_schema, on_token, priority, wait_s, preempt, think)
+        except LLMBusy as exc:
+            gone(exc, 180)
+            raise
+        except LLMUnavailable as exc:
+            gone(exc, 60)
+            raise
+        if work:
+            work.answer(key, {"text": comp.text, "finish_reason": comp.finish_reason})
+        return comp
+
+    def _sound(self, messages: list[dict], body: dict, json_schema: dict | None, on_token, priority: str, wait_s: float | None, preempt: bool, think: int) -> Completion:
         odd = None
         for _ in range(3):  # Kauderwelsch ist ein Ausrutscher: noch einmal, mit anderem Zufall. Zweimal dasselbe ist so gemeint
             comp = self._once(body, on_token, priority, wait_s, preempt)
-            again = "Schleife" if comp.finish_reason == "loop" else garbled(comp.text, _all(messages)) if json_schema is None and not think else ""
-            if not again or again == odd:
+            again = "Schleife" if comp.finish_reason == "loop" else garbled(comp.text, _all(messages)) or body["max_tokens"] > 8 and not_text(comp.text) if json_schema is None and not think else ""
+            if not again or again == odd and again not in ("leere Antwort", "abgebrochener Datensatz"):
                 break
             log.info("Antwort des Modells misslungen (%s), noch einmal", again.split("„")[0])
             odd, body["temperature"] = again, 0.7
@@ -272,7 +308,7 @@ class LLMClient:
         elif priority == "ahead":
             comp = self._run_ahead(body, 5 if wait_s is None else wait_s)
         else:
-            comp = self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt)
+            comp = self._steady(lambda: self._run_background(body, on_token, 5 if wait_s is None else wait_s, preempt), on_token)
         comp.text = THINK_RE.sub("", comp.text).strip()
         self.last, self.answered_at, self.stalled = comp, time.time(), 0
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
@@ -304,13 +340,16 @@ class LLMClient:
 
     def _steady(self, run: Callable[[], Completion], on_token) -> Completion:
         """Eine Anfrage ändert nichts, sie darf also wiederholt werden: Ein Neustart oder Ausrutscher des Modells kostet Zeit, nicht die Antwort."""
-        end, left = time.monotonic() + self.WAIT_S, 2
+        end, left, down = time.monotonic() + self.WAIT_S, 2, 0
         while True:
             try:
                 return run()
-            except LLMUnavailable:
+            except LLMUnavailable as exc:
+                down += 1
                 if self.last is None or not self._back(end):  # hat es noch nie geantwortet, läuft es wohl gar nicht: gleich sagen
                     raise
+                if down >= 3:  # es kommt wieder und ist bei genau dieser Anfrage gleich wieder weg: Warten hilft nicht, sonst ginge das ewig so
+                    raise LLMHiccup(f"Das Sprachmodell bricht bei dieser Anfrage immer wieder ab ({exc})") from exc
             except LLMHiccup:
                 left -= 1
                 if left < 0:
@@ -541,17 +580,22 @@ class LLMClient:
     def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text=None, fresh: bool = False) -> dict:
         comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority, temperature=0.7 if fresh else None,
                          wait_s=wait_s, on_token=TextInside(on_text) if on_text else None)
-        text = comp.text.strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```\w*\n?|```$", "", text).strip()
-        if not text:
-            raise LLMBadOutput("leere strukturierte Ausgabe")
-        if comp.finish_reason == "length":
-            raise LLMBadOutput("strukturierte Ausgabe abgeschnitten", text)
+        return dataset(comp, schema)
+
+    def prose(self, messages: list[dict], **kw) -> Completion:
+        """Ein Text, den andere lesen: eine Mail, ein Bericht. Er steht in einem Feld, also kann davor kein „Klar, mache ich“ und statt seiner kein Datensatz stehen."""
+        got = self.text_in(messages, PROSE, **kw)
+        if got.finish_reason == "stop":
+            got.text = json.loads(got.text)["text"]
+        elif begun := re.match(r'\s*\{\s*"text"\s*:\s*"', got.text):  # der Platz war voll: was bis dahin geschrieben war
+            got.text = json.loads('"' + re.sub(r'(?<!\\)((?:\\\\)*)\\(u[0-9a-fA-F]{0,3})?$', r"\1", got.text[begun.end():]) + '"', strict=False)
+        return got
+
+    def text_in(self, messages: list[dict], schema: dict, **kw) -> Completion:
+        """Ein langer Text in einem Datensatz, geprüft wie jede strukturierte Ausgabe. Reicht nur der Platz nicht, kommt der Anfang zurück (finish_reason length)."""
         try:
-            d = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise LLMBadOutput(f"kein gültiges JSON: {text[:120]}") from exc
-        if not isinstance(d, dict) or not d and schema.get("required", schema.get("oneOf")):
-            raise LLMBadOutput(f"kein Datensatz: {text[:120]}")
-        return d
+            return Completion(text=json.dumps(self.json(messages, schema, **kw), ensure_ascii=False), finish_reason="stop")
+        except LLMBadOutput as exc:
+            if not exc.partial:
+                raise
+            return Completion(text=exc.partial, finish_reason="length")

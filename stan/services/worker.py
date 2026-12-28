@@ -13,9 +13,10 @@ import logging
 import threading
 from datetime import datetime
 
-from ..llm.client import LLMBusy, LLMError, LLMUnavailable
+from ..llm.client import LLMBusy, LLMError
 from ..ops.approvals import UNATTENDED
 from ..ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL, LeaseLost
+from ..ops.work import WORK, Later, Work
 from ..util import BERLIN, clip, first_of, iso
 from .tasks import HANDLERS, Run
 
@@ -50,7 +51,7 @@ class Worker:
         self.owner = f"worker-{id(self):x}"
 
     def start(self) -> None:
-        self.app.ledger.release_all()  # was beim letzten Mal mittendrin war, geht sofort weiter
+        self.resume()
         self._thread = threading.Thread(target=self._run, args=(self.jobs,), name="stan-worker", daemon=True)
         self._thread.start()
         # eigener Faden: Erinnerungen und Mailabruf warten nicht, bis ein minutenlanger Ablauf fertig ist
@@ -69,7 +70,13 @@ class Worker:
             except Exception:
                 log.exception("Vorauslesen fehlgeschlagen")
 
+    def resume(self) -> None:
+        """Was beim letzten Mal mittendrin war, geht sofort weiter."""
+        for task in self.app.ledger.release_all():
+            self.app.selfcheck.crashed(task)
+
     def stop(self) -> None:
+        self.app.ledger.ended_well()
         self._stop.set()
         self.app.ahead.set()
         for t in (self._timer, self._thread, self._ahead):
@@ -123,6 +130,7 @@ class Worker:
     def jobs(self) -> None:
         """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
         app = self.app
+        app.ledger.orphans(self.owner)
         app.outbox.process()
         app.journal.follow()
         if app.stop.active():
@@ -130,6 +138,7 @@ class Worker:
         if not getattr(self, "_revived", False):
             self._revived = True
             app.ledger.revive_busy()  # früher als „belegt“ blockierte Aufgaben nachholen
+            app.outbox.revive()
             self.migrate()
         app.ledger.heal()
         if getattr(app, "warm_done", None) is False:
@@ -163,31 +172,47 @@ class Worker:
                 log.warning("%s: %s", name, exc)
 
     def run_task(self, task, lease) -> None:
-        app = self.app
+        """Ein Anlauf. Was dabei geschieht, hält ops/work.py fest, bis der Stand gespeichert ist."""
+        app, run, token, stopped = self.app, Run(self.app, task, lease), WORK.set(Work(self.app, task.task_id)), None
         try:
             if app.stop.active():
                 app.ledger.finish(lease, "ready", error="STOP aktiv", uncounted=True)
             elif work := HANDLERS.get(task.kind):
-                work(Run(app, task, lease))
+                work(run)
+                run.close()
             else:
                 app.ledger.finish(lease, "blocked", error=f"unbekannte Task-Art {task.kind}")
-        except LeaseLost:
+        except (Exception, Later) as exc:
+            stopped = exc
+        finally:
+            WORK.reset(token)
+        if stopped:
+            self._stopped(task, lease, stopped)
+        app.journal.follow(task.task_id)
+
+    def _stopped(self, task, lease, exc: BaseException) -> None:
+        app = self.app
+        if isinstance(exc, LeaseLost):
             log.warning("Lease verloren für %s – Ergebnis verworfen", task.task_id)
-        except LLMBusy:
-            # nur belegt: ohne Fehlversuch-Grenze später erneut, nie „blockiert“
-            app.ledger.finish(lease, "retry_wait", error="wartet, bis das Modell frei ist", retry_after_s=180, uncounted=True)
-        except (LLMUnavailable, LLMError) as exc:
+        elif isinstance(exc, Later):
+            log.info("%s wartet: %s", task.task_id, exc)
+            app.ledger.put_off(lease, str(exc), exc.wait_s)
+        elif isinstance(exc, LLMBusy):  # nur belegt: ohne Fehlversuch-Grenze später erneut, nie „blockiert“
+            app.ledger.put_off(lease, "wartet, bis das Modell frei ist", 180)
+        elif isinstance(exc, LLMError):
             if app.stop.active() or not app.llm.health().get("ok"):  # angehalten oder Modell weg: nicht die Schuld der Aufgabe
-                app.ledger.finish(lease, "retry_wait", error=str(exc), retry_after_s=60, uncounted=True)
+                app.ledger.put_off(lease, str(exc), 60)
             else:
                 self.failed(task, lease, str(exc), 120)
-        except Exception as exc:
-            log.exception("Task %s fehlgeschlagen", task.task_id)
+        else:
+            log.error("Task %s fehlgeschlagen", task.task_id, exc_info=exc)
             self.failed(task, lease, f"{type(exc).__name__}: {exc}", 60)
 
     def failed(self, task, lease, error: str, wait_s: int) -> None:
         """Noch einmal versuchen oder hängen lassen. Was der Owner selbst beauftragt hat, verschwindet dabei nie wortlos."""
         app = self.app
+        with app.db.tx() as c:
+            Work.forget(c, task.task_id)
         if task.max_attempts > 1 and self._moved_on(task, lease):  # seit dem letzten Fehler ging es voran: Das ist ein neuer Fehler, nicht derselbe noch einmal
             return app.ledger.finish(lease, "retry_wait", error=error, retry_after_s=wait_s, progress=True)
         final = task.attempts >= task.max_attempts
@@ -355,7 +380,7 @@ class Worker:
         except Exception as exc:
             log.warning("Lernen aus Gesprächen: %s", exc)
         if app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21:
-            app.ledger.add("ahead", {}, priority=7, max_attempts=1, dedupe_key=f"ahead:{now.date().isoformat()}")
+            app.ledger.add("ahead", {}, priority=7, dedupe_key=f"ahead:{now.date().isoformat()}")
         if now.hour >= 10 and not app.db.one("SELECT 1 FROM meta WHERE key=?", (key := f"fristen:{now.date().isoformat()}",)):
             with app.db.tx() as c:
                 c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")

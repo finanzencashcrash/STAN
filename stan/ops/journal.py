@@ -24,7 +24,7 @@ from ..util import RUN, iso, new_id, utcnow
 log = logging.getLogger("stan.journal")
 BIG = 1024 * 1024  # größere Dateien liegen als Kopie daneben statt in der Datenbank
 # Buchführung über die Aktionen selbst, Kennungen fremder Dinge (M…, K…): Das bleibt stehen, auch wenn die Aktion zurückgerollt wird
-OUTSIDE = {"executions", "audit_events", "leases", "fencing", "journal", "approvals", "notifications", "ext_refs", "sqlite_sequence"}
+OUTSIDE = {"executions", "audit_events", "leases", "fencing", "journal", "approvals", "notifications", "ext_refs", "sqlite_sequence", "werk", "antworten"}
 
 
 BROKEN_OFF, NOTHING = "unterbrochen und zurückgerollt", "hatte nicht gewirkt"  # beides hat nichts hinterlassen und darf noch einmal laufen
@@ -171,6 +171,10 @@ class Journal:
     def _note(self, exe: str, art: str, ort: str, value: Any) -> None:
         self.db.conn.execute("INSERT INTO journal(exe, art, ort, vorher, at) VALUES (?,?,?,?,?)", (exe, art, ort, json.dumps(value, ensure_ascii=False, default=str), iso()))
 
+    def report(self, task_id: str, kind: str, data: dict) -> None:
+        """Was eine Hintergrundaufgabe zu sagen hat, zusammen mit ihrem Stand (ops/work.py). Hinaus geht es mit follow."""
+        self._note(task_id, "bericht", kind, data)
+
     def done(self, exe: str) -> None:
         """Die Aktion gilt. Gehört in dieselbe Transaktion wie der Vermerk darüber. Was danach nach außen geht (after), steht noch aus."""
         self.db.conn.execute("DELETE FROM journal WHERE exe=? AND art!='danach'", (exe,))
@@ -179,7 +183,7 @@ class Journal:
     def follow(self, exe: str | None = None) -> dict:
         """Nach dem Festschreiben: hinaus damit. Ohne exe alles, was nach einem Absturz noch aussteht."""
         out: dict = {}
-        for r in self.db.query("SELECT j.* FROM journal j JOIN executions e ON e.execution_id=j.exe WHERE j.art='danach' AND e.state='committed' AND (? IS NULL OR j.exe=?) ORDER BY j.id", (exe, exe)):
+        for r in self.db.query("SELECT j.* FROM journal j LEFT JOIN executions e ON e.execution_id=j.exe WHERE (j.art='danach' AND e.state='committed' OR j.art='bericht') AND (? IS NULL OR j.exe=?) ORDER BY j.id", (exe, exe)):
             try:
                 out.update(self.handlers[r["ort"]](json.loads(r["vorher"]), f"{r['exe']}-{r['id']}") or {})
             except Exception as exc:  # bleibt stehen und wird nachgeholt

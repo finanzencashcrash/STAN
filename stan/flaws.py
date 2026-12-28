@@ -6,6 +6,7 @@ und läuft deshalb bei jeder Ausgabe mit: garbled schon beim Schreiben (llm/clie
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import date, datetime
@@ -92,6 +93,41 @@ def garbled(text: str, seen: str = "", share: float = 0.1) -> str:
             for m in FOREIGN.finditer(line):
                 if m[0] not in seen and len(m[0]) <= 6 and len("".join(FOREIGN.findall(text))) < share * letters and re.search(r"[a-zäöüß]{3}", line):
                     return f"fremde Schriftzeichen „{m[0]}“"
+    return ""
+
+
+def not_text(text: str) -> str:
+    """Ein Text war gefragt, gekommen ist nichts oder ein Datensatz. Leer = in Ordnung."""
+    text = re.sub(r"^```\w*\n?|```$", "", text.strip()).strip()
+    if not text or text in ("null", "None", "undefined"):
+        return "leere Antwort"
+    if not re.match(r'\{\s*("|\}|$)|\[\s*([{"\[\]]|$)', text):
+        return ""
+    try:
+        return "Datensatz statt Text" if json.loads(text) else "leere Antwort"
+    except ValueError:
+        return "abgebrochener Datensatz" if re.match(r'\{\s*"\w+"\s*:', text) and not text.endswith("}") else ""
+
+
+def fits(d, schema: dict) -> str:
+    """Hat der Datensatz die verlangte Form? Leer = ja, sonst was fehlt. Die Grammatik des Modellservers sorgt schon dafür; hier fällt auf, wenn sie einmal nicht greift."""
+    if options := schema.get("oneOf") or schema.get("anyOf"):
+        meant = [s for s in options if isinstance(d, dict) and all(d.get(k) == p["const"] for k, p in (s.get("properties") or {}).items() if "const" in p)]
+        found = [fits(d, s) for s in meant or options]
+        return "" if "" in found else found[0]
+    if "const" in schema and d != schema["const"]:
+        return f"{d!r} statt {schema['const']!r}"
+    if "enum" in schema and d not in schema["enum"]:
+        return f"{str(d)[:40]!r} steht nicht zur Wahl"
+    kind = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}.get(schema.get("type")) if isinstance(schema.get("type"), str) else None
+    if kind and (not isinstance(d, kind) or isinstance(d, bool) and kind is not bool):
+        return f"{str(d)[:40]!r} ist kein {schema['type']}"
+    if isinstance(d, dict):
+        if missing := [k for k in schema.get("required") or [] if k not in d]:
+            return f"{missing[0]} fehlt"
+        return next((f"{k}: {why}" for k, s in (schema.get("properties") or {}).items() if k in d and (why := fits(d[k], s))), "")
+    if isinstance(d, list) and isinstance(schema.get("items"), dict):
+        return next((why for x in d if (why := fits(x, schema["items"]))), "")
     return ""
 
 

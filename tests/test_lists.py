@@ -267,6 +267,20 @@ def test_an_entry_that_needs_more_gets_tools_and_a_bad_plan_is_replaced(e):
     assert "4 von 4 erledigt" in e.wa.texts[-1]
 
 
+def test_done_is_not_believed_when_the_file_was_never_touched(e):
+    """Auf dem freien Weg meldet das Modell „fertig“, ohne die Datei anzufassen. Sie wird gelesen, bevor das gilt."""
+    wrong = old_file(e, "Bewerbung", letter(0, ersetzt={"halte den Kontakt": "halte bei der Hansa Logistik den Kontakt"}))
+    e.app.llm.plan.update(art="datei")
+    e.app.llm.work = lambda messages, props: {"fehlt": "Dafür brauche ich Werkzeuge."}
+    e.app.llm.judge = lambda text, messages: [{"stelle": "Hansa Logistik", "was": "falsche Firma", "schwer": True}] if "Hansa" in text else []
+    fix = {"action": "edit_document", "args": {"document_id": wrong, "ersetzen": [{"alt": "halte bei der Hansa Logistik den Kontakt", "neu": "halte den Kontakt"}]}}
+    e.app.llm.steps = [{"action": "report", "relevant": True, "text": "Fertig."}, fix, {"action": "report", "relevant": True, "text": "Berichtigt."}]
+    start(e, eintraege=[wrong])
+    drain(e)
+    assert "1 von 1 erledigt" in e.wa.texts[-1] and not e.app.llm.steps
+    assert "Hansa" not in pymupdf.open("pdf", e.wa.files[-1][1])[0].get_text()
+
+
 def test_a_job_hands_many_entries_to_the_list(e):
     """„Prüf alle Bewerbungen“ landet oft als Auftrag: Er arbeitet die Einträge nicht mehr einzeln und frei ab."""
     from stan.services import job

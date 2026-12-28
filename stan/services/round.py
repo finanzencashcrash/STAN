@@ -568,7 +568,8 @@ class Round:
         """Eine Zeile im Protokoll: k = Kennung des Aufrufs, z = was das Modell davon in späteren Runden liest."""
         act = (self.ctx.actions or [{}])[-1]
         ok = act.get("status") != "fehler" and '"fehler"' not in out[:200]
-        what = first_of(args, "url", "query", "was", "document_id", "filename", "mail", "pfad", "befehl") or " ".join(str(args.get(k) or "") for k in ("name", "thema", "input")).strip()
+        what = first_of(args, "url", "query", "was", "document_id", "filename", "mail", "pfad", "befehl") or ", ".join(
+            clip(" ".join(str(v).split()), 70) for v in args.values() if isinstance(v, (str, int, float)) and not isinstance(v, bool) and v not in ("", 0))
         kept = m[0] if (m := re.search(r"→ L\d+", act.get("text") or "")) else ""
         line = " ".join(x for x in (name, clip(str(what), 160, ""), kept if ok else "Fehler: " + clip(str(act.get("text") or "ging nicht"), 240, "")) if x)
         return {"k": key, "n": name, "ok": ok, **({"tat": True} if ok and act.get("status") not in (None, "gelesen") else {}), "z": line}
