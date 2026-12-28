@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classify, extraText, OutboundCache, quotedOf, Relay, textOf, selfIdsOf, isSelfChat } from "./lib.mjs";
+import { classify, extraText, messageIdFor, OutboundCache, quotedOf, Relay, SentKeys, textOf, selfIdsOf, isSelfChat } from "./lib.mjs";
 
 const me = selfIdsOf({ id: "491701234567:12@s.whatsapp.net", lid: "123456789012345:12@lid" });
 const base = (key, extra = {}) => ({
@@ -119,4 +119,17 @@ test("Standort, Kontakt und Umfrage kommen als Text an", () => {
   assert.match(extraText({ contactMessage: { displayName: "Lena", vcard: "BEGIN:VCARD\nitem1.TEL;waid=49151:+49 151 1\nEND:VCARD" } }), /Lena\nTEL: \+49 151 1/);
   assert.equal(extraText({ pollCreationMessage: { name: "Wann?", options: [{ optionName: "Mo" }, { optionName: "Di" }] } }), "[Umfrage] Wann?: Mo / Di");
   assert.equal(extraText({ conversation: "x" }), "");
+});
+
+test("Eine Sendung behält ihre Kennung, und was raus ist, bleibt auch nach einem Neustart gemerkt", () => {
+  assert.equal(messageIdFor("p7-1"), messageIdFor("p7-1"));
+  assert.notEqual(messageIdFor("p7-1"), messageIdFor("p7-2"));
+  assert.match(messageIdFor("p7-1"), /^3EB0[0-9A-F]{18}$/);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "keys-")), "sent.json");
+  const keys = new SentKeys(file, 4);
+  for (const k of ["a", "b", "c", "d", "e"]) keys.add(k);
+  const again = new SentKeys(file, 4);
+  assert.ok(again.has("e") && !again.has("a"));
+  fs.writeFileSync(file, "{kaputt");
+  assert.equal(new SentKeys(file).has("e"), false);
 });

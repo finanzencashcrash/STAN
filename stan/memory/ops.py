@@ -9,7 +9,7 @@ from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, OWN, below
 from ..paths import safe_write_bytes
-from ..util import clip, dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
+from ..util import changing, clip, dump_yaml, first, iso, read_yaml, sha256_bytes, split_frontmatter
 from .store import ID_RE, event_hash, file_hash, knowledge_doc, new_event
 
 SOURCE_REF = {"type": "object", "properties": {"source_type": {"enum": ["document", "knowledge", "event", "decision"]},
@@ -30,6 +30,7 @@ def _write(app, path, text: str, exclusive: bool = False) -> str:
 
 def _remove(path) -> None:
     undo.file(path)
+    changing(path)
     path.unlink()
 
 

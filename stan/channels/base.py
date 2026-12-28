@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from functools import cached_property
 
 from ..llm.client import LLMError, LLMUnavailable
-from ..util import phone
+from ..util import clip, iso, phone
 
 log = logging.getLogger("stan.channels")
 
@@ -102,6 +102,7 @@ class ChannelHub:
         self._out = threading.RLock()
         self.heard: dict[str, float] = {}  # Person -> wann zuletzt mit STAN gesprochen
         self.fresh: set[str] = set()       # hat ihn gerade erst angesprochen
+        app.journal.handlers["whatsapp"] = self.outgoing
         self.stuck: dict[tuple[str, str], str] = {}  # wohin gerade nichts durchkommt und warum
 
     @cached_property
@@ -185,6 +186,20 @@ class ChannelHub:
             hint = "\n\n(Ich lese hier jetzt mit, bis du „Stan, fertig“ schreibst oder eine Viertelstunde Ruhe ist.)"
         return f"{SIGN}{text}{hint}"
 
+    def outgoing(self, d: dict, key: str) -> dict:
+        """Eine festgeschriebene Nachricht an jemand anderen (ops/journal.py, after): in den Ausgang und gleich los. Mit derselben Kennung geschieht nichts zweimal."""
+        app = self.app
+        files = [app.documents.original(d["scope"], i) for i in d.get("documents") or []]
+        from ..documents.make import mime_of
+        if d.get("verlauf"):
+            pid, said = d["verlauf"]
+            conv = app.sessions.get_or_create("whatsapp", d["to"], pid, "shared").conv_id
+            if not any(h["content"] == said for h in app.sessions.history(conv, 1)):
+                app.sessions.add(conv, "assistant", said, {"announce": False})
+        self.post.queue_all("whatsapp", d["to"], d["text"], [(n, data, mime_of(n)) for n, data in files], key)
+        self.flush("whatsapp", d["to"], force=True)
+        return {} if not self.post.waiting("whatsapp", d["to"]) else {"zustellung": "liegt bereit und geht von selbst raus, sobald WhatsApp wieder verbunden ist. Nicht noch einmal schicken"}
+
     def to_person(self, p: dict, text: str, files=None) -> None:
         """An genau diese Person, an die Nummer, die für sie eingetragen ist."""
         self.send("whatsapp", p["phones"][0], text=self.signed((p["pid"], "shared"), text))
@@ -265,8 +280,10 @@ class ChannelHub:
 
     def resume(self) -> int:
         """Nach einem Start: Unbeantwortetes wieder aufnehmen. Was dabei schon ausgeführt war, erfährt das Modell."""
-        n = 0
-        for r in self.post.left():
+        n, left = 0, self.post.left()
+        if begun := [r["angefangen"] for r in left if r["angefangen"]]:
+            self.app.approvals.reopen(iso(datetime.fromtimestamp(min(begun), timezone.utc)))
+        for r in left:
             ch, msg = self.get(r["kanal"]), Inbound(**r["daten"], attachments=r["anhang"])
             ident = self.resolve_identity(msg)
             if not ch or not hasattr(ch, "replier") or ident is None:
@@ -289,7 +306,6 @@ class ChannelHub:
 
     def _already_answered(self, msg: Inbound, ident: tuple[str, str], row: dict) -> str | None:
         """Steht die Antwort auf diese Nachricht schon im Verlauf? „“ = ja, zusammen mit einer anderen Nachricht, die sie mitnimmt."""
-        from ..util import iso
         conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, *ident)
         hist, since = self.app.sessions.history(conv.conv_id, 40), iso(datetime.fromtimestamp(row["ts"], timezone.utc))
         for h, nxt in zip(hist, hist[1:]):
@@ -301,7 +317,6 @@ class ChannelHub:
     def _interrupted(self, scope: str, since: float | None, why: str = "wurde STAN durch einen Neustart unterbrochen") -> str:
         if not since:
             return ""
-        from ..util import clip, iso
         rows = self.app.db.query("SELECT operation, args_json, state FROM executions x WHERE scope=? AND state IN ('committed','outcome_unknown') AND created_at>=? AND EXISTS "
                                  "(SELECT 1 FROM audit_events a WHERE a.execution_id=x.execution_id AND a.actor_role!='system') ORDER BY created_at",
                                  (scope, iso(datetime.fromtimestamp(since, timezone.utc))))
@@ -512,6 +527,8 @@ class ChannelHub:
         """Wartendes der Reihe nach zustellen. Klemmt ein Empfänger, wartet dort alles Weitere: Die Reihenfolge bleibt."""
         n, stuck = 0, set()
         with self._out:
+            if (old := [x for x in self.post.expired() if x["ziel"].isdigit() and x["ziel"] != self.owner_address()]):
+                self.notify_owner("Nicht zugestellt, WhatsApp war zu lange weg: " + "; ".join(f"an +{x['ziel']}: „{x['name'] or clip(x['text'] or '', 80)}“" for x in old) + ". Sag Bescheid, wenn ich es noch schicken soll.")
             for w in self.post.waiting(channel, to):
                 ch, dest = self.get(w["kanal"]), (w["kanal"], w["ziel"])
                 if dest in stuck or not ch or not force and w["naechster"] > time.time():
@@ -519,7 +536,8 @@ class ChannelHub:
                     continue
                 x = self.post.item(w["id"])
                 keyed = {"key": f"p{x['id']}-{int(x['ts'])}"} if getattr(ch, "keyed", False) else {}
-                late = f"(von {datetime.fromtimestamp(x['ts']):%d.%m. %H:%M}, ging eben nicht raus)\n" if time.time() - x["ts"] > 900 else ""
+                mine = x["ziel"] == self.owner_address() or not str(x["ziel"]).isdigit()  # an andere geht nur, was der Owner freigegeben hat, ohne Zusätze
+                late = f"(von {datetime.fromtimestamp(x['ts']):%d.%m. %H:%M}, ging eben nicht raus)\n" if mine and time.time() - x["ts"] > 900 else ""
                 try:
                     if x["art"] == "datei":
                         ch.send_media(x["ziel"], x["name"], x["inhalt"], x["mime"], **keyed)
@@ -528,7 +546,10 @@ class ChannelHub:
                 except Unsendable as exc:  # wird auch später nicht besser
                     log.warning("Nicht zustellbar: %s", exc)
                     self.post.sent(x["id"])
-                    self.post.queue(x["kanal"], x["ziel"], text=f"„{x['name'] or 'Die Nachricht'}“ ließ sich nicht schicken: {exc}. In der Web-Oberfläche ist es abrufbar.") if x["art"] == "datei" else None
+                    if not mine:
+                        self.notify_owner(f"An +{x['ziel']} ließ sich „{x['name'] or clip(x['text'] or '', 80)}“ nicht schicken: {exc}")
+                    elif x["art"] == "datei":
+                        self.post.queue(x["kanal"], x["ziel"], text=f"„{x['name'] or 'Die Nachricht'}“ ließ sich nicht schicken: {exc}. In der Web-Oberfläche ist es abrufbar.")
                     continue
                 except Exception as exc:
                     log.warning("Zustellung später erneut: %s", exc)

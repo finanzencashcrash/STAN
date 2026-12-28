@@ -1,5 +1,6 @@
 // Reine Entscheidungslogik des Sidecars (ohne Netzwerk) – getrennt, damit sie testbar ist.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -123,6 +124,36 @@ export function isSelfChat(me, remote, remoteAlt) {
     if (/@(lid|hosted\.lid)$/.test(j) && me.lid && user === me.lid) return true;
   }
   return false;
+}
+
+/** Feste message-id zu einer Sendung, in der Form, die WhatsApp Web selbst vergibt. */
+export function messageIdFor(key) {
+  return "3EB0" + createHash("sha256").update(String(key)).digest("hex").slice(0, 18).toUpperCase();
+}
+
+/** Kennungen, die schon raus sind. Liegt auf der Platte, sonst wäre nach einem Neustart alles vergessen. */
+export class SentKeys {
+  constructor(file, keep = 2000) {
+    this.file = file;
+    this.keep = keep;
+    try {
+      this.keys = new Set(JSON.parse(fs.readFileSync(file, "utf8")));
+    } catch {
+      this.keys = new Set();
+    }
+  }
+  has(key) {
+    return this.keys.has(key);
+  }
+  add(key) {
+    this.keys.add(key);
+    if (this.keys.size > this.keep) this.keys = new Set([...this.keys].slice(-Math.floor(this.keep * 0.75)));
+    const tmp = `${this.file}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify([...this.keys]), { mode: 0o600, flush: true });
+      fs.renameSync(tmp, this.file);
+    } catch {} // Platte voll: Die feste message-id fängt eine Wiederholung trotzdem ab
+  }
 }
 
 export class OutboundCache {

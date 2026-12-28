@@ -81,6 +81,7 @@ class Approvals:
         self.db = db
         self.audit = audit
         self.ttl = timedelta(minutes=ttl_minutes)
+        self.cut_off: set[str] = set()  # entschieden, aber der Neustart kam, bevor der Owner davon erfuhr
 
     def request(self, *, operation: str, args: dict, scope: str, summary: str, preview: str,
                 target_state_sha256: str | None = None, action_id: str | None = None) -> Approval:
@@ -122,9 +123,15 @@ class Approvals:
         return Approval.from_row(r) if r else None
 
     def by_code(self, code: str) -> Approval | None:
-        r = self.db.one("SELECT * FROM approvals WHERE short_code=? AND decision='pending' "
-                        "ORDER BY created_at DESC LIMIT 1", (code.upper(),))
-        return Approval.from_row(r) if r else None
+        for r in self.db.query("SELECT * FROM approvals WHERE short_code=? ORDER BY created_at DESC", (code.upper(),)):
+            if r["decision"] == "pending" or r["approval_id"] in self.cut_off:
+                return Approval.from_row(r)
+        return None
+
+    def reopen(self, since: str) -> None:
+        """Nach einem Neustart: Entscheidungen, die in der unterbrochenen Nachricht schon gefallen sind, gelten beim zweiten Anlauf derselben Nachricht wieder als offen.
+        Ausgeführt wird trotzdem nichts doppelt, das weiß der Executor."""
+        self.cut_off |= {r["approval_id"] for r in self.db.query("SELECT approval_id FROM approvals WHERE decision IN ('approved','denied') AND decided_at>=?", (since,))}
 
     def resume_after(self, approval_id: str, foreign: bool = True, pc: bool = False) -> None:
         """Hinter dieser Freigabe wartet noch Arbeit: Nach dem „ja“ macht STAN dort weiter. foreign: Bis dahin wurde schon Fremdes gelesen. pc: So gefragt, dass das „ja“
@@ -152,7 +159,7 @@ class Approvals:
 
     def pending(self) -> list[Approval]:
         return [Approval.from_row(r) for r in self.db.query(
-            "SELECT * FROM approvals WHERE decision='pending' AND expires_at>? ORDER BY created_at", (iso(),))]
+            "SELECT * FROM approvals WHERE (decision='pending' OR approval_id IN (SELECT value FROM json_each(?))) AND expires_at>? ORDER BY created_at", (json.dumps([*self.cut_off]), iso()))]
 
     def decide(self, approval_id: str, *, approve: bool, actor_id: str, channel: str,
                expected_payload_sha256: str | None = None) -> Approval:
@@ -163,6 +170,9 @@ class Approvals:
             r = c.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
             if not r:
                 raise ApprovalError("Freigabe unbekannt")
+            if approval_id in self.cut_off and r["decision"] == ("approved" if approve else "denied"):
+                self.cut_off.discard(approval_id)
+                return Approval.from_row(r)
             if r["decision"] != "pending":
                 raise ApprovalError(f"Freigabe bereits {r['decision']}")
             if r["expires_at"] <= now:
@@ -179,7 +189,7 @@ class Approvals:
         return Approval.from_row(r)
 
     def claim(self, approval_id: str, *, operation: str, args: dict, scope: str, execution_id: str,
-              current_target_sha256: str | None) -> Approval:
+              current_target_sha256: str | None, resumed: bool = False) -> Approval:
         """Prüft Actor/Ablauf/Widerruf/Scope/Payload/Zielzustand und claimt atomar."""
         ph = payload_hash(action_payload(operation, args, scope))
         now = iso()
@@ -195,7 +205,7 @@ class Approvals:
                 raise ApprovalError("Freigabe abgelaufen")
             if r["payload_sha256"] != ph or r["scope"] != scope:
                 raise ApprovalError("Payload/Scope weicht von der freigegebenen Revision ab")
-            if r["target_state_sha256"] and r["target_state_sha256"] != current_target_sha256:
+            if r["target_state_sha256"] and r["target_state_sha256"] != current_target_sha256 and not resumed:  # beim zweiten Anlauf stammt die Änderung vom ersten
                 raise ApprovalError("Zielzustand hat sich seit der Freigabe geändert")
             cur = c.execute("UPDATE approvals SET consumed_by_execution_id=? "
                             "WHERE approval_id=? AND consumed_by_execution_id IS NULL", (execution_id, approval_id))

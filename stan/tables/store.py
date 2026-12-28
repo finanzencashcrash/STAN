@@ -196,6 +196,20 @@ class TableStore:
             conn.execute("UPDATE datasets SET status=? WHERE document_id=?", (status, document_id))
         conn.close()
 
+    def follow_document(self, scope: str, document_id: str, m: dict | None) -> None:
+        """Tabellen eines Dokuments, wie es seine Karteikarte sagt. Gibt es sie nicht mehr, gehen auch die Tabellen."""
+        conn = self._conn(scope)
+        try:
+            with conn:
+                for r in conn.execute("SELECT dataset_id, sql_table FROM datasets WHERE document_id=?", (document_id,)).fetchall():
+                    if not m or r["dataset_id"] not in (m.get("dataset_ids") or []):
+                        conn.execute("DELETE FROM datasets WHERE dataset_id=?", (r["dataset_id"],))
+                        conn.execute(f'DROP TABLE IF EXISTS "{r["sql_table"]}"')
+                if m:
+                    conn.execute("UPDATE datasets SET status=? WHERE document_id=?", ("superseded" if m.get("superseded_by") else "active", document_id))
+        finally:
+            conn.close()
+
     def sample(self, scope: str, ds: Dataset, n: int = 3) -> list[dict]:
         res = self.query(scope, [ds.dataset_id], f'SELECT * FROM "{ds.sql_table}" LIMIT {int(n)}')
         return res["rows"]

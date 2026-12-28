@@ -186,6 +186,7 @@ def test_old_courses_start_again_as_lessons(e):
     with e.app.db.tx() as t:
         for x in ("insert", "update", "delete"):
             t.execute(f"DROP TRIGGER IF EXISTS undo_course_units_{x}")
+            t.execute(f"DROP TRIGGER IF EXISTS journal_course_units_{x}")
         t.execute("ALTER TABLE course_units DROP COLUMN source")
     from stan.learning.course import Courses
     new = Courses(e.app)

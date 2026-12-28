@@ -21,7 +21,7 @@ from pathlib import Path
 from .. import PIPELINE_VERSION, schemas
 from ..ops import undo
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
-from ..util import CALL, compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from ..util import CALL, changing, compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
 from . import more, parsers
 from .catalog import Catalog
 from .parsers import ParseError, parse, sniff_kind
@@ -150,6 +150,10 @@ class DocumentService:
         if scope not in self._catalogs:
             self._catalogs[scope] = Catalog(self.L.manifests_dir(scope))
         return self._catalogs[scope]
+
+    def changed(self, scope: str) -> None:
+        """Jemand anders hat an den Karteikarten geschrieben."""
+        self._catalog(scope).changed()
 
     def look(self, scope: str) -> Catalog:
         """Nur zum Nachsehen, ohne Kopien: Einträge hieraus nie verändern."""
@@ -505,6 +509,7 @@ class DocumentService:
         # Quarantänekopie ist nach byteidentischer Archivierung redundant (keine Nutzerquelle)
         for ext in (".bin", ".json"):
             try:
+                changing(qdir / f"{qref}{ext}")
                 (qdir / f"{qref}{ext}").unlink()
             except FileNotFoundError:
                 pass

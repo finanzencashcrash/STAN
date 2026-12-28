@@ -31,6 +31,8 @@ import jsonschema
 from . import openapi
 from ..ops import trust
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..ops.journal import outside
+from ..util import changing
 
 log = logging.getLogger("stan.extensions")
 
@@ -109,6 +111,7 @@ class Extensions:
     def save(self, entries: dict[str, dict]) -> None:
         tmp = self.file.with_suffix(".tmp")
         tmp.touch(mode=0o600)
+        changing(self.file)
         tmp.write_text(json.dumps({"mcpServers": entries}, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.file)
 
@@ -433,7 +436,8 @@ def _connect(app, a, scope):
     except ExtensionError as exc:
         if not ext.missing(e):  # startet nicht: nichts Kaputtes stehen lassen
             ext.save(have)
-        raise OperationError(str(exc)) from exc
+            raise OperationError(str(exc)) from exc
+        return OpResult({"eingetragen": a["name"], "fehlt_noch": str(exc)}, target_ref=f"erweiterung:{a['name']}")
     return OpResult({"verbunden": a["name"], "werkzeuge": len(link.tools)}, target_ref=f"erweiterung:{a['name']}")
 
 
@@ -471,14 +475,17 @@ def _trust(app, a, scope):
 
 
 def _use(app, a, scope):
-    try:
+    def call():
         text, files = app.extensions.call(a["name"], a["werkzeug"], a["eingaben"])
+        kept = [str(app.pc.keep(n, d)) for n, d, _ in files] if app.cfg.pc.enabled else []
+        return {"text": text, **({"dateien": kept} if kept else {})}
+    try:
+        out = outside(call, harmless=app.extensions.tool(a["name"], a["werkzeug"]).reads)
     except Lost as exc:
         raise ExternalUncertain(str(exc)) from exc
     except ExtensionError as exc:
         raise OperationError(str(exc)) from exc
-    kept = [str(app.pc.keep(n, d)) for n, d, _ in files] if app.cfg.pc.enabled else []
-    return OpResult({"text": text, **({"dateien": kept} if kept else {})}, target_ref=f"erweiterung:{a['name']}:{a['werkzeug']}")
+    return OpResult(out, target_ref=f"erweiterung:{a['name']}:{a['werkzeug']}")
 
 
 def _use_asks(app, a, scope, role) -> bool:

@@ -153,18 +153,36 @@ def test_t06_double_click_executes_once(app):
     app.approvals.decide(a.approval_id, approve=True, actor_id="o", channel="web_session")
     r1 = app.executor.run("message.send", a.payload["args"], role="runtime", approval_id=a.approval_id)
     r2 = app.executor.run("message.send", a.payload["args"], role="runtime", approval_id=a.approval_id)
-    assert r1.ok and r2.status == "blocked"
+    assert r1.ok and r2.ok and r2.execution_id == r1.execution_id  # das erste Ergebnis noch einmal, keine zweite Nachricht
     assert len(wa.sent) == 1
 
 
-def test_t06_timeout_is_outcome_unknown(app):
-    app.channels.register("whatsapp", FakeWA(fail_timeout=True))
+def test_t06_a_message_that_gets_stuck_goes_out_later_and_once(app):
+    wa = FakeWA(fail_timeout=True)
+    app.channels.register("whatsapp", wa)
     a = _request(app)
     app.approvals.decide(a.approval_id, approve=True, actor_id="o", channel="web_session")
     r = app.executor.run("message.send", a.payload["args"], role="runtime", approval_id=a.approval_id)
-    assert r.status == "outcome_unknown"
-    row = app.db.one("SELECT state FROM executions WHERE execution_id=?", (r.execution_id,))
-    assert row["state"] == "outcome_unknown"
+    assert r.ok and "von selbst raus" in r.data["zustellung"] and not wa.sent
+    wa.fail_timeout = False
+    app.channels.flush(force=True), app.channels.flush(force=True)
+    assert [t for _, t in wa.sent] == [a.payload["args"]["text"]]
+
+
+def test_t06_a_form_with_no_answer_stays_unclear(app, monkeypatch):
+    """Was sich weder zurücknehmen noch nachsehen lässt, wird nie blind wiederholt."""
+    from stan.connectors.extensions import Lost
+    ran = []
+
+    def run(*a, **k):
+        ran.append(a)
+        raise Lost("Verbindung weg")
+    monkeypatch.setattr(app.extensions, "call", run)
+    monkeypatch.setattr(app.extensions, "tool", lambda n, w: type("T", (), {"reads": False, "closed": False, "about": "sendet"}))
+    a = app.executor.run("extension.use", {"name": "shop", "werkzeug": "bestellen", "eingaben": {}}).approval
+    app.approvals.decide(a.approval_id, approve=True, actor_id="o", channel="web_session")
+    r = [app.executor.run("extension.use", a.payload["args"], approval_id=a.approval_id) for _ in range(2)]
+    assert [x.status for x in r] == ["outcome_unknown"] * 2 and len(ran) == 1
 
 
 def test_t06_identical_request_reuses_pending_approval(app):
@@ -251,12 +269,12 @@ def test_t17_reconcile_open_intents(app):
                   "created_at, updated_at, expected_before_sha256) VALUES ('exe_x', 'active.replace', 'owner', 'h', "
                   "'{\"content\": \"x\"}', 'intent', 'v', ?, ?, ?)", (iso(), iso(), sha256_file(app.layout.active_context)))
         c.execute("INSERT INTO executions(execution_id, operation, scope, args_sha256, state, code_version, created_at, "
-                  "updated_at) VALUES ('exe_y', 'message.send', 'owner', 'h', 'intent', 'v', ?, ?)", (iso(), iso()))
+                  "updated_at) VALUES ('exe_y', 'mail.send', 'owner', 'h', 'intent', 'v', ?, ?)", (iso(), iso()))
     rep = reconcile(app)
     states = {r["execution_id"]: r["state"] for r in app.db.query("SELECT execution_id, state FROM executions")}
-    assert states["exe_x"] == "failed"          # Ziel unverändert => nichts passiert
-    assert states["exe_y"] == "outcome_unknown"  # extern => nie blind wiederholen
-    assert rep["outcome_unknown"] == 1
+    assert states["exe_x"] == "failed"          # zurückgerollt => darf noch einmal
+    assert states["exe_y"] == "outcome_unknown"  # extern => erst nachsehen
+    assert rep["offen"] == 1
 
 
 def test_audit_chain_detects_tampering(app):

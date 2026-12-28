@@ -18,10 +18,11 @@ from typing import Any, Callable
 import jsonschema
 
 from ..schemas import fits
-from ..util import CALL, iso, new_id, payload_hash, reason
+from ..util import CALL, RUN, iso, new_id, payload_hash, reason
 from . import undo
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
+from .journal import BROKEN_OFF, NOTHING
 from .ledger import Lease, LeaseLost
 
 ROLES = {"owner", "runtime", "shared", "maintenance", "system"}
@@ -95,14 +96,14 @@ class _Execution:
     before: str | None
     id: str = field(default_factory=lambda: new_id("exe"))
 
-    def begin(self, lease: Lease | None, now: str) -> None:
+    def begin(self, lease: Lease | None, now: str, after: str | None = None) -> None:
         """Freigabe einlösen und die Absicht festhalten, bevor etwas passiert: Nach einem Absturz ist klar, was gerade lief."""
         app, name = self.app, self.op.name
-        if self.approval_id is not None:
-            app.approvals.claim(self.approval_id, operation=name, args=self.args, scope=self.scope, execution_id=self.id, current_target_sha256=self.before)
-        if lease is not None:
-            app.ledger.check_fence(lease)
         with app.db.tx() as c:
+            if self.approval_id is not None:
+                app.approvals.claim(self.approval_id, operation=name, args=self.args, scope=self.scope, execution_id=self.id, current_target_sha256=self.before, resumed=after is not None)
+            if lease is not None:
+                app.ledger.check_fence(lease)
             c.execute("INSERT INTO executions(execution_id, task_id, operation, scope, args_sha256, args_json, target_ref, expected_before_sha256, approval_id, fencing_token, state, "
                       "code_version, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (self.id, self.task_id, name, self.scope, payload_hash(self.args), json.dumps(self.args, ensure_ascii=False, default=str), self.target_ref, self.before, self.approval_id,
@@ -125,7 +126,10 @@ class _Execution:
         self.app.executor.settle(self.id, state, error, after, result if self.task_id else None)
 
     def ended(self, state: str, exc: Exception, message: str, detail: str | None = None) -> ExecResult:
-        self.state(state, detail or message)
+        with self.app.db.tx():
+            self.state(state, detail or message)
+            if state == "failed":
+                self.app.journal.done(self.id)
         self.audit(state, error=type(exc).__name__)
         return ExecResult(state, message=message, execution_id=self.id)
 
@@ -155,8 +159,12 @@ class Executor:
         app, op = self.app, self.ops.get(name)
         if why := self._refused(op, name, args, scope, role):
             return ExecResult("blocked", message=why)
+        if approval_id and (row := app.db.one("SELECT * FROM executions WHERE approval_id=? AND state!='failed' ORDER BY rowid DESC LIMIT 1", (approval_id,))):
+            if row["args_sha256"] == payload_hash(args) and row["operation"] == name and row["scope"] == scope and (r := self._settled(row)):  # das „ja“ galt schon einmal (Neustart, zweimal gedrückt)
+                return r
+        after = self._broken_off(name, args)
         try:
-            target_ref, before = op.target_state(app, args, scope) if op.target_state else (None, None)
+            target_ref, before = op.target_state(app, args, scope) if op.target_state and not after else (None, None)
             ask = approval_id is None and self.needs_approval(op, args, scope, role)
             told = (op.describe(app, args, scope) if op.describe else (name, json.dumps(args, ensure_ascii=False, indent=2))) if ask else None
         except Exception as exc:  # Ziel/Vorschau nicht ermittelbar -> nichts ausführen, nichts freigeben
@@ -169,7 +177,7 @@ class Executor:
         now = iso()
         x = _Execution(app, op, args, scope, role, task_id, approval_id, target_ref, before)
         try:
-            x.begin(lease, now)
+            x.begin(lease, now, after)
         except (ApprovalError, LeaseLost) as exc:
             return ExecResult("blocked", message=str(exc))
         except AuditError as exc:
@@ -179,7 +187,7 @@ class Executor:
         try:
             token = CALL.set(payload_hash(args))
             try:
-                with undo.paused() if name in undo.NEVER else undo.recording() as steps:
+                with app.journal.running(x.id, after), undo.paused() if name in undo.NEVER else undo.recording() as steps:
                     res = op.run(app, args, scope)
             finally:
                 CALL.reset(token)
@@ -197,12 +205,22 @@ class Executor:
             return x.ended("outcome_unknown", exc, f"Ergebnis unklar: {exc}", str(exc))
         except Exception as exc:
             return x.ended("outcome_unknown" if op.external else "failed", exc, reason(exc), f"{type(exc).__name__}: {exc}")
-        x.state("committed", None, res.after_hash, res.data)
-        nr = kept.keep(x.id, name, args, scope, res.data, steps) if steps else None
+        with app.db.tx():  # ab hier gilt es, mit allem, was dazugehört
+            x.state("committed", None, res.after_hash, res.data)
+            nr = kept.keep(x.id, name, args, scope, res.data, steps) if steps else None
+            app.journal.done(x.id)
+        if RUN.get() is None and (more := app.journal.follow(x.id)) and isinstance(res.data, dict):
+            res.data.update(more)
         self._overtaken(op, args, scope)
         if not x.audit("committed", res.after_hash, target=res.target_ref):
             return ExecResult("outcome_unknown", data=res.data, execution_id=x.id, message="ausgeführt, aber Audit fehlgeschlagen – Incident")
         return ExecResult("done", data=res.data, execution_id=x.id, undo=nr)
+
+    def _broken_off(self, name: str, args: dict) -> str | None:
+        """Die unterbrochene Ausführung, die dieser Aufruf fortsetzt: dieselbe Aktion mit denselben Angaben, die schon etwas festgelegt hatte."""
+        row = self.app.db.one("SELECT execution_id FROM executions e WHERE operation=? AND args_sha256=? AND state='failed' AND EXISTS (SELECT 1 FROM journal j WHERE j.exe=e.execution_id AND j.art='fest') "
+                              "ORDER BY rowid DESC LIMIT 1", (name, payload_hash(args)))
+        return row["execution_id"] if row else None
 
     def _refused(self, op: Operation | None, name: str, args: dict, scope: str, role: str) -> str:
         """Grund, warum das hier gar nicht geht, oder leer."""
@@ -240,56 +258,44 @@ class Executor:
         """Wie run, aber für einen Arbeitsschritt (task_id) nur ein einziges Mal: Wird der Schritt nach einem Neustart noch einmal angefangen,
         kommt das Ergebnis vom ersten Mal zurück, statt dass etwas doppelt entsteht. nth: die wievielte Ausführung dieser Art im Schritt."""
         row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1 OFFSET ?", (task_id, name, nth))
-        if row and row["state"] != "committed":
-            first = json.loads(row["args_json"] or "null") or args  # beim zweiten Anlauf können die Angaben schon andere sein: Gesucht wird, was der erste wollte
-            there = self._there(self.ops[name], first, row["scope"], row["created_at"])
-            if there:
-                self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
-                return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, first, row["scope"], there))
-            if there is False:
-                self.settle(row["execution_id"], "failed", "hatte nicht gewirkt")
-                row = None
-        if row and row["state"] == "committed":
-            return self._again(row)
-        if row and not self.ops[name].repeatable:
-            return ExecResult("outcome_unknown", execution_id=row["execution_id"],
-                              message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
+        if row and (r := self._settled(row)):
+            return r
+        if row:  # beim zweiten Anlauf können die Angaben schon andere sein: Zu Ende gebracht wird, was der erste angefangen hat
+            args = json.loads(row["args_json"] or "null") or args
         return self.run(name, args, task_id=task_id, **kw)
 
     def again(self, name: str, args: dict, *, turn: str, since: int, **kw) -> ExecResult:
         """Wie run, aber für eine Nachricht, die nach einem Abbruch noch einmal bearbeitet wird (turn): Was beim ersten Mal (bis since) mit genau denselben
         Angaben schon ausgeführt wurde, kommt als Ergebnis zurück, statt ein zweites Mal zu passieren."""
-        op = self.ops.get(name)
-        row = op and self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND args_sha256=? AND state!='failed' AND rowid<=? ORDER BY rowid DESC LIMIT 1",
-                                     (turn, name, payload_hash(args), since))
-        if row and row["state"] != "committed":
-            there = self._there(op, args, row["scope"], row["created_at"])
-            if there:
-                self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
-                return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, args, row["scope"], there))
-            row = row if there is None else None
-        if row and row["state"] == "committed":
-            return self._again(row)
-        if row and not op.repeatable:
-            self.settle(row["execution_id"], "failed", "vom Modell geprüft")  # der nächste Aufruf mit denselben Angaben ist bewusst
-            return ExecResult("outcome_unknown", execution_id=row["execution_id"],
-                              message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
+        row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND args_sha256=? AND state!='failed' AND rowid<=? ORDER BY rowid DESC LIMIT 1",
+                              (turn, name, payload_hash(args), since))
+        if row and (r := self._settled(row)):
+            if r.status == "outcome_unknown":
+                self.settle(row["execution_id"], "failed", "vom Modell geprüft")  # der nächste Aufruf mit denselben Angaben ist bewusst
+            return r
         return self.run(name, args, task_id=turn, **kw)
 
     def found(self, name: str, task_id: str) -> ExecResult | None:
         """Was aus einem früheren Anlauf dieses Arbeitsschritts geworden ist, ohne ihn zu wiederholen. None: nichts. outcome_unknown: gerade nicht festzustellen."""
         row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1", (task_id, name))
-        if not row or row["state"] == "committed":
-            return self._again(row) if row else None
-        args = json.loads(row["args_json"] or "{}")
-        there = self._there(self.ops[name], args, row["scope"], row["created_at"])
+        return self._settled(row) if row else None
+
+    def _settled(self, row) -> ExecResult | None:
+        """Was aus einer früheren Ausführung geworden ist. None: Sie hat nicht (oder nicht ganz) gewirkt und darf jetzt noch einmal laufen."""
+        if row["state"] == "committed":
+            self.app.journal.follow(row["execution_id"])
+            return self._again(row)
+        name, args = row["operation"], json.loads(row["args_json"] or "{}")
+        op = self.ops.get(name)
+        there = self._there(op, args, row["scope"], row["created_at"]) if op else None
         if there:
             self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
             return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, args, row["scope"], there))
-        if there is False:
-            self.settle(row["execution_id"], "failed", "hatte nicht gewirkt")
+        if there is False or op and (op.repeatable or not op.applied and self.app.journal.untouched(row["execution_id"])):
+            self.settle(row["execution_id"], "failed", NOTHING if there is False else BROKEN_OFF)
             return None
-        return ExecResult("outcome_unknown", execution_id=row["execution_id"], message="Noch nicht festzustellen, ob es gewirkt hat")
+        return ExecResult("outcome_unknown", execution_id=row["execution_id"],
+                          message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
 
     def _again(self, row) -> ExecResult:
         """Das Ergebnis vom ersten Mal, samt der Nummer zum Zurückdrehen."""
@@ -313,5 +319,7 @@ class Executor:
 
     def settle(self, execution_id: str, state: str, error: str | None, after: str | None = None, result: Any = None) -> None:
         with self.app.db.tx() as c:
+            if state == "failed" and error in (BROKEN_OFF, NOTHING):  # die Freigabe dafür ist nicht verbraucht
+                c.execute("UPDATE approvals SET consumed_by_execution_id=NULL WHERE consumed_by_execution_id=?", (execution_id,))
             c.execute("UPDATE executions SET state=?, error=?, after_sha256=COALESCE(?, after_sha256), result_json=?, updated_at=? WHERE execution_id=?",
                       (state, error, after, None if result is None else json.dumps(result, ensure_ascii=False, default=str), iso(), execution_id))

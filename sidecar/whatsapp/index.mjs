@@ -20,7 +20,7 @@ import makeWASocket, {
 } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
-import { OutboundCache, Relay, classify, isSelfChat as isSelfChatFor, jidToPhone, quotedOf, selfIdsOf, textOf, unwrap } from "./lib.mjs";
+import { OutboundCache, Relay, SentKeys, classify, isSelfChat as isSelfChatFor, jidToPhone, messageIdFor, quotedOf, selfIdsOf, textOf, unwrap } from "./lib.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.STAN_WA_PORT || 8790);
@@ -58,7 +58,8 @@ function remember(ts) {
   fs.writeFileSync(tmp, JSON.stringify({ ts, sent: [...outbound.map].slice(-500) }), { mode: 0o600 });
   fs.renameSync(tmp, LAST_FILE);
 }
-const sentKeys = new Map(); // Kennung einer Sendung -> message-id (Wiederholung erkennen)
+const KEYS_FILE = path.join(AUTH_DIR, "..", "whatsapp-sent.json");
+const sentKeys = new SentKeys(KEYS_FILE); // was schon raus ist, auch nach einem Stromausfall
 const seen = new Map(); // message-id -> ts (Dedupe bei Reconnect)
 const SELF_PREFIX = process.env.STAN_WA_SELF_PREFIX ?? "STAN: ";
 const selfIds = () => selfIdsOf(sock?.user);
@@ -247,14 +248,12 @@ function isSelfTarget(jid) {
 }
 
 async function sendTracked(jid, content, key) {
-  if (key && sentKeys.has(key)) return { key: { id: sentKeys.get(key) } }; // kam schon an, nur die Bestätigung nicht
-  const r = await sock.sendMessage(jid, content);
+  if (key && sentKeys.has(key)) return { key: { id: messageIdFor(key) } }; // kam schon an, nur die Bestätigung nicht
+  // Dieselbe Sendung hat immer dieselbe message-id: Fällt der Strom genau zwischen Senden und Merken aus, verwirft WhatsApp beim Empfänger die zweite
+  const r = await sock.sendMessage(jid, content, key ? { messageId: messageIdFor(key) } : {});
   outbound.remember(r?.key?.id);
   if (lastTs) remember(lastTs);
-  if (key) {
-    sentKeys.set(key, r?.key?.id || null);
-    if (sentKeys.size > 2000) for (const k of [...sentKeys.keys()].slice(0, 500)) sentKeys.delete(k);
-  }
+  if (key) sentKeys.add(key);
   return r;
 }
 

@@ -28,6 +28,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from email import message_from_bytes, policy
@@ -39,7 +40,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from ..ops import undo
-from ..util import atomic_write_text, clip, iso
+from ..ops.journal import fixed, second_try
+from ..util import atomic_write_text, clip, iso, payload_hash
 from .web import page_links
 
 log = logging.getLogger("stan.google")
@@ -126,6 +128,11 @@ def _joined(parts: list) -> EmailMessage:
 
 class GoogleError(Exception):
     """API-Fehler mit verständlicher Meldung."""
+    status = 0  # Antwort von Google, 0 = kam gar nicht an
+
+    @property
+    def gone(self) -> bool:
+        return self.status in (404, 410)
 
 
 class GoogleUncertain(GoogleError):
@@ -393,7 +400,9 @@ class Google:
                 msg = r.text[:200]
             if r.status_code == 403 and "scope" in msg.lower():
                 msg += " – Berechtigung fehlt, bitte einmal `stan google login` neu ausführen"
-            raise (GoogleUncertain if r.status_code >= 500 and method != "GET" else GoogleError)(f"Google-API {r.status_code}: {msg}")
+            exc = (GoogleUncertain if r.status_code >= 500 and method != "GET" else GoogleError)(f"Google-API {r.status_code}: {msg}")
+            exc.status = r.status_code
+            raise exc
         return r.json() if r.content else {}
 
     # ---------------- Gmail ----------------
@@ -433,19 +442,19 @@ class Google:
         """Gelesen, archiviert, markiert, einsortiert: alles nur Label, jederzeit umkehrbar."""
         ids = [self.resolve(h, "mail")[0] for h in handles]
         if "INBOX" in add:  # zurück in den Posteingang heißt auch: raus aus dem Papierkorb
-            def back(i):
-                if "TRASH" in self._req("GET", f"{GMAIL}/messages/{i}", params={"format": "minimal"}).get("labelIds", []):
-                    self._req("POST", f"{GMAIL}/messages/{i}/untrash")
-                    return i
-            if out := [i for i in self._each(back, ids) if i]:
+            def binned(i):
+                return "TRASH" in self._req("GET", f"{GMAIL}/messages/{i}", params={"format": "minimal"}).get("labelIds", [])
+            if out := fixed("aus dem Papierkorb", lambda: [i for i, yes in zip(ids, self._each(binned, ids)) if yes]):
+                self._each(lambda i: self._req("POST", f"{GMAIL}/messages/{i}/untrash"), out)
                 undo.note("mail", ids=out, dazu=[], weg=["TRASH"])
             remove = [*remove, "SPAM"]
+        changes = fixed("label", lambda: self._changes(handles, add, remove))
         self._req("POST", f"{GMAIL}/messages/batchModify", json={"ids": ids, "addLabelIds": add, "removeLabelIds": remove})
-        self._labelled(handles, add, remove)
+        self._labelled(ids, add, remove, changes)
         return len(ids)
 
-    def _labelled(self, handles: list[str], add: list[str], remove: list[str]) -> None:
-        """Festhalten, an welchen Mails sich welches Label wirklich geändert hat: Zurückgedreht wird nur das. Unbekannter Stand zählt als geändert."""
+    def _changes(self, handles: list[str], add: list[str], remove: list[str]) -> list[list]:
+        """An welchen Mails sich welches Label wirklich ändern wird: Zurückgedreht wird später nur das. Unbekannter Stand zählt als Änderung. [Label, dazu, Mails]"""
         changed: dict[tuple[str, bool], list[str]] = {}
         for h in handles:
             mid, data = self.resolve(h, "mail")
@@ -453,10 +462,16 @@ class Google:
             for label, on in [*((x, True) for x in add), *((x, False) for x in remove if x != "SPAM" or "SPAM" in (have or []))]:
                 if have is None or (label in have) != on:
                     changed.setdefault((label, on), []).append(mid)
-            if have is not None:
-                self.ref("mail", mid, {"labels": [*(x for x in have if x not in remove), *(x for x in add if x not in have)]})
-        for (label, on), ids in changed.items():
-            undo.note("mail", ids=ids, dazu=[label] if on else [], weg=[] if on else [label])
+        return [[label, on, ids] for (label, on), ids in changed.items()]
+
+    def _labelled(self, ids: list[str], add: list[str], remove: list[str], changes: list[list]) -> None:
+        """Nach getaner Arbeit: den gemerkten Stand nachziehen und mitschreiben, was sich geändert hat."""
+        for r in self.app.db.query(f"SELECT ext_id, data FROM ext_refs WHERE kind='mail' AND ext_id IN ({','.join('?' * len(ids))})", tuple(ids)):
+            if (have := json.loads(r["data"] or "{}").get("labels")) is not None:
+                self.ref("mail", r["ext_id"], {"labels": [*(x for x in have if x not in remove), *(x for x in add if x not in have)]})
+        for label, on, mine in changes:
+            if mine := [i for i in mine if i in ids]:
+                undo.note("mail", ids=mine, dazu=[label] if on else [], weg=[] if on else [label])
 
     def relabel(self, ids: list[str], add: list[str], remove: list[str]) -> None:
         """Label an Mails nach ihrer Kennung bei Gmail setzen und nehmen, auch INBOX und TRASH."""
@@ -559,10 +574,12 @@ class Google:
                 self.mail_trash(h)
             except GoogleError as exc:
                 return f"{h}: {exc}"
+        changes = fixed("label", lambda: self._changes(handles, ["TRASH"], ["INBOX"]))
         failed = [x for x in self._each(one, handles) if x]
         bad = {x.split(":")[0] for x in failed}
         done = [h for h in handles if h not in bad]
-        self._labelled(done, ["TRASH"], ["INBOX"])
+        if done:
+            self._labelled([self.resolve(h, "mail")[0] for h in done], ["TRASH"], ["INBOX"], changes)
         return done, failed
 
     def _walk(self, part: dict, texts: dict, atts: list) -> None:
@@ -731,9 +748,18 @@ class Google:
             self._req("PUT", f"{GMAIL}/drafts/{did}", json={"message": old})
             undo.note("entwurf", griff=handle, vorher=_content(now), nachher=True, info=was)
         else:
-            did = self._req("POST", f"{GMAIL}/drafts", json={"message": old})["id"]
+            did = second_try() and self._draft_like(old) or self._req("POST", f"{GMAIL}/drafts", json={"message": old})["id"]
             undo.note("entwurf", griff=handle, vorher=None, nachher=True, info={})
         self._bind(handle, "draft", did, info)
+
+    def _draft_like(self, message: dict) -> str | None:
+        """Liegt dieser Entwurf schon da? Nach einem Abbruch ist offen, ob er noch angekommen ist."""
+        def seen(raw: str) -> tuple:
+            m = message_from_bytes(_unb64url(raw), policy=policy.default)
+            body = m.get_body(("plain", "html"))
+            return str(m["To"] or ""), str(m["Subject"] or ""), " ".join(body.get_content().split()) if body else ""
+        want = seen(message["raw"])
+        return next((i for i in self._live_drafts()[:20] if seen(self._req("GET", f"{GMAIL}/drafts/{i}", params={"format": "raw"})["message"]["raw"]) == want), None)
 
     def _bind(self, handle: str, kind: str, ext_id: str, data: dict) -> None:
         """Eine bekannte Kennung zeigt ab jetzt hierhin."""
@@ -753,8 +779,7 @@ class Google:
                      files: list[tuple[str, bytes]] | None = None, file_ids: list[str] | None = None, reply_handle: str | None = None) -> dict:
         """Entwurf ändern. Grundlage ist, was gerade in Gmail liegt: Gestaltung, Verlauf und Anhänge, die der Owner dort ergänzt hat, bleiben.
         files ersetzt die Anhänge von STAN; [] entfernt alle. None heißt überall: bleibt, wie es ist."""
-        did, old = self.resolve(handle, "draft")
-        m = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
+        did, old, m = self._draft_before(handle)
         cur = message_from_bytes(_unb64url(m["raw"]), policy=policy.default)
         text, atts = _taken_apart(cur)
         before = [p.get_filename() for p in atts]
@@ -832,14 +857,37 @@ class Google:
             out = known()
         return out
 
+    def _draft_before(self, handle: str) -> tuple[str, dict, dict]:
+        """Ein Entwurf, bevor er geändert oder gelöscht wird: (Kennung bei Gmail, was STAN dazu weiß, Inhalt)."""
+        def look():
+            did, info = self.resolve(handle, "draft")
+            return did, info, self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
+        return tuple(fixed(f"entwurf:{handle.upper()}", look))
+
+    def draft_gone(self, handle: str) -> bool:
+        """Liegt der Entwurf nicht mehr da? Gmail nimmt ihn beim Senden weg."""
+        r = self.app.db.one("SELECT ext_id FROM ext_refs WHERE handle=? AND kind='draft'", (handle.upper(),))
+        if not r:
+            return True
+        try:
+            self._req("GET", f"{GMAIL}/drafts/{r['ext_id']}", params={"format": "minimal"})
+            return False
+        except GoogleError as exc:
+            if exc.gone:
+                return True
+            raise
+
     def _drop(self, handle: str) -> None:
         with self.app.db.tx() as c:
             c.execute("DELETE FROM ext_refs WHERE handle=?", (handle.upper(),))
 
     def draft_delete(self, handle: str) -> None:
-        did, info = self.resolve(handle, "draft")
-        old = self._req("GET", f"{GMAIL}/drafts/{did}", params={"format": "raw"})["message"]
-        self._req("DELETE", f"{GMAIL}/drafts/{did}")
+        did, info, old = self._draft_before(handle)
+        try:
+            self._req("DELETE", f"{GMAIL}/drafts/{did}")
+        except GoogleError as exc:
+            if not (exc.gone and second_try()):
+                raise
         undo.note("entwurf", griff=handle.upper(), vorher=_content(old), nachher=None, info=info)
         self._drop(handle)
 
@@ -944,15 +992,23 @@ class Google:
         return self._event_info(self._req("GET", f"{url.rsplit('/', 1)[0]}/{urllib.parse.quote(info['series'])}"), cal)
 
     def event_create(self, body: dict) -> dict:
-        info = self._event_info(self._req("POST", f"{CAL}/calendars/{urllib.parse.quote(self.cfg.calendar_id)}/events", json=body))
+        url = f"{CAL}/calendars/{urllib.parse.quote(self.cfg.calendar_id)}/events"
+        eid = fixed(f"neuer Termin:{payload_hash(body)[:12]}", lambda: uuid.uuid4().hex)  # die Kennung steht vorher fest: Kommt die Anfrage zweimal an, entsteht er trotzdem nur einmal
+        try:
+            new = self._req("POST", url, json={"id": eid, **body})
+        except GoogleError as exc:
+            if exc.status != 409:
+                raise
+            new = self._req("GET", f"{url}/{eid}")
+        info = self._event_info(new)
         undo.note("termin", griff=info["handle"], vorher=None, nachher={})
         return info
 
     def event_patch(self, handle: str, body: dict) -> dict:
         url, cal = self._event_url(handle)
-        old = self._event(handle) if undo.STEPS.get() is not None else {}
+        old = fixed(f"vorher:{handle}", lambda: _fields(self._event(handle), body)) if undo.STEPS.get() is not None else {}
         new = self._req("PATCH", url, json=body)
-        undo.note("termin", griff=handle, vorher=_fields(old, body), nachher=_fields(new, body))
+        undo.note("termin", griff=handle, vorher=old, nachher=_fields(new, body))
         return self._event_info(new, cal)
 
     def event_guests(self, handle: str, invite: list[str] = (), drop: list[str] = (), answer: str = "") -> dict:
@@ -968,9 +1024,13 @@ class Google:
         return self._event_info(self._req("PATCH", url, params={"sendUpdates": "all"}, json={"attendees": people}), cal)
 
     def event_delete(self, handle: str) -> None:
-        old = self._event(handle) if undo.STEPS.get() is not None else {}
-        self._req("DELETE", self._event_url(handle)[0])
-        undo.note("termin", griff=handle, vorher=_fields(old, EVENT_FIELDS), nachher=None)
+        old = fixed(f"gelöscht:{handle}", lambda: _fields(self._event(handle), EVENT_FIELDS)) if undo.STEPS.get() is not None else {}
+        try:
+            self._req("DELETE", self._event_url(handle)[0])
+        except GoogleError as exc:
+            if not (exc.gone and second_try()):
+                raise
+        undo.note("termin", griff=handle, vorher=old, nachher=None)
 
     def event_differs(self, handle: str, fields: dict) -> bool:
         """Steht im Kalender etwas anderes als hier angegeben?"""

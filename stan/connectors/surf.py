@@ -25,6 +25,7 @@ import yaml
 
 from .. import procs
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..ops.journal import outside
 from . import browser
 from .extensions import ExtensionError, Lost, node_path, unpack
 
@@ -422,7 +423,7 @@ class Surf:
 # ---------------- Absenden mit Freigabe ----------------
 def _send(app, a, scope):
     try:
-        out = app.surf.do(a["fenster"], a["griff"])
+        out = outside(lambda: app.surf.do(a["fenster"], a["griff"]))
     except Lost as exc:
         raise ExternalUncertain(str(exc)) from exc
     except ExtensionError as exc:

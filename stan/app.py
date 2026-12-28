@@ -14,6 +14,7 @@ from .ops.approvals import Approvals
 from .ops.audit import Audit
 from .ops.db import Database
 from .ops.executor import Executor
+from .ops.journal import Journal
 from .ops.ledger import Ledger
 from .ops.outbox import Outbox
 from .ops.stop import Stop, reconcile
@@ -46,6 +47,7 @@ class App:
         self.ledger = Ledger(self.db)
         self.outbox = Outbox(self.db)
         self.stop = Stop(self.layout.stop_file)
+        self.journal = Journal(self)
         self.executor = Executor(self)
         self.ahead = threading.Event()  # im Gespräch ist etwas dazugekommen: vorauslesen
 

@@ -28,9 +28,10 @@ from pathlib import Path
 
 from ..ops import undo
 from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.journal import outside
 from ..ops.trust import DIRECT, LEVEL, PC_FREE
 from ..procs import finish
-from ..util import clip, iso, sha256_bytes
+from ..util import changing, clip, iso, sha256_bytes
 from ..wache import Guarded
 
 PRIVATE_DIRS = (".ssh", ".gnupg", ".local/share/keyrings", ".password-store", ".aws", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".config/gh",
@@ -221,6 +222,7 @@ class PC:
     def write(self, p: Path, text: str | bytes) -> str | None:
         """Schreiben mit Sicherung der alten Fassung. Gibt den Ort der Sicherung zurück."""
         undo.file(p)
+        changing(p)
         saved = None
         if p.exists():
             old = self.bytes(p)
@@ -266,7 +268,7 @@ def _own_program() -> Guarded:
 def _shell(app, a, scope):
     change, area = bool(a.get("aendern")), bool(a.get("bereich"))
     own = _own_program() if change and not area else None  # im Arbeitsbereich ist der Programmordner ohnehin nur lesbar
-    out = _call(app.pc.run, a["befehl"], a.get("ordner"), change, area, a.get("minuten"))
+    out = outside(lambda: _call(app.pc.run, a["befehl"], a.get("ordner"), change, area, a.get("minuten")), harmless=not change)
     if own and (why := own.undo_if_broken()):
         raise OperationError(f"{BROKE_ITSELF.format(why)}\nAusgabe des Befehls:\n{clip(out['ausgabe'], 1500)}")
     return OpResult(out, target_ref="pc")

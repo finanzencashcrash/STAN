@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from ..util import atomic_write_text, iso
+from ..util import atomic_write_text, changing, iso
 
 
 class Stop:
@@ -23,33 +22,22 @@ class Stop:
 
     def clear(self) -> None:
         if self.path.exists():
+            changing(self.path)
             self.path.unlink()
 
 
 def reconcile(app) -> dict:
-    """Offene Intents nach Absturz abgleichen. Nichts wird blind wiederholt."""
-    report = {"resolved_committed": 0, "resolved_failed": 0, "outcome_unknown": 0}
-    rows = app.db.query("SELECT * FROM executions WHERE state='intent'")
-    for r in rows:
-        op = app.executor.ops.get(r["operation"])
-        state = "outcome_unknown"
-        if r["after_sha256"]:
-            state = "committed"
-        elif op and not op.external and op.target_state and r["args_json"]:
-            try:
-                _, current = op.target_state(app, json.loads(r["args_json"]), r["scope"])
-                if current == r["expected_before_sha256"]:
-                    state = "failed"  # Ziel unverändert: Mutation hat nicht stattgefunden
-            except Exception:
-                pass
-        with app.db.tx() as c:
-            c.execute("UPDATE executions SET state=?, error=COALESCE(error,'reconciled after restart'), updated_at=? "
-                      "WHERE execution_id=? AND state='intent'", (state, iso(), r["execution_id"]))
-        key = {"committed": "resolved_committed", "failed": "resolved_failed"}.get(state, "outcome_unknown")
-        report[key] += 1
+    """Beim Start: Was beim Absturz gerade lief, wird auf der Platte zurückgerollt und darf dann noch einmal laufen. Was außer Haus ging, klärt der nächste Anlauf (Executor._settled)."""
+    from .journal import BROKEN_OFF
+    report = {"zurückgerollt": 0, "offen": 0}
+    for r in app.db.query("SELECT * FROM executions WHERE state='intent' ORDER BY rowid DESC"):
+        op, exe = app.executor.ops.get(r["operation"]), r["execution_id"]
+        app.journal.back(exe)
+        local = bool(op) and not op.external
+        app.executor.settle(exe, "failed" if local else "outcome_unknown", BROKEN_OFF if local else "durch einen Neustart unterbrochen")
+        report["zurückgerollt" if local else "offen"] += 1
         try:
-            app.audit.write(actor_role="system", operation="reconcile", scope=r["scope"], status=state,
-                            execution_id=r["execution_id"], target_ref=r["target_ref"])
+            app.audit.write(actor_role="system", operation="reconcile", scope=r["scope"], status="failed" if local else "outcome_unknown", execution_id=exe, target_ref=r["target_ref"])
         except Exception:
             pass
     # Tasks, die beim Crash liefen und keine Lease mehr haben, zurück auf ready (Fencing schützt).

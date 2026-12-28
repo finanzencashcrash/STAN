@@ -25,7 +25,7 @@ import jsonschema
 from ..schemas import fits
 from ..ops import undo
 from ..ops.trust import DIRECT, OWN, below
-from ..util import atomic_write_text, iso
+from ..util import atomic_write_text, changing, iso
 
 log = logging.getLogger("stan.skills")
 
@@ -257,7 +257,9 @@ class SkillStore:
             raise SkillError(f"Skill {name} gibt es nicht")
         self.hist.mkdir(parents=True, exist_ok=True)
         undo.file(self._path(name))
-        self._path(name).replace(self.hist / f"{name}-v{old.get('version', 1)}-gelöscht.json")
+        for p in (gone := self.hist / f"{name}-v{old.get('version', 1)}-gelöscht.json", self._path(name)):
+            changing(p)
+        self._path(name).replace(gone)
         return old
 
     def save_guide(self, guide: dict) -> dict:

@@ -17,6 +17,7 @@ import httpx
 
 from ..documents.ops import unfit
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..ops.journal import fixed
 from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
 from ..services.reminders import RECUR, repeat_de
 from ..util import BERLIN, payload_hash
@@ -135,6 +136,10 @@ def _send(app, a, scope):
     return OpResult({"gesendet": True, **res}, target_ref=f"gmail:sent:{res.get('message_id')}")
 
 
+def _sent(app, a, scope, since):
+    return {"gesendet": True} if app.google.draft_gone(a["draft"]) else False
+
+
 def _trash_describe(app, a, scope):
     lines = []
     for h in a["mails"]:
@@ -211,7 +216,7 @@ def _trash_senders_describe(app, a, scope):
 
 def _trash_senders(app, a, scope):
     _need(app, "confirmed_writes")
-    ids = [i for v in _sweep_ids(app, a["senders"]).values() for i in v][:MAX_SWEEP]
+    ids = fixed("mails", lambda: [i for v in _sweep_ids(app, a["senders"]).values() for i in v][:MAX_SWEEP])
     if not ids:
         raise OperationError("Keine passenden Werbemails im Posteingang gefunden")
     n = _call(app.google.trash_ids, ids)
@@ -287,7 +292,7 @@ def _create(app, a, scope):
         raise OperationError(str(exc)) from exc
     # nicht doppelt anlegen: gleicher Titel zur gleichen Zeit ist schon da
     t = build_times(a["date"], a.get("start"), a.get("end"), a.get("duration_min"))
-    there = _call(app.google.events, t["_from"], t["_to"])
+    there = fixed("schon da", lambda: _call(app.google.events, t["_from"], t["_to"]))
     for ev in there:
         if ev["title"].strip().lower() == a["title"].strip().lower() and datetime.fromisoformat(ev["start"]) == t["_from"]:
             return OpResult({"termin": ev["handle"], "wann": ev["when"], "titel": ev["title"], "hinweis": "stand schon im Kalender"},
@@ -380,7 +385,7 @@ def _event_state(app, a, scope):
 
 def _update(app, a, scope):
     _need(app, "confirmed_writes")
-    cur, times, body = _target(app, a)
+    cur, times, body = fixed("ziel", lambda: _target(app, a))  # verschoben wird ab dem Stand vor dem ersten Anlauf, nicht noch einmal
     if a.get("title"):
         body["summary"] = a["title"]
     if "location" in a:
@@ -412,10 +417,10 @@ def _delete_describe(app, a, scope):
 
 def _delete(app, a, scope):
     _need(app, "confirmed_writes")
-    cur = _call(app.google.event_get, a["event"])
-    gone = _call(app.google.series, cur) if a.get("serie") else cur
+    cur = fixed("termin", lambda: _call(app.google.event_get, a["event"]))
+    gone = fixed("grundtermin", lambda: _call(app.google.series, cur)) if a.get("serie") else cur
     _call(app.google.event_delete, gone["handle"])
-    return OpResult({"gelöscht": a["event"], "titel": cur["title"], "wann": cur["when"], **({"umfang": "ganze Serie"} if gone is not cur else
+    return OpResult({"gelöscht": a["event"], "titel": cur["title"], "wann": cur["when"], **({"umfang": "ganze Serie"} if gone["handle"] != cur["handle"] else
                                                                                             {"umfang": "nur dieser eine Termin der Serie"} if cur["series"] else {}), **_untold(cur)}, target_ref=f"gcal:{a['event']}")
 
 
@@ -441,6 +446,16 @@ def _invite(app, a, scope):
     _need(app, "confirmed_writes")
     info = _call(app.google.event_guests, a["event"], a.get("einladen") or [], a.get("ausladen") or [])
     return OpResult({"termin": info["handle"], "titel": info["title"], "wann": info["when"], "gäste": _guests(info)}, target_ref=f"gcal:{a['event']}")
+
+
+def _told(app, a, scope, since):
+    """Steht die Gästeliste (oder die eigene Antwort) schon so da? Dann ging die Mail an die anderen raus."""
+    info = app.google.event_get(a["event"])
+    have = {g["mail"].lower() for g in info["guests"]}
+    if "antwort" in a:
+        return {"termin": info["handle"], "titel": info["title"], "wann": info["when"], "deine_antwort": info["mine"]} if info["mine"] == a["antwort"] else False
+    done = all(x.lower() in have for x in a.get("einladen") or []) and not any(x.lower() in have for x in a.get("ausladen") or [])
+    return {"termin": info["handle"], "titel": info["title"], "wann": info["when"], "gäste": _guests(info)} if done else False
 
 
 def _answer_describe(app, a, scope):
@@ -506,27 +521,27 @@ def register(ex) -> None:
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
-        _send, roles={"owner", "runtime", "system"}, approval="always", external=True, describe=_send_describe,
+        _send, roles={"owner", "runtime", "system"}, approval="always", external=True, applied=_sent, describe=_send_describe,
         target_state=_send_state, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}", side_effects=["externe E-Mail"]))
     ex.register(Operation("mail.draft_delete", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
-        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, describe=_draft_delete_describe, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
+        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, repeatable=True, describe=_draft_delete_describe, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Gmail-Entwurf löschen"]))
     ex.register(Operation("mail.mark", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}},
                        **{k: {"type": "boolean"} for k in ("gelesen", "posteingang", "stern")},
                        **{k: {"type": "string", "minLength": 1, "maxLength": 80} for k in ("label", "label_weg")}}},
-        _mark, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, describe=_mark_describe, side_effects=["Labels im eigenen Gmail-Postfach"]))
+        _mark, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, repeatable=True, describe=_mark_describe, side_effects=["Labels im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.trash", {
         "type": "object", "additionalProperties": False, "required": ["mails"],
         "properties": {"mails": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "pattern": r"^M\d{1,7}$"}}}},
-        _trash, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, describe=_trash_describe,
+        _trash, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, repeatable=True, describe=_trash_describe,
         side_effects=["Mails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.trash_senders", {
         "type": "object", "additionalProperties": False, "required": ["senders"],
         "properties": {"senders": {"type": "array", "minItems": 1, "maxItems": 100, "items": ADDR}}},
-        _trash_senders, roles={"owner", "runtime"}, approval="always", external=True,
+        _trash_senders, roles={"owner", "runtime"}, approval="always", external=True, repeatable=True,
         describe=_trash_senders_describe, side_effects=["Werbemails in den Gmail-Papierkorb"]))
     ex.register(Operation("mail.import_attachment", {
         "type": "object", "additionalProperties": False, "required": ["mail", "filename"],
@@ -545,19 +560,19 @@ def register(ex) -> None:
     ex.register(Operation("calendar.update", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: v for k, v in ev.items()
                                                                                          if k not in ("repeat", "alle", "repeat_until")}, "serie": {"type": "boolean"}}},
-                          _update, roles={"owner", "runtime"}, approval=_event_approval, external=True,
+                          _update, roles={"owner", "runtime"}, approval=_event_approval, external=True, repeatable=True,
                           describe=_update_describe, target_state=_event_state, side_effects=["Google-Kalender ändern"]))
     ex.register(Operation("calendar.delete", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, "serie": {"type": "boolean"}}},
-                          _delete, roles={"owner", "runtime"}, approval=_event_approval, external=True,
+                          _delete, roles={"owner", "runtime"}, approval=_event_approval, external=True, repeatable=True,
                           describe=_delete_describe, target_state=_event_state, side_effects=["Google-Kalender löschen"]))
     ex.register(Operation("calendar.invite", {"type": "object", "additionalProperties": False, "required": ["event"],
                                               "properties": {"event": HANDLE, **{k: {"type": "array", "minItems": 1, "maxItems": 50, "items": ADDR} for k in ("einladen", "ausladen")}}},
-                          _invite, roles={"owner", "runtime"}, approval="always", external=True, describe=_invite_describe, target_state=_event_state,
+                          _invite, roles={"owner", "runtime"}, approval="always", external=True, applied=_told, describe=_invite_describe, target_state=_event_state,
                           side_effects=["Google schreibt den Gästen"]))
     ex.register(Operation("calendar.answer", {"type": "object", "additionalProperties": False, "required": ["event", "antwort"],
                                               "properties": {"event": HANDLE, "antwort": {"enum": ["ja", "nein", "vielleicht"]}}},
-                          _answer, roles={"owner", "runtime"}, approval=below(DIRECT), external=True, describe=_answer_describe,
+                          _answer, roles={"owner", "runtime"}, approval=below(DIRECT), external=True, applied=_told, describe=_answer_describe,
                           side_effects=["Google sagt dem Einladenden Bescheid"]))
     ex.register(Operation("web.search", {"type": "object", "additionalProperties": False, "required": ["query"],
                                          "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 300},

@@ -124,6 +124,7 @@ class Worker:
         """Hintergrundaufgaben, eine nach der anderen (brauchen meist das Modell)."""
         app = self.app
         app.outbox.process()
+        app.journal.follow()
         if app.stop.active():
             return
         if not getattr(self, "_revived", False):

@@ -21,7 +21,8 @@ from pathlib import Path
 import yaml
 
 from ..paths import safe_write_bytes
-from ..util import clip, iso, utcnow
+from ..util import changing, clip, iso, utcnow
+from .journal import second_try
 from .trust import ORDERED, OWN, below
 
 STEPS: ContextVar[list | None] = ContextVar("stan_undo", default=None)
@@ -285,6 +286,7 @@ def _file(app, scope, s, dry):
     if dry:
         return
     file(p)
+    changing(p)
     if want is None:
         p.unlink()
     elif p.is_relative_to(app.layout.root):
@@ -337,7 +339,7 @@ def _mail(app, scope, s, dry):
 
 def _event(app, scope, s, dry):
     if dry:
-        if s["vorher"] is not None and s["nachher"] is not None and app.google.event_differs(s["griff"], s["nachher"]):
+        if s["vorher"] is not None and s["nachher"] is not None and not second_try() and app.google.event_differs(s["griff"], s["nachher"]):
             raise Conflict("der Termin wurde seitdem noch einmal geändert")
         return
     if s["vorher"] is None:
@@ -388,4 +390,4 @@ def register(ex) -> None:
     from .executor import Operation
     ex.register(Operation("change.undo", {"type": "object", "additionalProperties": False, "required": ["nr"], "properties": {
         "nr": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "integer", "minimum": 1}}}},
-        _undo, roles={"owner", "runtime"}, approval=_needs, describe=_describe, external=True, side_effects=["frühere Änderung zurückdrehen"]))
+        _undo, roles={"owner", "runtime"}, approval=_needs, describe=_describe, external=True, repeatable=True, side_effects=["frühere Änderung zurückdrehen"]))

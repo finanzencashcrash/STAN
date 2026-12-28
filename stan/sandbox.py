@@ -126,7 +126,8 @@ class FakeGoogle:
         return {"id": "sent1", "threadId": "t1"}
 
     def _drop_draft(self, req, body, did):
-        self.drafts.pop(did)
+        if not self.drafts.pop(did, None):
+            return _failed(404, "Requested entity was not found.")
         return httpx.Response(204)
 
     def _draft(self, req, body, did):
@@ -141,7 +142,9 @@ class FakeGoogle:
 
     # ---------------- Kalender ----------------
     def _new_event(self, req, body, cal):
-        eid = f"neu{len(self.events) + 1}"
+        eid = body.get("id") or f"neu{len(self.events) + 1}"
+        if eid in self.events or eid in self.deleted:  # wie Google: Eine Kennung gibt es nur einmal
+            return _failed(409, "The requested identifier already exists.")
         self.events[eid] = {**body, "id": eid, "etag": "1"}
         return self.events[eid]
 

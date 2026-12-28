@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
+from ..ops.executor import Operation, OperationError, OpResult
+from ..ops.journal import after
 from ..ops.trust import ORDERED, OWN, below
 from ..people import RIGHTS
 from ..util import phone, read_yaml
@@ -30,28 +31,23 @@ def _send(app, args, scope):
     ch = hub.get(args["channel"])
     if ch is None:
         raise OperationError(f"Kanal {args['channel']} nicht aktiv")
-    files = []
-    for d in args.get("documents") or []:
-        m = app.documents.manifest(scope, d)
-        if not m:
-            raise OperationError(f"Dokument {d} gibt es nicht")
-        files.append((m["filename"], app.documents.original(scope, d)[1]))
+    files = _there(app, scope, args.get("documents"))
     if files and not hasattr(ch, "send_media"):
         raise OperationError(f"Über {args['channel']} gehen keine Dateien")
-    try:
-        ch.send_text(args["to"], args["text"])
-    except TimeoutError as exc:
-        raise ExternalUncertain(str(exc)) from exc
-    from ..documents.make import mime_of
-    for name, data in files:
+    person = app.people.by_phone(args["to"])  # antwortet sie STAN darauf, muss er wissen, worum es ging
+    more = after(app, "whatsapp", {"to": args["to"], "text": args["text"], "scope": scope, "documents": files,
+                                   "verlauf": [person["pid"], f"[Nachricht von {app.cfg.owner_name}, die ich überbracht habe] {args['text']}"] if person else None})
+    return OpResult({"sent": True, **({"dateien": len(files)} if files else {}), **more}, target_ref=f"{args['channel']}:{args['to']}")
+
+
+def _there(app, scope: str, ids) -> list[str]:
+    """Diese Dokumente liegen vollständig vor. Geprüft wird vorher: Danach geht die Nachricht raus."""
+    for d in ids or []:
         try:
-            ch.send_media(args["to"], name, data, mime_of(name))
-        except Exception as exc:  # der Text ist schon raus: nicht noch einmal von vorn
-            raise ExternalUncertain(f"Der Text ist angekommen, bei {name} ist das unklar: {exc}") from exc
-    if person := app.people.by_phone(args["to"]):  # antwortet sie STAN darauf, muss er wissen, worum es ging
-        conv = app.sessions.get_or_create("whatsapp", person["phones"][0], person["pid"], "shared")
-        app.sessions.add(conv.conv_id, "assistant", f"[Nachricht von {app.cfg.owner_name}, die ich überbracht habe] {args['text']}", {"announce": False})
-    return OpResult({"sent": True, **({"dateien": len(files)} if files else {})}, target_ref=f"{args['channel']}:{args['to']}")
+            app.documents.original(scope, d)
+        except (ValueError, OSError) as exc:
+            raise OperationError(f"Dokument {d} gibt es nicht: {exc}") from exc
+    return list(ids or [])
 
 
 # ---------------- Personen mit eigenem Bereich ----------------
@@ -118,17 +114,11 @@ def _to_person(app, a, scope):
     _phone_of(p)
     if hub.get("whatsapp") is None:
         raise OperationError("WhatsApp ist nicht aktiv")
-    from ..documents.make import mime_of
-    files = []
-    for d in a.get("documents") or []:
-        if not app.documents.manifest(scope, d):
-            raise OperationError(f"Dokument {d} gibt es bei {p['name']} nicht")
-        name, data = app.documents.original(scope, d)
-        files.append((name, data, mime_of(name)))
-    hub.to_person(p, a["text"], files)
-    conv = app.sessions.get_or_create("whatsapp", p["phones"][0], scope, "shared")
-    app.sessions.add(conv.conv_id, "assistant", a["text"] + (f"\n[Dateien: {', '.join(f[0] for f in files)}]" if files else ""), {"announce": False})
-    return OpResult({"gesendet": True, "an": p["name"]}, target_ref=scope)
+    files = _there(app, scope, a.get("documents"))
+    names = [app.documents.manifest(scope, d)["filename"] for d in files]
+    more = after(app, "whatsapp", {"to": p["phones"][0], "text": hub.signed((p["pid"], "shared"), a["text"]), "scope": scope, "documents": files,
+                                   "verlauf": [scope, a["text"] + (f"\n[Dateien: {', '.join(names)}]" if files else "")]})
+    return OpResult({"gesendet": True, "an": p["name"], **more}, target_ref=scope)
 
 
 def _to_person_describe(app, a, scope):
@@ -155,7 +145,7 @@ def register(ex) -> None:
         "properties": {"channel": {"enum": ["whatsapp"]}, "to": {"type": "string", "pattern": r"^\d{6,16}$"},
                        "text": {"type": "string", "minLength": 1, "maxLength": 4000},
                        "documents": {"type": "array", "maxItems": 5, "items": {"type": "string", "pattern": r"^D\d{1,7}$"}}}},
-        _send, roles={"owner", "runtime"}, approval="always", external=True, describe=_describe,
+        _send, roles={"owner", "runtime"}, approval="always", describe=_describe,
         side_effects=["externe Nachricht"]))
     name, docs = {"type": "string", "minLength": 2, "maxLength": 80}, {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string", "pattern": r"^D\d{1,7}$"}}
     text, me = {"type": "string", "minLength": 1, "maxLength": 9000}, {"owner", "runtime"}
@@ -171,7 +161,7 @@ def register(ex) -> None:
         _assign, roles=me, approval=below(ORDERED), side_effects=["Dokumente"]))
     ex.register(Operation("person.send", {
         "type": "object", "required": ["text"], "additionalProperties": False, "properties": {"text": {**text, "maxLength": 4000}, "documents": docs}},
-        _to_person, roles={*me, "shared"}, approval="always", external=True, describe=_to_person_describe, side_effects=["externe Nachricht"]))
+        _to_person, roles={*me, "shared"}, approval="always", describe=_to_person_describe, side_effects=["externe Nachricht"]))
     ex.register(Operation("person.auftrag", {
         "type": "object", "required": ["text"], "additionalProperties": False, "properties": {"text": text}},
         _order, roles=me, approval="always", describe=_order_describe, side_effects=["Hintergrund-Task"]))

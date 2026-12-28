@@ -73,8 +73,25 @@ class Post:
             return self.conn.execute("INSERT INTO ausgang(kanal, ziel, art, text, name, mime, inhalt, ts) VALUES (?,?,?,?,?,?,?,?)",
                                      (channel, to, "datei" if data is not None else "text", text, name, mime, data, time.time())).lastrowid
 
+    def queue_all(self, channel: str, to: str, text: str, files: list, key: str) -> bool:
+        """Text und Dateien zusammen, unter einer Kennung. False = das lag hier schon einmal."""
+        with self.conn:
+            if not self.conn.execute("INSERT OR IGNORE INTO gesehen VALUES (?,?)", (key, time.time())).rowcount:
+                return False
+            self.queue(channel, to, text=text)
+            for name, data, mime in files:
+                self.queue(channel, to, name=name, data=data, mime=mime)
+        return True
+
+    def expired(self) -> list[dict]:
+        """Was zu lange liegt, fliegt raus und wird hier genannt."""
+        with self.conn:
+            old = [dict(r) for r in self._do("SELECT id, ziel, text, name FROM ausgang WHERE ts<?", (time.time() - KEEP_DAYS * 86400,))]
+            for x in old:
+                self.sent(x["id"])
+        return old
+
     def waiting(self, channel: str | None = None, to: str | None = None) -> list[dict]:
-        self._do("DELETE FROM ausgang WHERE ts<?", (time.time() - KEEP_DAYS * 86400,))
         self._do("DELETE FROM gesehen WHERE ts<?", (time.time() - 60 * 86400,))
         return [dict(r) for r in self._do("SELECT id, kanal, ziel, art, versuche, naechster, ts FROM ausgang WHERE (? IS NULL OR kanal=?) AND (? IS NULL OR ziel=?) ORDER BY id",
                                           (channel, channel, to, to))]

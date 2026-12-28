@@ -222,7 +222,7 @@ class SearchService:
         m = self.app.documents.manifest(self.scope, document_id)
         if not m:
             return
-        status = "superseded" if m.get("superseded_by") else "active"
+        status = "superseded" if m.get("superseded_by") or m.get("hidden") else "active"  # Entferntes bleibt auch nach einem Neuaufbau draußen
         rows = []
         for s in self.app.documents.segments(self.scope, document_id):
             for j, part in enumerate(split_text(s["text"])):
@@ -240,6 +240,18 @@ class SearchService:
     def set_document_status(self, document_id: str, status: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE chunks SET status=? WHERE document_id=?", (status, document_id))
+
+    def follow_document(self, document_id: str) -> None:
+        """Das Verzeichnis sagt dasselbe wie die Karteikarte, auch wenn es sie nicht mehr gibt."""
+        with self.conn:
+            self.conn.execute("DELETE FROM chunks WHERE document_id=? AND source_type!='knowledge'", (document_id,))
+        self.index_document(document_id)
+
+    def follow_knowledge(self, path) -> None:
+        if path.exists():
+            self.index_knowledge(path.stem)
+        else:
+            self._replace(path.stem, [])
 
     def index_knowledge(self, knowledge_id: str) -> None:
         k = self.app.memory.knowledge(self.scope, knowledge_id)

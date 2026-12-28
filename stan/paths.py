@@ -12,6 +12,8 @@ import re
 import stat
 from pathlib import Path, PurePosixPath
 
+from .util import changing
+
 SCOPE_RE = re.compile(r"^(owner|person_[a-z0-9_]{1,40})$")
 
 
@@ -88,6 +90,7 @@ def safe_write_bytes(base: Path, rel: str | os.PathLike, data: bytes, *, exclusi
     """Atomar schreiben: Temp-Datei im Zielverzeichnis (über dir_fd), dann rename."""
     parts = _clean_parts(rel)
     dfd = _open_dir_chain(base, parts[:-1], create=True)
+    changing(base.joinpath(*parts))
     name = parts[-1]
     tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
     try:

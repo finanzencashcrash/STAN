@@ -62,12 +62,23 @@ def canonical_json(obj: Any) -> str:
 CALL: ContextVar[str] = ContextVar("aufruf", default="")
 
 
+# Die laufende Aktion, die sich merkt, wie es vorher war (ops/journal.py)
+RUN: ContextVar[Any] = ContextVar("stan_aktion", default=None)
+
+
+def changing(path: Path | str) -> None:
+    """Vor jedem Schreiben, Umbenennen oder Löschen einer Datei aufrufen: Scheitert die Aktion oder fällt der Strom aus, kommt sie so zurück, wie sie war."""
+    if run := RUN.get():
+        run.keep(Path(path))
+
+
 def payload_hash(obj: Any) -> str:
     return sha256_bytes(canonical_json(obj).encode("utf-8"))
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o640) -> None:
     """Schreibt in eine Temp-Datei im selben Verzeichnis und ersetzt atomar."""
+    changing(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
