@@ -141,3 +141,19 @@ def test_kairos_store_in_backup():
     assert "kairos" in BACKUP["include"]
 
 
+
+
+def test_a_state_with_wrong_entries_keeps_the_good_ones(kapp):
+    h = {"Authorization": f"Bearer {TOKEN}"}
+    bad = {"version": 1, "tasks": [{"id": "t1", "title": "Steuer", "dueDate": "2020-01-01"}, "Unsinn", {"id": "t2", "title": {"x": 1}}, {"id": "t3", "title": "Müll", "dueDate": 20200101}],
+           "today": {"contracts": 5, "people": [{"name": "Kim", "inDays": "bald"}]}, "dayPlan": [1], "weekBriefing": {"a": 1}}
+    assert client(kapp).post("/kairos/v1/snapshot", headers=h, json=bad).status_code == 200
+    k = kapp.kairos
+    text = "\n".join([k.briefing_section(), k.week_section(), *(k.answer(i).text for i in ("plan", "morgen", "aufgaben", "ueberfaellig", "warten", "fokus", "fristen", "woche"))])
+    assert "Steuer" in text and "Müll" in text
+    assert client(kapp).post("/kairos/v1/outbox/ack", headers=h, json={"acks": [{"id": {}}, 3, {"id": "x", "inboxIds": 5}]}).status_code == 200
+
+
+def test_an_old_state_in_another_form_does_not_break_the_briefing(kapp):
+    kapp.kairos.store.put_snapshot({"version": 1, "tasks": {"a": 1}, "today": "heute"})
+    assert kapp.kairos.answer("aufgaben").text and isinstance(kapp.kairos.briefing_section(), str)

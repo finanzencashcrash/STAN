@@ -37,6 +37,14 @@ def split_message(text: str, size: int = CHUNK) -> list[str]:
     return parts or [""]
 
 
+def _bytes(b64: str | None) -> bytes | None:
+    """Eine mitgeschickte Datei. None: keine da oder unterwegs beschädigt."""
+    try:
+        return base64.b64decode(b64) if b64 else None
+    except ValueError:
+        return None
+
+
 class WhatsAppChannel:
     keyed = True  # der Sidecar erkennt eine Wiederholung an ihrer Kennung und schickt nichts doppelt
 
@@ -133,8 +141,8 @@ class WhatsAppChannel:
         media = payload.get("media") or {}
         name = media.get("filename") or "datei"
         too_large = f"„{name}“ ist zu groß für WhatsApp (über {self.cfg.max_media_mb} MB). Leg die Datei auf dem PC ab und sag mir, wo sie liegt."
-        if media.get("data_b64"):
-            data = base64.b64decode(media["data_b64"])
+        data = _bytes(media.get("data_b64"))
+        if data is not None:
             if len(data) <= self.cfg.max_media_mb * 1024 * 1024:
                 attachments.append((name, data))
             else:

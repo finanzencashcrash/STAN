@@ -144,3 +144,11 @@ def test_a_finished_change_never_overwrites_a_newer_version(tmp_path):
     (folder / "stan" / "a.py").write_text("x = 3\n")  # inzwischen kam ein Update
     wache._apply(folder / "stan", {"a.py": b"x = 2\n", "b.py": b"y = 1\n"}, {"a.py": wache._mark(b"x = 1\n")})
     assert (folder / "stan" / "a.py").read_text() == "x = 3\n" and (folder / "stan" / "b.py").read_text() == "y = 1\n"
+
+
+def test_requests_from_outside_are_read_in_one_place_only():
+    """Wer einen Anfragekörper selbst liest, prüft ihn auch selbst, also irgendwann nicht."""
+    import re
+    root = Path(__file__).resolve().parents[1] / "stan"
+    found = [f"{p.relative_to(root)}:{n}" for p in root.rglob("*.py") for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if re.search(r"await request\.(json|body|form)\(", line)]
+    assert [x.split(":")[0] for x in found] == ["web/body.py"], found

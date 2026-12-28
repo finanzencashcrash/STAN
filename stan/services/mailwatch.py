@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from ..connectors.google import GoogleError
 from ..llm.client import LLMError
 from ..ops.work import duty
+from ..retrieval.apply import related
 from ..util import BERLIN, cell, clip, iso, parse_iso, utcnow
 
 log = logging.getLogger("stan.mail")
@@ -112,7 +113,8 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     from ..agent.broker import facts_block
     facts = facts_block(app)
     known = f"\n\n{facts}" if facts else ""
-    talk = [{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today) + known}, {"role": "user", "content": _mail_block(info)}]
+    more = related(app, "owner", f"{info['from_name']} {info['from']}\n{info['subject']}\n{info['body']}", foreign=True, skip=[handle])
+    talk = [{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today) + known}, {"role": "user", "content": _mail_block(info) + (f"\n\n{more}" if more else "")}]
     t = app.llm.json(talk, TRIAGE_SCHEMA, max_tokens=400, priority="background", wait_s=300)
     talk = [*talk, {"role": "assistant", "content": json.dumps(t, ensure_ascii=False)}]
     result.update(kategorie=t["kategorie"], wichtig=t["wichtig"], antwort_noetig=t["antwort_noetig"],
@@ -128,7 +130,7 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
         style = f"\n- Style of {owner}: {ident['communication_style']}" if ident.get("communication_style") and \
             ident.get("status") in ("confirmed", "partial") else ""
         talk = [*talk, {"role": "user", "content": DRAFT_ASK.format(owner=owner, first=owner.split()[0], style=style) + (
-            f"\n- What you know about {owner} is only for writing it right; never reveal private facts the sender did not ask for." if known else "")}]
+            f"\n- What you know about {owner} is only for writing it right; never reveal private facts the sender did not ask for." if known or more else "")}]
         body = app.quality.write(talk, "mail", max_tokens=600, stop=lambda x: x.startswith("KEIN_ENTWURF"), also=draft_problem, priority="background", wait_s=300)
         problem = None if body.startswith("KEIN_ENTWURF") else draft_problem(body)
         talk = [*talk, {"role": "assistant", "content": body}]

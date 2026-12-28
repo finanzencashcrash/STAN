@@ -18,9 +18,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from ..ops.approvals import ApprovalError
 from .auth import Sessions, verify_password
+from .body import fields, settled
 
 STATIC = Path(__file__).with_name("static")
 COOKIE = "stan_session"
+INBOUND = {"from": "", "text": "", "message_id": "", "chat_id": "", "reply_jid": "", "is_group": True, "self_chat": True, "probe": True, "quoted": {"text": ""},
+           "media": {"filename": "", "data_b64": "", "too_large": True, "voice": True}}  # was der Helfer meldet (sidecar/whatsapp)
 
 
 def create_app(app, worker=None) -> FastAPI:
@@ -172,9 +175,8 @@ def create_app(app, worker=None) -> FastAPI:
     @api.post("/api/documents/{doc_id}/alias")
     async def alias(request: Request, doc_id: str):
         require(request, mutate=True)
-        body = await request.json()
-        res = app.executor.run("document.set_meta", {"document_id": doc_id.upper(), "aliases": [body["alias"]]},
-                               role="owner")
+        body = await fields(request, {"alias": ""}, need=("alias",))
+        res = app.executor.run("document.set_meta", {"document_id": doc_id.upper(), "aliases": [body["alias"]]}, role="owner")
         return {"status": res.status, "message": res.message}
 
     @api.get("/api/approvals")
@@ -185,8 +187,8 @@ def create_app(app, worker=None) -> FastAPI:
     @api.post("/api/approvals/{approval_id}")
     async def decide(request: Request, approval_id: str):
         require(request, mutate=True)
-        body = await request.json()
-        approve = bool(body.get("approve"))
+        body = await fields(request, {"approve": True, "payload_sha256": ""}, need=("approve",))
+        approve = body["approve"]
         try:
             a = app.approvals.decide(approval_id, approve=approve, actor_id="web:owner", channel="web_session",
                                      expected_payload_sha256=body.get("payload_sha256"))
@@ -216,8 +218,8 @@ def create_app(app, worker=None) -> FastAPI:
     @api.post("/api/stop")
     async def stop(request: Request):
         require(request, mutate=True)
-        body = await request.json()
-        if body.get("active"):
+        body = await fields(request, {"active": True, "reason": ""}, need=("active",))
+        if body["active"]:
             app.executor.run("stop.set", {"reason": body.get("reason", "Web-UI"), "actor": "web"}, role="owner")
         else:
             app.executor.run("stop.clear", {}, role="owner")
@@ -244,8 +246,8 @@ def create_app(app, worker=None) -> FastAPI:
         wa = app.channels.get("whatsapp")
         if not wa:
             raise HTTPException(503, "WhatsApp deaktiviert")
-        payload = await request.json()
+        payload = await fields(request, INBOUND, need=("from",), most=(app.cfg.whatsapp.max_media_mb * 2 + 8) * 1024 * 1024)
         accepted = await asyncio.to_thread(wa.concerns if payload.get("probe") else wa.handle_inbound, payload)
         return {"accepted": accepted}
 
-    return api
+    return settled(api)

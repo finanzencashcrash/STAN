@@ -226,3 +226,41 @@ def test_logo_and_favicon_served(client):
     assert r.status_code == 200 and r.text.startswith("<svg")
     assert client.get("/icons/../server.py").status_code == 404
     assert client.get("/manifest.webmanifest").json()["icons"]
+
+
+# ---------------- Unsinn von außen ----------------
+@pytest.mark.parametrize("body", ["", "kaputt", "[1]", "\"x\"", "null", "{\"alias\": [1]}", "{\"approve\": \"vielleicht\"}", "{\"active\": 7}", pytest.param("[" * 100_000, id="tief")])
+@pytest.mark.parametrize("path", ["/api/documents/D1/alias", "/api/approvals/x", "/api/stop", "/internal/whatsapp/inbound"])
+def test_garbage_from_outside_gets_an_answer_and_changes_nothing(client, app, path, body):
+    from stan.channels.whatsapp import WhatsAppChannel
+    app.channels.register("whatsapp", WhatsAppChannel(app))
+    client.post("/login", data={"password": "richtig-langes-pw"})
+    api = type(client)(client.app, client=("127.0.0.1", 5), cookies=client.cookies)
+    got = api.post(path, content=body, headers={"x-csrf": client.get("/api/session").json()["csrf"], "x-stan-token": app.cfg.secrets.get("STAN_SIDECAR_TOKEN", "")})
+    assert got.status_code == 400 and got.json()["detail"] and not app.stop.active()
+
+
+def test_a_message_with_one_wrong_field_still_arrives(app):
+    from stan.channels.whatsapp import WhatsAppChannel
+    from stan.util import shaped
+    from stan.web.server import INBOUND
+    seen, wa = [], WhatsAppChannel(app)
+    app.channels.submit = lambda msg, reply: seen.append(msg) and False
+    wa.handle_inbound(shaped({"from": 4915700000000, "text": "Hallo", "quoted": "kaputt", "media": {"filename": ["x"], "data_b64": "%%%a"}, "is_group": "nein"}, INBOUND)[0])
+    assert seen[0].text == "Hallo" and seen[0].peer == "4915700000000" and not seen[0].is_group and "noch einmal schicken" in seen[0].problem
+
+
+def test_unexpected_errors_are_answered_readably_and_land_in_the_log(client, app, monkeypatch, caplog):
+    client.post("/login", data={"password": "richtig-langes-pw"})
+    monkeypatch.setattr(type(app.documents), "list", lambda *a, **k: {}["weg"])
+    got = type(client)(client.app, cookies=client.cookies, raise_server_exceptions=False).get("/api/documents")
+    assert got.status_code == 500 and "weg" in got.json()["detail"] and any(r.exc_info for r in caplog.records)
+
+
+@pytest.mark.parametrize("argv", [["import", "gibt-es-nicht.pdf"], ["sql", "T1", "DROP TABLE x"], ["docs", "--scope", "fremd"], ["cards", "make", "quatsch"], ["compile", "D999"]])
+def test_the_terminal_says_what_went_wrong(app, monkeypatch, capsys, argv):
+    from stan import cli
+    monkeypatch.setattr(cli, "_app", lambda a: app)
+    assert cli.main(argv) == 1
+    said = capsys.readouterr()
+    assert "Das ging nicht: " in said.err and "Traceback" not in said.err + said.out

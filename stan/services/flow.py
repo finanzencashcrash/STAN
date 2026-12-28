@@ -17,6 +17,7 @@ import jsonschema
 
 from ..agent.numbers import unsupported
 from ..llm.client import LLMBusy, LLMUnavailable
+from ..retrieval.apply import related
 from ..util import BERLIN, clip, new_id, printable
 from .quality import changed as _changed
 from .skills import SLOT_RE, SkillError, read_skill
@@ -120,6 +121,10 @@ class Flow:
         self.system = "\n\n".join(x for x in (
             SKILL_SYSTEM.format(owner=app.cfg.owner_name if owner else app.people.name(scope)) + f"\nHeute: {self.today}", self.who,
             f"{self.facts}\nBeachte davon, was diesen Schritt betrifft." if self.facts else "", f"Ablauf: {sk['title']}\nZiel: {sk['goal']}") if x)  # Vorlieben und Korrekturen gelten auch hier
+        if "wissen" not in self.st:  # einmal nachgesehen, dann bleibt es: sonst wäre nach einer Unterbrechung alles anders als davor
+            self.st["wissen"] = "\n\n".join(x for x in (related(app, scope, self.st["eingabe"], skip=[*documents, *(d for s in sk["steps"] for d in s.get("uses") or [])]),
+                                                       app.selfcheck.lessons_block(f"{sk['title']} {sk['goal']}", 2, least=2) if owner else "") if x)
+        self.system += f"\n\n{self.st['wissen']}" if self.st["wissen"] else ""
 
     def run(self, heartbeat) -> dict:
         error = None

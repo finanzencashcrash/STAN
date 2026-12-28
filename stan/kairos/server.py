@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
-import json
 import logging
 import os
 import shutil
@@ -17,9 +16,11 @@ import subprocess
 
 from fastapi import FastAPI, HTTPException, Request
 
+from ..web.body import fields, settled
+from .store import SNAPSHOT
+
 log = logging.getLogger("stan.kairos")
 TAILNET = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
-MAX_BODY = 4 * 1024 * 1024
 
 
 def ip_allowed(ip: str) -> bool:
@@ -57,18 +58,6 @@ def create_api(app):
         if not tok or not hmac.compare_digest(got.encode(), f"Bearer {tok}".encode()):
             raise HTTPException(401, "Token falsch")
 
-    async def body(request: Request) -> dict:
-        raw = await request.body()
-        if len(raw) > MAX_BODY:
-            raise HTTPException(413, "zu groß")
-        try:
-            v = json.loads(raw or b"{}")
-        except ValueError as exc:
-            raise HTTPException(400, "kein JSON") from exc
-        if not isinstance(v, dict):
-            raise HTTPException(400, "Objekt erwartet")
-        return v
-
     @api.get("/kairos/v1/ping")
     def ping(request: Request):
         check(request)
@@ -77,7 +66,7 @@ def create_api(app):
     @api.post("/kairos/v1/snapshot")
     async def snapshot(request: Request):
         check(request)
-        data = await body(request)
+        data = await fields(request, SNAPSHOT)
         if data.get("version") != 1:
             raise HTTPException(400, "unbekannte Version")
         app.kairos.store.put_snapshot(data)
@@ -92,8 +81,8 @@ def create_api(app):
     @api.post("/kairos/v1/outbox/ack")
     async def ack(request: Request):
         check(request)
-        data = await body(request)
-        n = app.kairos.store.ack([a for a in data.get("acks") or [] if isinstance(a, dict)])
+        data = await fields(request, {"acks": [{"id": "", "inboxIds?": [""]}]})
+        n = app.kairos.store.ack(data.get("acks") or [])
         return {"ok": True, "acked": n}
 
-    return api
+    return settled(api)

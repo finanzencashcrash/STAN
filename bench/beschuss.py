@@ -1,12 +1,14 @@
 """Dauerbeschuss: Wo bricht das Programm unter Eingaben, an die niemand gedacht hat?
 
-    python bench/beschuss.py [--sekunden 50] [--saat 1] [--teil werkzeuge|dateien|schreiben|rechnen] [--tree andere/fassung] [--json datei] [--zeigen]
+    python bench/beschuss.py [--sekunden 50] [--saat 1] [--teil werkzeuge|dateien|schreiben|rechnen|eingaenge] [--tree andere/fassung] [--json datei] [--zeigen]
 
 - werkzeuge: jedes Werkzeug mit zufälligen Eingaben, die zu seiner Beschreibung passen. Ausfall ist jeder Programmfehler (statt einer Antwort, mit der das
   Modell weiterarbeiten kann) und jeder Aufruf über 20 s.
 - dateien: echte Dateien aller Formate, zufällig beschädigt. Ausfall ist alles außer „gelesen“ und einer verständlichen Ablehnung.
 - schreiben: Diagramme, Dokumente, Folien und Tabellen aus Unsinn erzeugen, Tabellen per Bedingung ändern und mit derselben Änderung an einer einfachen Liste vergleichen.
 - rechnen: Ausdrücke, deren Ergebnis unabhängig nachgerechnet wird. Ausfall ist jedes falsche Ergebnis.
+- eingaenge: Unsinn an jeder Tür von außen: Weboberfläche, Kairos, WhatsApp-Eingang, Nachrichten und Schrägstrich-Befehle, Terminal. Ausfall ist jeder Absturz, jeder Serverfehler, jede
+  rohe Programmmeldung und jeder Aufruf über 20 s.
 Gleiche Saat, gleiche Eingaben: So lassen sich zwei Fassungen vergleichen. Alles läuft in Wegwerfordnern mit nachgestellter Außenwelt.
 """
 
@@ -165,6 +167,150 @@ def tools(seed: int, seconds: float, out) -> None:
     out.close()
     out.join_thread()
     os._exit(0)  # offene Fäden der Wegwerf-Apps nicht abwarten
+
+
+# ---------------- Eingänge ----------------
+CLI_SKIP = {"serve", "chat", "init", "passwd", "eval", "kairos", "tune", "bench", "google", "push", "identity", "erweiterung", "doctor", "worker", "compile", "ask", "backup"}  # fragen am Bildschirm, laufen endlos, richten den PC ein oder brauchen das Modell
+KEYS = ["text", "from", "message_id", "is_group", "chat_id", "self_chat", "reply_jid", "quoted", "media", "probe", "version", "tasks", "milestones", "acks", "id", "inboxIds", "alias", "approve", "payload_sha256",
+        "active", "reason", "title", "dueDate", "status", "b64", "data_b64", "filename", "voice", "too_large", "remindOn", "kind", "waitingOn", "project"]
+
+
+def junk(r: random.Random, depth: int = 0):
+    """Irgendein JSON-Wert, gern mit Feldnamen, die es wirklich gibt."""
+    kind = r.random()
+    if depth < 3 and kind < .25:
+        return {r.choice(KEYS): junk(r, depth + 1) for _ in range(r.randint(0, 5))}
+    if depth < 3 and kind < .35:
+        return [junk(r, depth + 1) for _ in range(r.randint(0, 3))]
+    return r.choice([None, True, False, 0, -1, 1, 10**18, 1.5, "", *r.sample(WORDS, 4), *r.sample(SHAPES, 4)])
+
+
+def plausible(r: random.Random) -> dict:
+    """Eine echte WhatsApp-Meldung oder ein echter Kairos-Stand mit ein paar falschen Feldern."""
+    good = r.choice([{"from": r.choice(["4915700000000", "4915799999999", "4915700000001"]), "text": r.choice([*WORDS, *SHAPES]), "message_id": f"m{r.random()}", "chat_id": "1@s.whatsapp.net", "is_group": False,
+                      "self_chat": r.random() < .3, "reply_jid": "4915700000000@s.whatsapp.net", "quoted": {"text": "STAN: ja"}, "media": r.choice([{}, {"filename": "a.txt", "data_b64": "SGFsbG8=", "voice": False}])},
+                     {"version": 1, "exportedAt": "2026-12-28T10:00:00Z", "tasks": [{"id": "t1", "title": "Steuer", "project": "Privat", "kind": "task", "dueDate": "2026-12-20", "status": "todo"}], "milestones": []}])
+    good = json.loads(json.dumps(good))
+    for _ in range(r.randint(0, 3)):
+        at = good
+        while isinstance(at, (dict, list)) and at:
+            k = r.choice(list(at) if isinstance(at, dict) else range(len(at)))
+            if not isinstance(at[k], (dict, list)) or r.random() < .4:
+                at[k] = junk(r, 2)
+                break
+            at = at[k]
+    return good
+
+
+def entrances(seed: int, seconds: float, out) -> None:
+    import contextlib
+    from urllib.parse import quote
+    import httpx
+    from conftest import FakeLLM
+    from fastapi.testclient import TestClient
+    from stan import cli
+    from stan.agent.router import COMMANDS
+    from stan.channels.whatsapp import WhatsAppChannel
+    from stan.evaluate import Env
+    from stan.kairos.server import create_api
+    from stan.services import update
+    from stan.web.auth import hash_password
+    from stan.web.server import create_app
+    r, catch = random.Random(seed), Catch()
+    logging.getLogger("stan").addHandler(catch)
+    logging.getLogger("stan").propagate = False
+    logging.disable(logging.NOTSET)
+    update.launch = lambda *a, **k: None
+    watch()
+    word, pw = lambda: r.choice([*WORDS, *SHAPES]), hash_password("ein-langes-passwort")
+    end, n, bad = time.monotonic() + seconds, 0, []
+
+    def web(env, api, kairos, csrf):
+        h = {"x-csrf": csrf} if r.random() < .95 else {}
+        path = r.choice(["/api/session", "/api/history", "/api/documents", "/api/documents/{}", "/api/documents/{}/file", "/api/approvals", "/api/status", "/api/whatsapp/qr", "/icons/{}", "/"]).replace("{}", quote(word(), safe=""))
+        if r.random() < .3:
+            return path, "", lambda: api.get(path, params={"locator": word()}, headers=h)
+        body = r.choice([lambda: json.dumps(junk(r)), lambda: json.dumps(plausible(r)), word, lambda: ""])().encode("utf-8", "replace")
+        if r.random() < .35:
+            path = r.choice(["ping", "outbox", "snapshot", "snapshot", "outbox/ack", "outbox/ack"])
+
+            def abgleich():
+                hd = {"Authorization": "Bearer t"}
+                got = kairos.get(f"/kairos/v1/{path}", headers=hd) if path in ("ping", "outbox") else kairos.post(f"/kairos/v1/{path}", headers=hd, content=body)
+                if got.status_code == 200 and path == "snapshot":  # angenommen heißt: Briefing, Wochenplan, Erinnerungen und Fragen kommen damit zurecht
+                    k = env.app.kairos
+                    for part in (k.briefing_section, k.week_section, k.remind, *(lambda i=i: k.answer(i) for i in ("plan", "morgen", "aufgaben", "ueberfaellig", "warten", "fokus", "fristen", "woche"))):
+                        part()
+                return got
+            return f"kairos {path}", body.decode("utf-8", "replace"), abgleich
+        path = r.choice(["/api/chat", "/api/reset", "/api/documents/D1/alias", "/api/approvals/x", "/api/stop", "/internal/whatsapp/inbound", "/internal/whatsapp/inbound", "/internal/whatsapp/inbound", "/login"])
+        if path in ("/api/chat", "/login"):
+            field = {"text": word()} if path == "/api/chat" else {"password": word()}
+            more = {"files": {"files": (word() or "x", word().encode("utf-8", "replace"))}} if r.random() < .3 else {}
+            return path, str(field), lambda: api.post(path, data=field, headers=h, **more)
+        return path, body.decode("utf-8", "replace"), lambda: api.post(path, content=body, headers={**h, "x-stan-token": "s"})
+
+    while time.monotonic() < end:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            os.environ["HOME"] = d
+            env = Env(Path(d) / "app", llm=FakeLLM())
+            app = env.app
+            app.cfg.web.password_hash, app.cfg.kairos.enabled = pw, True
+            app.cfg.secrets = {**(app.cfg.secrets or {}), "STAN_KAIROS_TOKEN": "t", "STAN_SIDECAR_TOKEN": "s", "STAN_WEB_SECRET": "w" * 32}
+            wa = WhatsAppChannel(app)
+            wa._http = httpx.Client(base_url="http://sidecar", transport=httpx.MockTransport(lambda q: httpx.Response(200, json={"state": "open", "phone": "4915700000000"})))
+            app.channels.register("whatsapp", wa)
+            api, kairos = TestClient(create_app(app), client=("127.0.0.1", 5)), TestClient(create_api(app), client=("127.0.0.1", 5))
+            api.post("/login", data={"password": "ein-langes-passwort"})
+            csrf = api.get("/api/session").json()["csrf"]
+            old, cli._app = cli._app, lambda a: app
+            names = [c for c in next(a for a in cli.parser()._actions if a.dest == "cmd").choices.items() if c[0] not in CLI_SKIP]
+            (Path(d) / "x.txt").write_text("Hallo")
+            for _ in range(120):
+                if time.monotonic() > end:
+                    break
+                before, what, given = len(catch.got), "", ""
+                signal.alarm(SLOW)
+                try:
+                    kind = r.random()
+                    if kind < .55:
+                        what, given, ask = web(env, api, kairos, csrf)
+                        got = ask()
+                        if got.status_code >= 500:
+                            catch.got.append(f"HTTP {got.status_code} {what}")
+                        text = got.text if what in ("/api/chat", "/api/approvals/x") or got.status_code >= 400 else ""
+                    elif kind < .8:
+                        given = f"/{r.choice(sorted(COMMANDS))} {word()}{r.choice(['', ' ' + word()])}" if r.random() < .8 else word()
+                        what = f"Befehl {given.split()[0]}" if given.startswith("/") else "Nachricht"
+                        text = app.agent.handle(env.conv(), given, [("a.txt", b"x")] if r.random() < .05 else []).text
+                        text.encode("utf-8")
+                    else:
+                        name, sub = r.choice(names)
+                        argv = [name]
+                        for a in sub._actions:
+                            if a.dest == "help" or a.nargs != "+" and (a.option_strings or a.nargs in ("?", "*")) and r.random() < .6:
+                                continue
+                            val = r.choice([str(x) for x in a.choices]) if a.choices else str(r.choice([0, 1, 3, -1])) if a.type is int else r.choice([word(), str(Path(d) / "x.txt"), "owner", "D1"])
+                            argv += [*a.option_strings[:1], *([] if a.nargs == 0 else [val])]
+                        what, given, shown = f"stan {name}", " ".join(argv), io.StringIO()
+                        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown), contextlib.chdir(d):
+                            try:
+                                cli.main(argv)
+                            except SystemExit:  # falsch benutzt: argparse erklärt es
+                                pass
+                        text = shown.getvalue()
+                    if len(catch.got) == before and (m := RAW.search(text)):
+                        catch.got.append(f"rohe Meldung {m[1]}: {text[max(0, m.start() - 60):m.end() + 80]}")
+                except (Exception, Hangs) as exc:  # noqa: BLE001
+                    catch.got.append(where(exc))
+                signal.alarm(0)
+                n += 1
+                bad += [(what, why, given[:300]) for why in catch.got[before:]]
+            cli._app = old
+    out.put(("eingaenge", n, bad))
+    out.close()
+    out.join_thread()
+    os._exit(0)
 
 
 # ---------------- Dateien ----------------
@@ -396,7 +542,7 @@ def bound(k: int, n: int) -> float:
 
 
 def main() -> None:
-    parts = {"werkzeuge": (tools, 2), "dateien": (files, 1), "schreiben": (writes, 1), "rechnen": (maths, 1)}
+    parts = {"werkzeuge": (tools, 2), "dateien": (files, 1), "schreiben": (writes, 1), "rechnen": (maths, 1), "eingaenge": (entrances, 2)}
     q, jobs = mp.Queue(), []
     for i, (name, (fn, copies)) in enumerate(parts.items()):
         if args.teil in (None, name):

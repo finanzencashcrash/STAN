@@ -26,6 +26,7 @@ from . import more, parsers
 from .catalog import Catalog, record
 from .parsers import ParseError, parse, sniff_kind
 
+DOC_ID = re.compile(r"D\d{1,7}")
 log = logging.getLogger("stan.documents")
 MAX_BYTES = 200 * 1024 * 1024
 # von STAN selbst erzeugte Dateien (Protokolle, erstellte Dokumente): nicht noch einmal vom Modell aufbereiten
@@ -139,12 +140,12 @@ class DocumentService:
         return all((p.get("source") or {}).get("channel") == "skill" for p in m.get("provenance") or [{}])
 
     def manifest_path(self, scope: str, document_id: str) -> Path:
-        if not re.fullmatch(r"D\d{1,7}", document_id):
+        if not DOC_ID.fullmatch(document_id):
             raise ValueError("ungültige document_id")
         return self.L.manifests_dir(scope) / f"{document_id}.yaml"
 
     def manifest(self, scope: str, document_id: str) -> dict | None:
-        return record(self.manifest_path(scope, document_id.upper())) or None
+        return record(self.manifest_path(scope, document_id.upper())) or None if DOC_ID.fullmatch(document_id.upper()) else None
 
     def list(self, scope: str = "owner", include_superseded: bool = False) -> list[dict]:
         return self._catalog(scope).copies(include_superseded)

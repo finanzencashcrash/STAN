@@ -352,3 +352,35 @@ def test_finding_in_the_registry_and_on_npm(e, monkeypatch):
     e.app.http_transport = httpx.MockTransport(net)
     hits = json.loads(run_tool(ctx(e), "erweiterung", {"was": "suchen", "suche": "notion"}))["treffer"]
     assert [h["paket"] for h in hits] == ["npm:notion-mcp-2@3.0.0", "npm:@x/notion-mcp@1.2.0"] and hits[1]["braucht"] == ["NOTION_KEY"]
+
+
+def test_the_way_out_still_works_with_very_many_open_files():
+    """Ab Dateinummer 1024 wirft select() einen Fehler: Dann brach jede Seite im Verbindungsaufbau ab."""
+    import resource
+    import socket
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1300:
+        pytest.skip("so viele Dateien erlaubt das System nicht")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1300), hard))
+    held = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+    real, site = browser.socket.create_connection, socket.create_server(("127.0.0.1", 0))
+    try:
+        browser.socket.create_connection = lambda addr, timeout=None: real(site.getsockname() if addr[0] == "203.0.113.7" else addr, timeout=timeout)
+        with browser._Server(("127.0.0.1", 0), browser._filter(lambda host: ["203.0.113.7"])) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            with real(srv.server_address, timeout=5) as c:
+                c.sendall(b"CONNECT firma.example:443 HTTP/1.1\r\n\r\n")
+                assert c.recv(100).startswith(b"HTTP/1.1 200")
+                far, _ = site.accept()
+                with far:
+                    c.sendall(b"hin")
+                    assert far.recv(10) == b"hin"
+                    far.sendall(b"her")
+                    assert c.recv(10) == b"her"
+            srv.shutdown()
+    finally:
+        browser.socket.create_connection = real
+        site.close()
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

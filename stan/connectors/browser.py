@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import logging
 import os
-import select
+import selectors
 import shutil
 import socket
 import socketserver
-import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -57,16 +56,15 @@ def _filter(addresses: Callable[[str], list[str]]):
                 return
             with up:
                 self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
-                pair = {self.connection: up, up: self.connection}
-                while True:
-                    ready, _, _ = select.select(list(pair), [], [], 30)
-                    if not ready:
-                        return
-                    for s in ready:
-                        data = s.recv(65536)
-                        if not data:
-                            return
-                        pair[s].sendall(data)
+                with selectors.DefaultSelector() as ends:  # nicht select(): das bricht ab, sobald im Prozess mehr als 1024 Dateien offen sind
+                    ends.register(self.connection, selectors.EVENT_READ, up)
+                    ends.register(up, selectors.EVENT_READ, self.connection)
+                    while ready := ends.select(30):
+                        for key, _ in ready:
+                            data = key.fileobj.recv(65536)
+                            if not data:
+                                return
+                            key.data.sendall(data)
     return Handler
 
 
@@ -87,20 +85,22 @@ def render(url: str, addresses: Callable[[str], list[str]], *, binary: str | Non
     base = Path.home() / "snap/chromium/common" if "/snap/" in os.path.realpath(binary) or binary.startswith("/snap/") else None
     if base:
         base.mkdir(parents=True, exist_ok=True)
-    with LOCK, _Server(("127.0.0.1", 0), _filter(addresses)) as srv, \
-            tempfile.TemporaryDirectory(prefix="stan-browser-", dir=base, ignore_cleanup_errors=True) as profile:
+    with LOCK, _Server(("127.0.0.1", 0), _filter(addresses)) as srv:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        cmd = [binary, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions", "--disable-sync", "--mute-audio",
-               "--disable-background-networking", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-               f"--user-data-dir={profile}", f"--proxy-server=http://127.0.0.1:{srv.server_address[1]}", "--proxy-bypass-list=<-loopback>",
-               "--blink-settings=imagesEnabled=false", "--virtual-time-budget=10000", *extra, "--dump-dom", url]
         try:
-            out = procs.run(cmd, timeout_s, stderr=subprocess.DEVNULL)[1]
+            with tempfile.TemporaryDirectory(prefix="stan-browser-", dir=base, ignore_cleanup_errors=True) as profile:
+                cmd = [binary, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions", "--disable-sync", "--mute-audio",
+                       "--disable-background-networking", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                       f"--user-data-dir={profile}", f"--proxy-server=http://127.0.0.1:{srv.server_address[1]}", "--proxy-bypass-list=<-loopback>",
+                       "--blink-settings=imagesEnabled=false", "--virtual-time-budget=10000", *extra, "--dump-dom", url]
+                code, out, err = procs.run(cmd, timeout_s)
+            if out.strip():
+                return out[:MAX_BYTES].decode("utf-8", "replace")
+            log.warning("Browser gab nichts aus (Rückgabe %s): %s", code, err[-300:].decode("utf-8", "replace").strip())
         except TimeoutError:
             return None
         except OSError as exc:
             log.info("Browser startet nicht: %s", exc)
-            return None
         finally:
             srv.shutdown()
-    return out[:MAX_BYTES].decode("utf-8", "replace") if out else None
+    return None

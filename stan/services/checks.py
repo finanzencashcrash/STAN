@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..ops.work import step as in_one
+from ..retrieval.apply import related
 from ..util import BERLIN, clip, iso, sha256_bytes
 from .job import files_of, new_state, open_approvals, round_
 from .round import RULES, Kind
@@ -335,11 +336,12 @@ def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", ev
     ctx = TurnContext(app, None, "owner", "runtime", max(app.cfg.agent.tool_result_tokens, 2200), touched_docs=[], can_ask=False)
     names = [t.name for t in tools_for(app, "owner") if t.name in tools]
     now = datetime.now(BERLIN)
+    known = related(app, "owner", evidence or f"{check['title']}\n{check['instruction']}")
     messages = [{"role": "system", "content": LOOK.format(owner=app.cfg.owner_name)},
                 {"role": "user", "content": f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}\nAuftrag „{check['title']}“:\n{check['instruction']}{last_time(check)}"
-                                            + "".join(f"\n\n{x}" for x in (facts_block(app), open_items_block(app), guide) if x)}]
+                                            + "".join(f"\n\n{x}" for x in (facts_block(app), open_items_block(app), known, app.selfcheck.lessons_block(check["instruction"], 2, least=2), guide) if x)}]
     # Fundstellen für Belege: Quellen und Worte des Owners. Was STAN selbst gesagt hat, belegt nichts.
-    sources = [evidence, facts_block(app), open_items_block(app)]
+    sources = [evidence, facts_block(app), open_items_block(app), known]
     asked: set[str] = set()
     limit = app.cfg.llm.context_tokens * 3 - 6000
     for step in range(cfg.max_steps + 1):

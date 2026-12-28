@@ -25,6 +25,7 @@ from ..agent.steps import CHARS_PER_TOKEN, READS, checked, fit_messages, proves,
 from ..agent.turn import LOOK_HINT, NUMBERS_HINT
 from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
+from ..retrieval.apply import related
 from ..util import BERLIN, addresses, canonical_json, clip, first_of, new_id, reason, sha256_bytes
 
 log = logging.getLogger("stan.job")
@@ -294,7 +295,7 @@ class Round:
             f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}, Runde {p['round']}", f"<auftrag>\n{p['goal']}\n</auftrag>",
             "Vom Owner später dazu gesagt, gilt vorrangig:\n" + "\n".join(f"- {r}" for r in self.remarks) if self.remarks else "",
             p.get("extra"), f"Gespräch vor dem Auftrag (zum Verstehen, Ende):\n<gespraech>\n{talk}\n</gespraech>" if talk else "",
-            date_help(), facts_block(app), open_items_block(app), documents_line(app, "\n".join([p["goal"], p["talk"], *self.remarks])),
+            related(app, "owner", "\n".join([p["goal"], *self.remarks]), skip=p["docs"]), date_help(), facts_block(app), open_items_block(app), documents_line(app, "\n".join([p["goal"], p["talk"], *self.remarks])),
             f"Dein Notizbuch, bisherige Ergebnisse:\n<notizen>\n{notebook(app, p, self.ctx, self.heartbeat)}\n</notizen>" if p["notes"] else "",
             f"Noch offen laut letzter Runde:\n{p['todo']}" if p["todo"] else "",
             f"Schon aufgerufen (nicht wiederholen):\n{self._log()}" if p["log"] else "",

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from .config import DEFAULT_CONFIG, DEFAULT_CONFIG_YAML, load_config
-from .util import atomic_write_text
+from .util import atomic_write_text, reason
 
 
 def _app(args, **kw):
@@ -742,7 +742,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.cmd not in ("serve",):
         logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
-    return args.fn(args) or 0
+    if args.cmd == "serve":
+        return args.fn(args) or 0
+    try:  # eine Tür für alle Befehle: im Terminal steht, woran es lag, kein Programmabsturz
+        return args.fn(args) or 0
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except BrokenPipeError:  # „stan docs | head“
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except Exception as exc:
+        why = reason(exc)
+        if why.startswith("Unerwartet"):
+            logging.getLogger("stan.cli").error("%s: %s", args.cmd, type(exc).__name__, exc_info=exc)
+        print(f"Das ging nicht: {why}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

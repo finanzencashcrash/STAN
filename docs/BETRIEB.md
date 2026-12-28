@@ -691,6 +691,32 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
 - `stop.set` darf auch das Modell, `stop.clear` nur du.
 - Audit: `~/stan-data/audit/` (JSONL) + Hash-Kette in der Datenbank. `stan doctor` prüft die Kette.
 
+## Warum nichts mehr einfach schiefgeht
+
+Fast alle früheren Ausfälle hatten fünf Ursachen. Jede ist an einer Stelle behoben, durch die alles muss, nicht Fehler für Fehler:
+
+| Ursache | Was das hieß | Was jetzt gilt | Programm |
+|---|---|---|---|
+| **Erzeugtes galt sofort** | Kaputte Briefe gingen raus, ein umgebauter Ablauf oder eine Programmänderung legte STAN lahm | Text vom Modell, gespeicherte Dateien, eigene Programme und Anfragen von außen gelten erst nach bestandener Prüfung | `stan/doors.py`, `stan/services/quality.py`, `stan/wache.py`, `stan/web/body.py` |
+| **Der Arbeitsstand lag nur im Speicher** | Abbruch hieß von vorn anfangen, manches kam doppelt | Jeder Schritt steht erst auf der Platte, dann passiert er. Nach einem Absturz geht es genau dort weiter | `stan/ops/work.py`, `stan/ops/journal.py` |
+| **Dasselbe auf mehreren Wegen** | Was im Chat geprüft wurde, blieb in der Liste ungeprüft | Ein Weg für alle: Prüfung, Verknüpfung und Lehren gelten für Gespräch, Auftrag, Liste, Ablauf, Prüfaufgabe und Mail | `stan/services/quality.py`, `stan/retrieval/apply.py` |
+| **Ein kaputtes Stück riss alles mit** | Eine unlesbare Datei, und STAN antwortete nicht mehr | Jeder Teil steht für sich. Fehlt einer, fehlt nur er, und der Vorfall ist festgehalten | `stan/util.py` (`shaped`, `spared`) |
+| **Still gekürzt** | Das Modell hielt einen Auszug für das Ganze | Jede Kürzung sagt, dass sie eine ist, und wie es weitergeht | `stan/util.py` (`clip`) |
+
+Dass niemand daran vorbeiprogrammiert, prüfen Tests: `tests/test_doors.py` schlägt an, sobald irgendwo ungeprüfter Modelltext, eine ungesicherte Datei oder eine ungelesene Anfrage auftaucht.
+
+**Darunter liegt ein Netz,** für das, woran niemand gedacht hat:
+
+1. **Erwarten.** STAN misst jede Arbeit und weiß nach drei Malen, wie lange so etwas dauert. Diese Zeit nennt er dir, und wenn etwas deutlich länger braucht, sagt er es von sich aus.
+2. **Vergleichen.** Was die Prüfung beanstandet, was geheilt werden musste, was im Programm schiefging, ist ein Vorfall mit Ort und Ursache.
+3. **Handeln.** Passiert dasselbe dreimal in sieben Tagen, bekommt das Modell an genau dieser Stelle einen Hinweis. Ist es ein Fehler im eigenen Programm, stellt STAN ihn nach, schreibt eine Korrektur und
+   prüft sie in einem abgeschotteten Probelauf: Der Fehler ist weg, normale Ergebnisse sind gleich geblieben, die Tests laufen. Erst dann baut er sie ein, wenn du gerade nichts von ihm willst.
+4. **Nachweisen.** Ein Hinweis, der nachweislich nichts bringt, fliegt wieder raus. Eine Korrektur, nach der der Fehler wiederkommt, wird zurückgenommen. Was STAN nicht selbst schafft, sagt er dir einmal, mit Bericht.
+5. **Heilen.** Zu jeder eigenen Datei gibt es die letzte gute Fassung (`stan/ops/keep.py`). Ist eine beschädigt, holt er sie zurück und hält fest, dass es nötig war.
+
+Ansehen: „Welche Vorfälle hattest du?“, „Wie lange dauern Bewerbungen bei dir?“ oder `/bericht`. Reparieren abschalten: `agent: {self_repair: false}`. Programm: `stan/services/control.py`, `stan/services/repair.py`,
+`stan/services/heal.py`. Wie gut das alles belegt ist, steht in [MESSEN.md](MESSEN.md).
+
 ## Dauerbetrieb
 
 - **Nachrichten gehen nicht verloren.** Jede liegt auf der Platte, bis sie beantwortet ist. Startet STAN mittendrin neu, nimmt er sie danach wieder auf und weiß,
@@ -906,11 +932,13 @@ Frau Kessfeld arbeitet?“ findet ihre Mail, die Firma, die Bewerbung und den Te
 
 - **Nichts zu pflegen:** Du musst nichts verlinken. Die Verbindungen werden bei jeder Suche aus dem heutigen Stand bestimmt. Ändert sich etwas an der Quelle, ändert es sich im Notizbuch; gelöschte Termine fallen heraus, sobald STAN den Zeitraum wieder ansieht.
 - **Newsletter** kommen nicht hinein. Mails werden nie ungefragt in ein Gespräch gelegt, und was andere geschrieben haben, behandelt STAN auch hier als fremden Text.
+- **Kommt von selbst:** Bevor STAN einen Brief schreibt, eine Mail beurteilt, einen Listeneintrag oder einen Auftrag anfängt, sieht er nach, was mit den Namen darin zusammenhängt, und hat Ansprechpartner,
+  Termin und frühere Bewerbung schon vor sich. Passt nichts, kommt nichts dazu. Auch Lehren aus früheren Aufträgen kommen so an jede Stelle, zu der sie passen.
 - **Nur für dich:** Andere Personen sehen davon nichts.
 - **Fällt eine Quelle aus,** sucht er in den übrigen weiter. Das Notizbuch ist nur eine Abschrift; `stan reindex` baut es neu auf.
 - **Chatverlauf (chat_search):** Seltene Wörter zählen mehr, und die Nachrichten direkt daneben zählen mit, weil eine Antwort oft nicht wiederholt, worum es ging.
 
-Programm: `stan/retrieval/notes.py`, `stan/retrieval/search.py`, Tests `tests/test_notebook.py`, Messungen in [MESSEN.md](MESSEN.md).
+Programm: `stan/retrieval/notes.py`, `stan/retrieval/search.py`, `stan/retrieval/apply.py`, Tests `tests/test_notebook.py`, `tests/test_apply.py`, Messungen in [MESSEN.md](MESSEN.md).
 
 ## STAN kümmert sich um seine eigenen Aufgaben
 
@@ -960,7 +988,7 @@ das nur du bedienen kannst, schlägt er an.
   Platte voll, sagt er es einmal.
 - **Fehlerbericht:** hängt an solchen Meldungen, sonst `/bericht` (geht auch ohne Modell). Darin stehen Fassung, Fehlerstellen und Werkzeugnamen. Jedes Wort, das nicht im Programm selbst
   vorkommt, ist durch ▒ ersetzt.
-- **Lehren:** Ging in einem Auftrag etwas erst im zweiten Anlauf, merkt er sich das für die nächsten. „Was hast du aus deinen Aufträgen gelernt?“ zeigt es, einzelne lassen sich löschen.
+- **Lehren:** Ging in einem Auftrag oder einer Liste etwas erst im zweiten Anlauf, merkt er sich das für die nächsten. „Was hast du aus deinen Aufträgen gelernt?“ zeigt es, einzelne lassen sich löschen.
 
 Programm: `stan/services/own.py`, `stan/services/selfcheck.py`, `stan/services/update.py`, Tests `tests/test_own.py`, `tests/test_selfcheck.py`.
 

@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..sqlite import Connection
-from ..util import cell, iso, utcnow
+from ..util import cell, iso, shaped, utcnow
 
 SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, received_at TEXT NOT NULL)",
@@ -22,6 +22,16 @@ SCHEMA = [
     "CREATE TABLE IF NOT EXISTS notified (key TEXT PRIMARY KEY, at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, at TEXT NOT NULL)",
 ]
+
+
+_ROW, _PLAN = {"from?": "", "to?": "", "title?": "", "why?": ""}, {"date": "", "workStart": "", "workEnd": "", "overbooked": True}
+_PLAN |= {"events": [_ROW], "suggestions": [_ROW]}
+SNAPSHOT = {  # so sieht der Stand aus, mit dem digest.py und service.py rechnen; ein Eintrag in anderer Form fällt allein heraus
+    "version": 1, "tasks": [{"id?": "", "title?": "", "project?": "", "kind?": "", "dueDate?": "", "remindOn?": "", "waitingOn?": "", "status?": "", "wipSlot?": 0}],
+    "milestones": [{"title?": "", "project?": "", "dueDate?": ""}], "dayPlan": _PLAN, "tomorrowPlan": _PLAN, "weekBriefing": "",
+    "today": {"inbox": 0, "contracts": [{"id?": "", "title?": "", "level?": "", "daysToDeadline?": 0, "noticeDeadline?": ""}],
+              "people": [{"id?": "", "name?": "", "kind?": "", "inDays?": 0}],
+              "invoices": [{"number?": "", "company?": "", "amountCents?": 0, "dueOn?": "", "followUpOn?": ""}]}}
 
 
 class KairosStore:
@@ -51,7 +61,8 @@ class KairosStore:
             r = self.conn.execute("SELECT data, received_at FROM snapshot WHERE id=1").fetchone()
         if not r:
             return None
-        return json.loads(r["data"]), datetime.fromisoformat(r["received_at"])
+        data, _ = shaped(cell(r["data"], {}), SNAPSHOT)
+        return (data, datetime.fromisoformat(r["received_at"])) if data else None
 
     def age_hours(self) -> float | None:
         s = self.snapshot()
