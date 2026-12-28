@@ -246,7 +246,7 @@ def entrances(seed: int, seconds: float, out) -> None:
         path = r.choice(["/api/chat", "/api/reset", "/api/documents/D1/alias", "/api/approvals/x", "/api/stop", "/internal/whatsapp/inbound", "/internal/whatsapp/inbound", "/internal/whatsapp/inbound", "/login"])
         if path in ("/api/chat", "/login"):
             field = {"text": word()} if path == "/api/chat" else {"password": word()}
-            more = {"files": {"files": (word() or "x", word().encode("utf-8", "replace"))}} if r.random() < .3 else {}
+            more = {"files": {"files": (word() or "x", word().encode("utf-8", "replace"), "text/plain")}} if r.random() < .3 else {}
             return path, str(field), lambda: api.post(path, data=field, headers=h, **more)
         return path, body.decode("utf-8", "replace"), lambda: api.post(path, content=body, headers={**h, "x-stan-token": "s"})
 
@@ -291,7 +291,7 @@ def entrances(seed: int, seconds: float, out) -> None:
                             if a.dest == "help" or a.nargs != "+" and (a.option_strings or a.nargs in ("?", "*")) and r.random() < .6:
                                 continue
                             val = r.choice([str(x) for x in a.choices]) if a.choices else str(r.choice([0, 1, 3, -1])) if a.type is int else r.choice([word(), str(Path(d) / "x.txt"), "owner", "D1"])
-                            argv += [*a.option_strings[:1], *([] if a.nargs == 0 else [val])]
+                            argv += [*a.option_strings[:1], *([] if a.nargs == 0 else [val.replace("\x00", "")])]  # das Nullzeichen kann in keinem Terminalbefehl stehen
                         what, given, shown = f"stan {name}", " ".join(argv), io.StringIO()
                         with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown), contextlib.chdir(d):
                             try:

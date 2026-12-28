@@ -247,6 +247,7 @@ class Round:
         self.messages: list[dict] = []
         if "adressen" not in p:  # Auftrag aus einer älteren Fassung: Was in seinen Notizen steht, gilt
             p["adressen"] = [clip("\n".join(p["notes"]), 20_000, "")] if p["notes"] else []
+        self.known = ""  # was mit den Namen im Auftrag zusammenhängt
         self.sources = [facts_block(app), profile_block(app.memory.identity()), open_items_block(app), p.get("words") or p["goal"], p["talk"], p.get("extra") or ""]
 
     def work(self) -> dict | None:
@@ -291,11 +292,12 @@ class Round:
         from .checks import WD
         app, p, now = self.app, self.p, datetime.now(BERLIN)
         talk = p["talk"][-(TALK_CHARS if p["round"] <= 1 else TALK_CHARS // 2):]  # das Ende zählt am meisten; ab Runde 2 steht das Wichtige in den Notizen
+        self.known = related(app, "owner", "\n".join([p["goal"], *self.remarks]), skip=p["docs"])
         return [x for x in (
             f"Jetzt: {WD[now.weekday()]} {now:%d.%m.%Y %H:%M}, Runde {p['round']}", f"<auftrag>\n{p['goal']}\n</auftrag>",
             "Vom Owner später dazu gesagt, gilt vorrangig:\n" + "\n".join(f"- {r}" for r in self.remarks) if self.remarks else "",
             p.get("extra"), f"Gespräch vor dem Auftrag (zum Verstehen, Ende):\n<gespraech>\n{talk}\n</gespraech>" if talk else "",
-            related(app, "owner", "\n".join([p["goal"], *self.remarks]), skip=p["docs"]), date_help(), facts_block(app), open_items_block(app), documents_line(app, "\n".join([p["goal"], p["talk"], *self.remarks])),
+            self.known, date_help(), facts_block(app), open_items_block(app), documents_line(app, "\n".join([p["goal"], p["talk"], *self.remarks])),
             f"Dein Notizbuch, bisherige Ergebnisse:\n<notizen>\n{notebook(app, p, self.ctx, self.heartbeat)}\n</notizen>" if p["notes"] else "",
             f"Noch offen laut letzter Runde:\n{p['todo']}" if p["todo"] else "",
             f"Schon aufgerufen (nicht wiederholen):\n{self._log()}" if p["log"] else "",
@@ -534,7 +536,7 @@ class Round:
 
     # ---------------- Festhalten ----------------
     def _proof(self) -> str:
-        return "\n".join([*self.sources, *self.remarks, *self.p["adressen"]])
+        return "\n".join([*self.sources, self.known, *self.remarks, *self.p["adressen"]])
 
     def _learn(self, name: str, args: dict, out: str) -> None:
         """Was jeder Aufruf am Stand ändert, ob einzeln oder aus einem Programm."""

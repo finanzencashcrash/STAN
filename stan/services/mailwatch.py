@@ -113,7 +113,7 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
     from ..agent.broker import facts_block
     facts = facts_block(app)
     known = f"\n\n{facts}" if facts else ""
-    more = related(app, "owner", f"{info['from_name']} {info['from']}\n{info['subject']}\n{info['body']}", foreign=True, skip=[handle])
+    more = related(app, "owner", f"{info['from_name']} {info['from']}\n{info['subject']}", skip=[handle])  # nicht nach Namen aus dem Text: Den bestimmt jemand anderes
     talk = [{"role": "system", "content": TRIAGE_SYSTEM.format(owner=owner, today=today) + known}, {"role": "user", "content": _mail_block(info) + (f"\n\n{more}" if more else "")}]
     t = app.llm.json(talk, TRIAGE_SCHEMA, max_tokens=400, priority="background", wait_s=300)
     talk = [*talk, {"role": "assistant", "content": json.dumps(t, ensure_ascii=False)}]

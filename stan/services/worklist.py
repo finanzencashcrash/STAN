@@ -380,7 +380,7 @@ class Batch:
         shared = self._shared()
         text = clip(text, max(4000, (self.room - 9000) * 3 - len(shared)), "gekürzt")
         again = f"\n\nBeim letzten Versuch ist es daran gescheitert: {entry['gruende'][-1]}" if entry.get("gruende") else ""
-        known = related(self.app, "owner", text, skip=[*docs, *drafts, *plan["unterlagen"], *re.findall(r"\b[A-Z]{1,3}\d+\b", item)])
+        known = self._linked(item, text, docs, drafts)
         messages = [{"role": "system", "content": shared}, {"role": "user", "content": f"Eintrag {i + 1} von {len(p['items'])}:\n<eintrag>\n{text}\n</eintrag>{again}" + (f"\n\n{known}" if known else "") + "\n\nErledige ihn jetzt."}]
         messages = self.app.control.told(messages, "liste")
         form, seen, bad = self._form(docs, drafts), "\n".join([shared, text, known]), []
@@ -572,12 +572,18 @@ class Batch:
                 self._draft(entry, {"draft": h, **new}, f"{self.p['id']}:{i}:{h}:{doc}")
         return hanging
 
+    def _linked(self, item: str, text: str, docs: list[str], drafts: list[str]) -> str:
+        """Was STAN zu den Namen in diesem Eintrag sonst noch weiß."""
+        return related(self.app, "owner", text, skip=[*docs, *drafts, *self.p["plan"]["unterlagen"], *re.findall(r"\b[A-Z]{1,3}\d+\b", item)])
+
     def _addressed(self, entry: dict, mail: dict, draft: str | None) -> dict:
         """Empfänger, Betreff und Text für einen Entwurf. Eine Adresse, die nirgends steht, wird nicht eingetragen."""
         from ..agent.tools import MAIL
         from ..util import mail_in
         out = {k: str(mail.get(v) or "").strip() for k, v in (("to", "an"), ("subject", "betreff"), ("body", "text"))}
-        proof = self._shared() + self._known(entry.get("quelle") or self._item(entry), 12_000, entry.get("doc"))[0]
+        item = self._item(entry)
+        text, docs, drafts = self._known(entry.get("quelle") or item, 12_000, entry.get("doc"))
+        proof = "\n".join([self._shared(), text, self._linked(item, text, docs, drafts)])
         if out["to"] and (not MAIL.search(out["to"]) or any(not mail_in(proof, x) for x in MAIL.findall(out["to"].lower()))):
             entry["hinweis"] = "Empfänger im Entwurf ist noch leer, eine Adresse stand nirgends"
             out["to"] = ""

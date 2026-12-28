@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 from stan.llm.client import LLMBusy, LLMClient
 
@@ -65,6 +66,16 @@ class _Response:
         return self._d
 
 
+def nothing(schema: dict):
+    """Die leerste Antwort, die zur Vorlage passt."""
+    if schema.get("enum"):
+        return schema["enum"][0]
+    kind = schema.get("type")
+    if kind == "object":
+        return {k: nothing(v) for k, v in (schema.get("properties") or {}).items() if k in (schema.get("required") or [])}
+    return {"array": [], "boolean": False, "integer": 0, "number": 0}.get(kind, "")
+
+
 class SimLLM(LLMClient):
     """Echter Client, nachgestellter Server, eigene Uhr."""
 
@@ -82,6 +93,9 @@ class SimLLM(LLMClient):
 
     def slot_action(self, slot, action, filename=None, *, wait_s=10):
         return False
+
+    def _generate(self, body, on_token, background=False):
+        return self._whole(self._post(body, background).json(), body, time.monotonic())  # auch wo der echte Client mitliest
 
     def _post(self, body, background=False):
         ahead = body["max_tokens"] <= 1
@@ -118,6 +132,14 @@ class SimLLM(LLMClient):
                 step = {}
             step = step or {"action": "answer", "text": "Alles klar.", "stand": "auskunft"}
         step = step(body["messages"]) if callable(step) else step
+        if isinstance(step, str) and "response_format" in body:
+            schema = body["response_format"]["json_schema"]["schema"]
+            empty = nothing(schema)
+            field = next((k for k in schema.get("required") or [] if schema["properties"][k].get("type") == "string"), None)
+            if field:  # ein langer Text steht in einem Datensatz
+                return json.dumps({**empty, field: step}, ensure_ascii=False)
+            self.script.insert(0, step)  # steht nicht im Drehbuch: die Endkontrolle fragt dazwischen, ob etwas zu beanstanden ist
+            return json.dumps(empty, ensure_ascii=False)
         if "response_format" not in body:
             return step if isinstance(step, str) else step.get("text", "Alles klar.")
         if step.get("action") == "answer":

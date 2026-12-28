@@ -124,7 +124,7 @@ class Flow:
         if "wissen" not in self.st:  # einmal nachgesehen, dann bleibt es: sonst wäre nach einer Unterbrechung alles anders als davor
             self.st["wissen"] = "\n\n".join(x for x in (related(app, scope, self.st["eingabe"], skip=[*documents, *(d for s in sk["steps"] for d in s.get("uses") or [])]),
                                                        app.selfcheck.lessons_block(f"{sk['title']} {sk['goal']}", 2, least=2) if owner else "") if x)
-        self.system += f"\n\n{self.st['wissen']}" if self.st["wissen"] else ""
+        self.wissen = self.st["wissen"]  # kommt hinter die Dokumente: Davor müsste das Modell Lebenslauf und Regeln bei jeder Bewerbung neu lesen
 
     def run(self, heartbeat) -> dict:
         error = None
@@ -156,7 +156,7 @@ class Flow:
         if not again:
             args = self._looked(step, self._posted(i, step, self._arguments(i, step)))
             args, _, odd = proofread(self.ctx, step["tool"], args, lambda text, bad, check: self._corrected(self.talk or [{"role": "system", "content": self.system}, {"role": "user", "content": text}], text, bad, check),
-                                     "\n".join([self.system, *self.values.values()]))
+                                     "\n".join([self.system, self.wissen, *self.values.values()]))
             self._doubts([f"nicht belegt: {x}" for x in odd])
             again = {"args": args, "call": new_id("schritt")}
         for _ in range(REPAIRS):
@@ -201,7 +201,7 @@ class Flow:
         """Das Gespräch samt diesem Schritt und ob er die Eingabe zum ersten Mal zu sehen bekommt."""
         refs = self._refs(i, step)
         text = f"Schritt {i} von {len(self.sk['steps'])}: {step['title']}\nDaten für diesen Schritt: {', '.join(map(_label, refs))}\n{step.get('instruction') or ''}" + (f"\n{more}" if more else "")
-        size = max(3000, (self.app.cfg.llm.context_tokens - self.cfg.step_tokens - 1200) * 3 - len(self.system)) - len(text)
+        size = max(3000, (self.app.cfg.llm.context_tokens - self.cfg.step_tokens - 1200) * 3 - len(self.system) - len(self.wissen)) - len(text)
         left = size - sum(len(m["content"]) for m in self.talk[1:])
         if not self.talk or sum(len(self._value(r)) for r in refs if r not in self.shown) > left:
             self.talk, self.shown = [{"role": "system", "content": self.system}], set()
@@ -217,7 +217,8 @@ class Flow:
         if first:
             text += f"\nGebraucht wird als Eingabe: {self.sk['input']}. " + ("" if step.get("fields") else "Ist die Eingabe etwas ganz anderes oder leer, gib nur „FEHLT: “ und dahinter, was fehlt, aus. ") + (
                 "Fehlen nur einzelne Angaben, mach den Schritt mit dem, was da ist.")
-        prompt = "\n\n".join(x for x in (self._blocks(new, left) if new else "", text) if x)
+        known = self.wissen if not any(self.wissen in m["content"] for m in self.talk) else ""
+        prompt = "\n\n".join(x for x in (self._blocks(new, left) if new else "", known, text) if x)
         return [*self.talk, {"role": "user", "content": prompt}], first
 
     def _said(self, messages: list[dict], answer: str, i: int = 0) -> None:
@@ -278,7 +279,8 @@ class Flow:
         ctx = self.ctx
         ctx.call, self.st["laeuft"], self.st["schritt"] = call["call"], i, call
         self.save()
-        ctx.proof = "\n".join([self.facts, self.who, self.st["eingabe"], *(self._value(r) for n, s in enumerate(self.sk["steps"], 1) for r in self._refs(n, s) if r.startswith("D")),
+        fixed = [str(v)[1:] for s in self.sk["steps"] for v in (s.get("bind") or {}).values() if str(v).startswith("=")]  # beim Speichern geprüft (tools.t_skill_save)
+        ctx.proof = "\n".join([self.facts, self.who, self.wissen, self.st["eingabe"], *fixed, *(self._value(r) for n, s in enumerate(self.sk["steps"], 1) for r in self._refs(n, s) if r.startswith("D")),
                                *(o["text"] for o in self.outputs if o["tool"] and proves(o["tool"], o["text"]))])
         out = run_tool(ctx, name, call["args"])
         self._doubts(ctx.unproven)
@@ -333,7 +335,7 @@ class Flow:
         self.st["blick"] = True
         ref = (step.get("bind") or {}).get(key, "")
         there = self.talk if self.talk and (ref in self.shown or not ref) else [
-            {"role": "system", "content": self.system}, {"role": "user", "content": f"{self._blocks(['eingabe'], 12_000)}\n\n<daten name=\"text\">\n{clip(text, 20_000, 'gekürzt')}\n</daten>"}]
+            {"role": "system", "content": self.system}, {"role": "user", "content": f"{self._blocks(['eingabe'], 12_000)}\n\n{self.wissen}\n\n<daten name=\"text\">\n{clip(text, 20_000, 'gekürzt')}\n</daten>"}]
         if bad := self.app.quality.look(there, "der Text für " + {"content": "die Datei", "body": "die Mail", "text": "die Nachricht"}[key], priority="background", wait_s=WAIT_S):
             if (new := self._corrected(there, text, bad)) != text:
                 self._replaced(step, new)
@@ -358,7 +360,7 @@ class Flow:
             return args
         new, dropped = without_remarks(tidy(printable(text)))
         rules = [r for s in self.sk["steps"] for r in s.get("uses") or [] if r.startswith("D")]
-        known = "\n".join([self.st["eingabe"], self.facts, self.who, *(self._value(r) for r in rules if re.search(r"lebenslauf|\bcv\b", self._value(r)[:200], re.I))])
+        known = "\n".join([self.st["eingabe"], self.wissen, self.facts, self.who, *(self._value(r) for r in rules if re.search(r"lebenslauf|\bcv\b", self._value(r)[:200], re.I))])
         inner = [w for r in rules for w in re.findall(r"[A-Za-zÄÖÜäöüß-]{6,}", self._value(r).split("\n")[0]) if w.lower() not in known.lower() and w.lower() not in ("bewerbung", "anschreiben", "lebenslauf")]
         if bad := faults(new, known, inner):
             messages = [{"role": "system", "content": self.system}, {"role": "user", "content": f"<daten name=\"brief\">\n{new}\n</daten>\n\nDas steht so in einem Brief, der gleich verschickt wird: "

@@ -1171,12 +1171,20 @@ def t_skill_learn(ctx, a):
                  "geht_hier_nicht": res["guide"].get("missing") or "nichts – alles mit vorhandenen Werkzeugen machbar"})
 
 
+def _invented_in_skill(ctx, a: dict) -> str:
+    """Was fest in einem Ablauf steht, geht jedes Mal so hinaus. Adressen und Nummern darin müssen also herkommen, bevor er gespeichert ist; was schon drinstand, darf bleiben."""
+    old = json.dumps(ctx.app.skills.get(str(a.get("name") or "")) or {}, ensure_ascii=False)
+    new = json.dumps(a, ensure_ascii=False)
+    given = [x for x in [*MAIL.findall(new), *NUMBER.findall(new)] if x.lower() not in old.lower()]
+    return invented(ctx, "\n".join(given))
+
+
 def t_skill_save(ctx, a):
-    return _exec(ctx, "skill.save", {"skill": a})
+    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.save", {"skill": a})
 
 
 def t_skill_edit_step(ctx, a):
-    return _exec(ctx, "skill.edit_step", a)
+    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.edit_step", a)
 
 
 def t_skill_run(ctx, a):
