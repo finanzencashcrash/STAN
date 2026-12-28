@@ -161,6 +161,8 @@ class Life:
         self.g = self.net.google
         self.g.messages.clear(), self.g.events.clear()
         self.nr, self.crashes, self.offline, self.dumb = 0, 0, 0.0, 0.0
+        self.held: list[Inbound] = []  # was der WhatsApp-Helfer noch auf seiner Platte hat (sidecar/whatsapp/lib.mjs, Relay)
+        self.again: set[str] = set()  # was er nach einem Absturz noch einmal gebracht hat
         self.log = Notes()
         logging.getLogger().addHandler(self.log)
         logging.getLogger("httpx").setLevel(logging.ERROR)
@@ -247,7 +249,15 @@ class Life:
             self.cut()
             uhr.advance(60)
             self.boot()
+            self.again |= {m.message_id[1:] for m in self.held}
+            self.hand_over()
             self.settle()
+
+    def hand_over(self) -> None:
+        """Der Helfer bringt eine Nachricht so oft, bis STAN sie angenommen hat. Kommt sie dadurch doppelt an, erkennt STAN sie an ihrer Kennung."""
+        while self.held:
+            self.app.channels.submit(self.held[0], self.phone.replier(ME))
+            self.held.pop(0)
 
     def work(self) -> None:
         self.worker.timers()
@@ -262,7 +272,8 @@ class Life:
         text = f"{kind}-{self.nr}" + (f"-{int(at.timestamp())}" if kind in ("erinner", "termin") else "")
         self.want[str(self.nr)] = {"art": kind, "gefragt": time.time(), "um": at.timestamp()}
         t0 = uhr.real_mono()
-        self.app.channels.submit(Inbound("whatsapp", ME, text, message_id=f"m{self.nr}", reply_to=ME), self.phone.replier(ME))
+        self.held.append(Inbound("whatsapp", ME, text, message_id=f"m{self.nr}", reply_to=ME))
+        self.hand_over()
         self.settle()
         self.speed.append(1000 * (uhr.real_mono() - t0))
         self.size.append(max((sum(len(m["content"]) for m in b["messages"]) for p, b in self.played.asked[-6:] if b["messages"]), default=0) // 3)
@@ -370,18 +381,20 @@ class Life:
                 self.want[nr]["art"] = "ging nicht"
         for nr, w in self.want.items():
             hits = lambda pat: [t for t, x in text if re.search(pat, x)]
+            said = hits(rf"\bR{nr}!") if "gefragt" in w else []
+            trace = f" ({'nach einem Absturz noch einmal zugestellt, ' if nr in self.again else ''}beantwortet {[f'{local(t):%d.%m. %H:%M}' for t in said]})"
             if "gefragt" in w:
-                a = hits(rf"\bR{nr}!")
-                check("Antwort", len(a) == 1, f"{w['art']}-{nr} vom {local(w['gefragt']):%d.%m. %H:%M}: {len(a)} Antworten")
+                check("Antwort", len(said) == 1, f"{w['art']}-{nr} vom {local(w['gefragt']):%d.%m. %H:%M}: {len(said)} Antworten{trace}")
             if w["art"] == "erinner" and w["um"] < end.timestamp():
                 a, on = hits(rf"^(\(von [^)]*\)\n)?Erinnerung: Denk an nr{nr}\b"), self.was_on(w["um"], end.timestamp() + 7200, 2 * S)
-                check("Erinnerung", near(a, w["um"], (on or 0) + 3 * S), f"nr{nr} für {local(w['um']):%d.%m. %H:%M}: kam {[f'{local(t):%d.%m. %H:%M}' for t in a]}")
+                ready = max([on or 0, *said[:1]])  # war das Modell so lange weg, dass er den Auftrag erst danach lesen konnte, zählt ab da
+                check("Erinnerung", near(a, w["um"], ready + 3 * S), f"nr{nr} für {local(w['um']):%d.%m. %H:%M}: kam {[f'{local(t):%d.%m. %H:%M}' for t in a]}{trace}")
             if w["art"] in ("termin", "kalender") and w["um"] < end.timestamp():
                 a, on = hits(rf"In \d+ Min\.: (Treffen|Verabredung) nr{nr}\b"), self.was_on(max(w["um"] - 3600, w.get("gefragt", 0)), w["um"], 2 * S)
                 known = w["um"] - 24 * 3600 - 2 * S  # ohne Netz weiß STAN von einem Termin nur, wenn er vorher schon im Kalender stand
                 net = not any(x < w["um"] and y > w["um"] - 3600 for x, y in self.dark) or w.get("seit", time.time()) < known
                 if on and net:
-                    check("Terminhinweis", len(a) == 1 and w["um"] - 3700 <= a[0] <= w["um"], f"nr{nr} um {local(w['um']):%d.%m. %H:%M}: kam {[f'{local(t):%d.%m. %H:%M}' for t in a]}")
+                    check("Terminhinweis", len(a) == 1 and w["um"] - 3700 <= a[0] <= w["um"], f"nr{nr} um {local(w['um']):%d.%m. %H:%M}: kam {[f'{local(t):%d.%m. %H:%M}' for t in a]}{trace}")
                 else:
                     check("Terminhinweis", len(a) <= 1, f"nr{nr}: {len(a)}-mal")
             if w["art"] == "gelöscht":
@@ -422,7 +435,7 @@ class Life:
         known = re.compile(r"\bR\d+!|Erinnerung: |In \d+ Min\.|Neue Mail|Briefing|Woche|Prüf|Tageszahl|Sprachmodell startet|Sprachmodell antwortet nicht|Google ist seit \d+ Stunden nicht erreichbar|Datei ")
         strange = [x[:200] for _, x in text if not known.search(x)]
         check("Sonstiges", not strange, f"{len(strange)} unerwartete Meldungen, etwa {strange[:3]}")
-        return {"tage": args.tage, "erwartet": sum(n.values()), "ausfälle": len(bad), "arten": dict(n), "gründe": bad, "wochen": self.weeks, "neustarts": len(self.on) - 1, "abstürze": self.crashes, "protokoll": self.log.seen.most_common(12), "gezählt": self.counts}
+        return {"tage": args.tage, "erwartet": sum(n.values()), "ausfälle": len(bad), "arten": dict(n), "gründe": bad, "wochen": self.weeks, "nachgeliefert": len(self.again), "neustarts": len(self.on) - 1, "abstürze": self.crashes, "protokoll": self.log.seen.most_common(12), "gezählt": self.counts}
 
     dark: list = []  # Internet aus
     mute: list = []  # Modell aus
