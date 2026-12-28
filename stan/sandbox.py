@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from datetime import datetime, timedelta
 from email import message_from_bytes, policy
 from email.message import EmailMessage
@@ -67,6 +68,10 @@ class FakeGoogle:
 
     def _match(self, m, q: str) -> bool:
         if "in:sent" in q and "SENT" not in m["labelIds"]:
+            return False
+        if "is:unread" in q and "UNREAD" not in m["labelIds"]:
+            return False
+        if (age := re.search(r"\bnewer_than:(\d+)d", q)) and time.time() - int(m["internalDate"]) / 1000 > int(age[1]) * 86400:
             return False
         words = [re.sub(r"^(from|subject|to):", "", w).strip('"()') for w in q.lower().split()
                  if not re.match(r"^-?(in|is|has|newer_than|older_than|after|before|category|label):", w) and w not in ("or", "and")]

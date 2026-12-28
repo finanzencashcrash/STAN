@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from statistics import median
 
 from ..llm.client import LLMBadOutput
+from ..ops.work import duty
 from ..util import BERLIN, iso
 
 log = logging.getLogger("stan.contracts")
@@ -248,11 +249,12 @@ class Contracts:
             stage = next((s for s in sorted(STAGES) if left <= s), None)
             if stage is None or c["erinnert"] == f"{d}:{stage}":
                 continue
-            self.change(c, erinnert=f"{d}:{stage}")
             goes_on = f" Sonst verlängert er sich um {c['verlaengert_monate']} Monate." if c["verlaengert_monate"] else ""
             price = f" ({self.price(c)})" if c["cent"] else ""
-            self.app.channels.notify_owner(f"{c['name']}{price}: Kündigen geht nur noch bis {d:%d.%m.%Y}, das sind {left} Tage.{goes_on} Behalten, oder soll ich eine Kündigung entwerfen?",
-                                           push="STAN: Kündigungsfrist", push_kind="reminders")
+            with duty(self.app):
+                self.change(c, erinnert=f"{d}:{stage}")
+                self.app.channels.notify_owner(f"{c['name']}{price}: Kündigen geht nur noch bis {d:%d.%m.%Y}, das sind {left} Tage.{goes_on} Behalten, oder soll ich eine Kündigung entwerfen?",
+                                               push="STAN: Kündigungsfrist", push_kind="reminders")
             sent += 1
         return sent
 

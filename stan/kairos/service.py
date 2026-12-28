@@ -13,7 +13,8 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from ..util import BERLIN
+from ..ops.work import duty, first_time
+from ..util import BERLIN, sha256_bytes
 from . import digest as D
 from .store import KairosStore
 
@@ -127,30 +128,51 @@ class KairosService:
         return D.week_section(*s)
 
     def reminders(self) -> str | None:
-        """Neue Erinnerungen von heute (je Eintrag nur einmal): Nachfassen fällig, Kündigungsfristen, Geburtstage."""
+        """Neue Erinnerungen von heute (je Eintrag nur einmal)."""
+        text, keys = self._news()
+        self.store.mark(keys)
+        return text
+
+    def remind(self) -> None:
+        """Dasselbe als Meldung. Die Vermerke liegen in Kairos' eigener Datenbank, deshalb merkt sich STAN selbst, was er schon gesagt hat: Endet der Prozess dazwischen, kommt nichts doppelt."""
+        text, keys = self._news()
+        if text:
+            with duty(self.app):
+                if first_time(self.app, f"kairos:{sha256_bytes(' '.join(sorted(keys)).encode())[:24]}"):
+                    self.app.channels.notify_owner(text, push="STAN: Kairos", push_kind="reminders", remember=False)
+        self.store.mark(keys)
+
+    def _news(self) -> tuple[str | None, list[str]]:
+        """Nachfassen fällig, Kündigungsfristen, Geburtstage: der Text und die Kennungen der Einträge darin."""
         if not self.enabled or not self.cfg.reminders:
-            return None
+            return None, []
         s = self._snap()
         if not s:
-            return None
+            return None, []
         snap, rec = s
         today = datetime.now(BERLIN).date().isoformat()
-        out = []
+        out, keys = [], []
+
+        def fresh(key: str) -> bool:
+            if self.store.marked(key) or key in keys:
+                return False
+            keys.append(key)
+            return True
         for t in snap.get("tasks") or []:
             if t.get("kind") in ("waiting", "callback") and t.get("remindOn") and t["remindOn"] <= today:
-                if self.store.mark_once(f"{today}:nachfassen:{t.get('id')}"):
+                if fresh(f"{today}:nachfassen:{t.get('id')}"):
                     out.append(f"• Nachfassen: {t.get('title', '')}" + (f" (wartet auf {t['waitingOn']})" if t.get("waitingOn") else ""))
         for c in (snap.get("today") or {}).get("contracts") or []:
             dd = c.get("daysToDeadline")
-            if dd in (30, 14, 7, 3, 1, 0) and self.store.mark_once(f"{today}:vertrag:{c.get('id')}:{dd}"):
+            if dd in (30, 14, 7, 3, 1, 0) and fresh(f"{today}:vertrag:{c.get('id')}:{dd}"):
                 out.append(f"• Kündigungsfrist {c.get('title', '')}: " + ("heute" if dd == 0 else f"in {dd} Tagen"))
         for p in (snap.get("today") or {}).get("people") or []:
-            if p.get("inDays") in (0, 1) and self.store.mark_once(f"{today}:person:{p.get('id')}:{p.get('kind')}"):
+            if p.get("inDays") in (0, 1) and fresh(f"{today}:person:{p.get('id')}:{p.get('kind')}"):
                 out.append(f"• {'Geburtstag' if p.get('kind') == 'birthday' else 'Jubiläum'} {p.get('name', '')} "
                            f"{'heute' if p.get('inDays') == 0 else 'morgen'}")
         if not out:
-            return None
-        return "Kairos-Erinnerungen\n" + "\n".join(out) + f"\n{D.stand(rec)}"
+            return None, []
+        return "Kairos-Erinnerungen\n" + "\n".join(out) + f"\n{D.stand(rec)}", keys
 
 
 def new_token() -> str:

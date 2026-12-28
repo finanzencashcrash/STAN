@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -89,10 +88,10 @@ class KairosStore:
             return self.conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NULL").fetchone()[0]
 
     # ---------------- Erinnerungen nur einmal ----------------
-    def mark_once(self, key: str) -> bool:
-        with self.lock:
-            try:
-                self.conn.execute("INSERT INTO notified(key, at) VALUES (?, ?)", (key, iso()))
-                return True
-            except sqlite3.IntegrityError:
-                return False
+    def marked(self, key: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM notified WHERE key=?", (key,)).fetchone() is not None
+
+    def mark(self, keys: list[str]) -> None:
+        if keys:
+            with self.conn:
+                self.conn.executemany("INSERT OR IGNORE INTO notified(key, at) VALUES (?, ?)", [(k, iso()) for k in keys])

@@ -136,6 +136,11 @@ class GoogleError(Exception):
     def gone(self) -> bool:
         return self.status in (404, 410)
 
+    @property
+    def away(self) -> bool:
+        """Gerade nicht erreichbar (kein Netz oder Störung bei Google), nicht abgelehnt."""
+        return self.status >= 500 or isinstance(self.__cause__, httpx.TransportError)
+
 
 class GoogleUncertain(GoogleError):
     """Geschrieben, aber keine Antwort: Es kann angekommen sein."""

@@ -16,7 +16,7 @@ from datetime import datetime
 from ..llm.client import LLMBusy, LLMError
 from ..ops.approvals import UNATTENDED
 from ..ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL, LeaseLost
-from ..ops.work import WORK, Later, Work
+from ..ops.work import WORK, Later, Work, duty
 from ..util import BERLIN, clip, first_of, iso
 from .tasks import HANDLERS, Run
 
@@ -72,8 +72,9 @@ class Worker:
 
     def resume(self) -> None:
         """Was beim letzten Mal mittendrin war, geht sofort weiter."""
-        for task in self.app.ledger.release_all():
-            self.app.selfcheck.crashed(task)
+        with duty(self.app):
+            for task in self.app.ledger.release_all():
+                self.app.selfcheck.crashed(task)
 
     def stop(self) -> None:
         self.app.ledger.ended_well()
@@ -101,6 +102,7 @@ class Worker:
         """Alles mit Uhrzeit: Zeitplan, Erinnerungen, Eingangsordner, Mail- und Kalenderabruf."""
         from . import own
         app = self.app
+        app.journal.follow()  # was gesagt werden soll, aber noch nicht hinausging
         app.channels.flush()  # was vorhin nicht zugestellt werden konnte
         self.schedule()
         if app.stop.active():
@@ -218,14 +220,18 @@ class Worker:
         final = task.attempts >= task.max_attempts
         if final and app.selfcheck.rescue(task, lease, error):
             return
-        app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
-        if final and task.kind == "course":
-            app.courses.gave_up(task.payload)
-        if final and task.kind in ORDERED and task.scope == "owner":
+        with duty(app):  # liegen lassen und es sagen gehört zusammen
+            app.ledger.finish(lease, "blocked" if final else "retry_wait", error=error, retry_after_s=wait_s * task.attempts)
+            if final:
+                self._over(task, lease, error)
+
+    def _over(self, task, lease, error: str) -> None:
+        if task.kind == "course":
+            self.app.courses.gave_up(task.payload)
+        if task.kind in ORDERED and task.scope == "owner":
             self._gave_up(task, error)
-        elif final and task.scope != "owner":
-            from .tasks import Run
-            Run(app, task, lease).tell("Das hat leider nicht geklappt. Schick es mir bitte noch einmal, am besten den Text der Anzeige statt des Links." if task.kind == "skill_run" else "Das hat leider nicht geklappt. Versuch es bitte später noch einmal.")
+        elif task.scope != "owner":
+            Run(self.app, task, lease).tell("Das hat leider nicht geklappt. Schick es mir bitte noch einmal, am besten den Text der Anzeige statt des Links." if task.kind == "skill_run" else "Das hat leider nicht geklappt. Versuch es bitte später noch einmal.")
 
     def _moved_on(self, task, lease) -> bool:
         """Kam die Aufgabe seit dem letzten Fehler weiter? Sonst legten ein paar kurze Ausfälle, über Stunden verteilt, einen langen Auftrag still."""
@@ -243,13 +249,13 @@ class Worker:
         key = f"hängt:{task.task_id}"
         if not tried and app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):  # schon gesagt: Weitere Versuche laufen still, bis es klappt
             return
-        with app.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
         again = (f"Ich habe es {tried}-mal auf anderem Weg versucht und komme allein nicht weiter. Im Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst." if tried
                  else "Ich versuche es in einer Stunde von selbst noch einmal, der Stand ist gespeichert." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll.")
         notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
-        app.channels.notify_owner(f"{ORDERED[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}",
-                                  files=[app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None)
+        files = [app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None
+        with duty(app):
+            app.db.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+            app.channels.notify_owner(f"{ORDERED[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}", files=files)
 
     def keep_warm(self) -> None:
         from ..llm.warm import refresh
@@ -318,11 +324,11 @@ class Worker:
                 self._heal(key, minutes)
             tell = not told and minutes >= (0 if key == "google" else self.OUTAGE_MIN)
             if not row or tell:
-                with app.db.tx() as c:
-                    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"ausfall:{key}", since + ("|gemeldet" if tell else "")))
-            if tell:
-                log.warning("Ausfall: %s", down[key])
-                app.channels.notify_owner(down[key], push={"modell": "STAN: Sprachmodell aus", "whatsapp": "STAN: WhatsApp getrennt", "google": "STAN: Google-Anmeldung abgelaufen"}[key])
+                with duty(app):
+                    app.db.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"ausfall:{key}", since + ("|gemeldet" if tell else "")))
+                    if tell:
+                        log.warning("Ausfall: %s", down[key])
+                        app.channels.notify_owner(down[key], push={"modell": "STAN: Sprachmodell aus", "whatsapp": "STAN: WhatsApp getrennt", "google": "STAN: Google-Anmeldung abgelaufen"}[key])
 
     # ---------------- Connectoren (je eigener Takt, Fehler bleiben lokal) ----------------
     def connectors(self) -> None:
@@ -342,18 +348,16 @@ class Worker:
                     app.selfcheck.connector(key, None)
                 except Exception as exc:
                     log.warning("%s fehlgeschlagen: %s", key, exc)
-                    app.selfcheck.connector(key, exc)
+                    app.selfcheck.connector(key, exc, minutes)
         lc = app.cfg.learning
         now = datetime.now(BERLIN)
         if lc.enabled and lc.daily_reminder and now.hour >= lc.reminder_hour:
             key = f"learn_reminder:{now.date().isoformat()}"
             if not app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):
-                with app.db.tx() as c:
-                    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
-                n = app.learning.stats("owner")["fällig_gesamt"]
-                if n:
-                    app.channels.notify_owner(f"{n} Lernkarten fällig. Ein „lernen“ genügt.",
-                                              push="STAN: Lernkarten fällig", push_kind="reminders")
+                with duty(app):
+                    app.db.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+                    if n := app.learning.stats("owner")["fällig_gesamt"]:
+                        app.channels.notify_owner(f"{n} Lernkarten fällig. Ein „lernen“ genügt.", push="STAN: Lernkarten fällig", push_kind="reminders")
 
     # ---------------- Zeitplan ----------------
     def schedule(self) -> None:
@@ -367,9 +371,7 @@ class Worker:
         kc = app.cfg.kairos
         if kc.enabled and kc.reminders and now.hour >= kc.remind_hour:
             try:
-                msg = app.kairos.reminders()
-                if msg:
-                    app.channels.notify_owner(msg, push="STAN: Kairos", push_kind="reminders", remember=False)
+                app.kairos.remind()
             except Exception as exc:
                 log.warning("Kairos-Erinnerungen: %s", exc)
         try:
@@ -382,14 +384,14 @@ class Worker:
         if app.cfg.agent.think_ahead and app.cfg.agent.think_ahead_hour <= now.hour < 21:
             app.ledger.add("ahead", {}, priority=7, dedupe_key=f"ahead:{now.date().isoformat()}")
         if now.hour >= 10 and not app.db.one("SELECT 1 FROM meta WHERE key=?", (key := f"fristen:{now.date().isoformat()}",)):
-            with app.db.tx() as c:
-                c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")
-                c.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, iso()))
             for name, fn in (("Bewerbungen", app.applications.remind), ("Verträge", app.contracts.remind)):
                 try:
                     fn()
                 except Exception as exc:
                     log.warning("%s: %s", name, exc)
+            with app.db.tx() as c:  # erst danach: Endet der Prozess dazwischen, sieht er noch einmal nach
+                c.execute("DELETE FROM meta WHERE key LIKE 'fristen:%'")
+                c.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, iso()))
         if app.cfg.checks.enabled:
             try:
                 app.checks.enqueue_due()
@@ -434,10 +436,10 @@ class Worker:
             except Exception as exc:
                 log.warning("Inbox %s fehlgeschlagen: %s", p.name, exc)
                 problem = str(exc)
-            if problem:
-                app.channels.notify_owner(f"„{p.name}“ aus dem Eingangsordner konnte ich nicht einlesen: {problem[:300]}", push_kind="reminders")
-            with app.db.tx() as c:
-                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (done_key, iso()))
+            with duty(app):
+                app.db.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (done_key, iso()))
+                if problem:
+                    app.channels.notify_owner(f"„{p.name}“ aus dem Eingangsordner konnte ich nicht einlesen: {problem[:300]}", push_kind="reminders")
             self._inbox_state[key] = (*sig, 1)
         for k in list(self._inbox_state):
             if k not in seen_now:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import calendar
 from datetime import datetime, timedelta
 
+from ..ops.work import duty
 from ..util import BERLIN, iso, utcnow
 
 SCHEMA = [
@@ -137,21 +138,18 @@ class Reminders:
                 else:
                     c.execute("UPDATE reminders SET status='done', sent_count=sent_count+1 WHERE id=?", (r["id"],))
                 out.append({"id": f"R{r['id']}", "scope": r["scope"], "text": r["text"],
-                            "late_min": (now_ts - r["due_ts"]) // 60})
+                            "late_min": (now_ts - r["due_ts"]) // 60, "due_ts": r["due_ts"]})
         return out
 
     def deliver(self) -> int:
-        n = 0
-        for r in self.due():
-            late = f" (verspätet um {r['late_min']} Min.)" if r["late_min"] >= 10 else ""
-            if r["scope"] != "owner":  # hat sich diese Person selbst gestellt
-                self.app.people.deliver(r["scope"], None, f"Erinnerung: {r['text']}{late}")
-                n += 1
-                continue
-            self.app.channels.notify_owner(f"Erinnerung: {r['text']}{late}", push="STAN: Erinnerung",
-                                           push_kind="reminders")
-            n += 1
-        return n
+        with duty(self.app):
+            for r in (rows := self.due()):
+                late = "" if r["late_min"] < 10 else f" (verspätet um {r['late_min']} Min.)" if r["late_min"] < 90 else f" (war für {fmt_due(r['due_ts'])})"
+                if r["scope"] != "owner":  # hat sich diese Person selbst gestellt
+                    self.app.people.deliver(r["scope"], None, f"Erinnerung: {r['text']}{late}")
+                else:
+                    self.app.channels.notify_owner(f"Erinnerung: {r['text']}{late}", push="STAN: Erinnerung", push_kind="reminders")
+        return len(rows)
 
 
 def parse_when(a: dict) -> datetime:

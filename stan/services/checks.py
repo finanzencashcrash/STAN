@@ -240,22 +240,21 @@ class Checks:
             if c["schedule"]["kind"] == "once":
                 self._once(c)
                 continue
-            self.app.ledger.add("check_run", {"check_id": c["id"]}, priority=5,
-                                dedupe_key=f"check:{c['id']}:{c['next_ts']}")
             with self.app.db.tx() as t:  # verpasste Läufe (PC aus) werden zu einem zusammengefasst
+                self.app.ledger.add("check_run", {"check_id": c["id"]}, priority=5, dedupe_key=f"check:{c['id']}:{c['next_ts']}")
                 t.execute("UPDATE checks SET next_ts=? WHERE id=?", (int(next_run(c["schedule"], now).timestamp()), c["id"]))
         return n
 
     def _once(self, c: dict) -> None:
         """Für einen festen Zeitpunkt bestellt: ein ganz normaler Auftrag, der jetzt anfängt. War der PC da gerade aus, fängt er beim nächsten Start an."""
         from .job import start
-        with self.app.db.tx() as t:  # erst abhaken, sonst liefe er nach einem Absturz ein zweites Mal
+        with self.app.db.tx() as t:  # abhaken und anfangen in einem Zug, sonst ginge er bei einem Absturz verloren oder liefe zweimal
             t.execute("UPDATE checks SET status='done' WHERE id=?", (c["id"],))
-        if c["skill"]:
-            self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True}, priority=4)
-        else:
-            start(self.app, c["instruction"], c["conv_id"] and self.app.sessions.get(c["conv_id"]), later=True,
-                  notes=f"Am {c['created_at'][8:10]}.{c['created_at'][5:7]}. für jetzt bestellt ({describe(c['schedule'])}).")
+            if c["skill"]:
+                self.app.ledger.add("check_run", {"check_id": c["id"], "manual": True}, priority=4)
+            else:
+                start(self.app, c["instruction"], c["conv_id"] and self.app.sessions.get(c["conv_id"]), later=True,
+                      notes=f"Am {c['created_at'][8:10]}.{c['created_at'][5:7]}. für jetzt bestellt ({describe(c['schedule'])}).")
 
     def run_now(self, cid: int) -> None:
         if not self.get(cid):

@@ -15,6 +15,7 @@ import re
 import time
 from datetime import date, datetime
 
+from ..ops.work import duty
 from ..util import BERLIN, clip, iso
 from . import syllabus
 
@@ -387,17 +388,17 @@ class Courses:
             if q and (not q.get("takt") or time.time() < q["bis"]):
                 return False
             quiz = r["art"] == "fragen" and not asked
-            text = self._questions(conv, r["fragen"]) if quiz and not self._new_first() else ""
-            text = text or self.next_lesson("owner", int(asked["value"]) if asked else None) or (self._questions(conv, r["fragen"]) if quiz else "")
-            if not text:
-                return False
-            self._meta("lernen:zuletzt", str(now.timestamp()))
-            if asked:
-                with self.db.tx() as c:
-                    c.execute("DELETE FROM meta WHERE key='lernen:sofort'")
+            with duty(app):
+                text = self._questions(conv, r["fragen"]) if quiz and not self._new_first() else ""
+                text = text or self.next_lesson("owner", int(asked["value"]) if asked else None) or (self._questions(conv, r["fragen"]) if quiz else "")
+                if not text:
+                    return False
+                self._meta("lernen:zuletzt", str(now.timestamp()))
+                if asked:
+                    self.db.conn.execute("DELETE FROM meta WHERE key='lernen:sofort'")
+                return self._send(text)
         finally:
             turn.release()
-        return self._send(text)
 
     def _new_first(self) -> bool:
         """Fragen und Neues wechseln sich ab, solange heute noch Einheiten offen sind, damit es bis zur Prüfung reicht."""

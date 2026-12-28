@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from ..util import new_id, sha256_bytes
+from ..util import iso, new_id, sha256_bytes
 
 log = logging.getLogger("stan.work")
 SCHEMA = """
@@ -31,6 +31,8 @@ CREATE INDEX IF NOT EXISTS executions_task ON executions(task_id);
 """
 CLOCK = re.compile(r"(\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d\d-\d\d)([ T,]+)\d{1,2}:\d\d(:\d\d)?")  # die Uhr läuft weiter, die Frage ist trotzdem dieselbe
 WORK: ContextVar["Work | None"] = ContextVar("stan_arbeit", default=None)
+PATIENT: ContextVar[bool] = ContextVar("stan_geduld", default=False)  # ein Gespräch, das bei einem Ausfall wartet und dann von selbst noch einmal anfängt
+DUTY: ContextVar[str] = ContextVar("stan_pflicht", default="")
 
 
 class Later(BaseException):
@@ -82,6 +84,27 @@ def step(app, name: str, do) -> Any:
             return had["wert"]
         work.answer(key, {"wert": (value := do())})
     return value
+
+
+@contextmanager
+def duty(app):
+    """Was STAN nach der Uhr tut: Der Vermerk „ist gesagt“ und die Meldung selbst gelten zusammen oder gar nicht. Hinaus geht sie danach, auch wenn genau dazwischen der Strom ausfällt, und
+    genau einmal. Darin nur Datenbankarbeit, nichts Langes: Solange wartet jeder andere, der schreiben will."""
+    if WORK.get() or DUTY.get():  # gehört schon zu etwas Größerem
+        yield
+        return
+    token = DUTY.set(key := new_id("uhr"))
+    try:
+        with app.db.tx():
+            yield
+    finally:
+        DUTY.reset(token)
+    app.journal.follow(key)
+
+
+def first_time(app, key: str) -> bool:
+    """Vermerk innerhalb einer Pflicht. Falsch, wenn er schon da steht: Dann ist das längst gesagt, nur der Vermerk an anderer Stelle (Datei, eigene Datenbank) fehlte noch."""
+    return app.db.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, iso())).rowcount > 0
 
 
 class Work:
@@ -183,7 +206,9 @@ class Work:
 DISK = re.compile(r"disk is full|disk I/O error|unable to open database|database is locked|No space left|quota", re.I)
 
 
-def disk(exc: Exception) -> None:
-    """Platte voll oder nicht ansprechbar: Das ist nie die Schuld dessen, was gerade geschrieben wird."""
-    if DISK.search(str(exc)):
+def disk(exc: BaseException, sure: bool = False) -> None:
+    """Platte voll oder nicht ansprechbar: Das ist nie die Schuld dessen, was gerade geschrieben wird, und gehört nicht als „hat nicht geklappt“ in eine Antwort."""
+    if sure or DISK.search(str(exc)):
         gone(exc, 120)
+        if PATIENT.get() and not WORK.get():
+            raise Later(f"{type(exc).__name__}: {exc}", 20) from exc

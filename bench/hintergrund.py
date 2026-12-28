@@ -24,7 +24,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import absturz as A  # noqa: E402  verdrahtet Datenbank, Dateien und Google mit A.B und lädt die gewünschte Fassung
+import strom  # noqa: E402
+import absturz as A  # noqa: E402  verdrahtet Datenbank, Dateien und Google mit strom.B und lädt die gewünschte Fassung
 
 A.ap.add_argument("--stoerung", default="")
 args = A.ap.parse_args()
@@ -46,7 +47,7 @@ time.time = lambda: _clock() + _off[0]
 time.sleep = lambda s: _off.__setitem__(0, _off[0] + s)  # Warten kostet hier keine Zeit
 
 
-class Place(A.Bomb):
+class Place(strom.Bomb):
     """Wie im Absturz-Prüfstand, nur mit Störungen, die der Prozess überlebt."""
     fault, until, kind = "", 0.0, 0
 
@@ -72,7 +73,7 @@ class Place(A.Bomb):
         return self.at > 0 and (self.n == self.at or self.fault == "modell_muell" and self.n == self.at + 1 and self.kind % 2 == 1)  # Müll kommt auch mal zweimal
 
 
-B = A.B = Place()
+B = A.B = strom.B = Place()
 A.logging.disable(A.logging.CRITICAL)
 threading.excepthook = lambda a: None
 

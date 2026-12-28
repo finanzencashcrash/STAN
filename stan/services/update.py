@@ -14,6 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from ..ops.work import duty
 from ..util import clip
 from .about import repo
 
@@ -113,16 +114,20 @@ def finish(app) -> bool:
     m = re.search(r"^ENDE:(\d+)\s*$", text, re.M)
     if not m and time.time() - s["ts"] < GIVE_UP_S:
         return False
-    _save(app, KEY, None)
     if m and m[1] == "0":
-        _save(app, "update:kaputt", None)
         going = [t for t in app.ledger.unfinished(None).values() if t.kind in ("job", "work_list", "research", "skill_run") and t.status in ("ready", "running", "retry_wait")]
         out = f"Update fertig, ich laufe jetzt mit Stand {stand()}. Neu ist:\n" + "\n".join(f"• {x}" for x in s["neu"]) + (f"\n… und {s['mehr']} weitere" if s.get("mehr") else "")
         out += f"\n{len(going)} Auftr{'äge gehen' if len(going) != 1 else 'ag geht'} dort weiter, wo ich war." if going else ""
-        app.channels.notify_owner(out, push="STAN: Update fertig")
+        with duty(app):
+            _save(app, KEY, None)
+            _save(app, "update:kaputt", None)
+            app.channels.notify_owner(out, push="STAN: Update fertig")
         return True
-    _save(app, "update:kaputt", s["von"])
     tail = "\n".join(x for x in text.splitlines() if x.strip() and not x.startswith("ENDE:"))[-600:]
-    app.channels.notify_owner("Das Update hat nicht geklappt, ich laufe mit der alten Fassung weiter." + (f" Die letzten Meldungen:\n{tail}" if tail else "") + "\nIm Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst.",
-                              push="STAN: Update fehlgeschlagen", files=[app.selfcheck.report("Update fehlgeschlagen")])
+    files = [app.selfcheck.report("Update fehlgeschlagen")]
+    with duty(app):
+        _save(app, KEY, None)
+        _save(app, "update:kaputt", s["von"])
+        app.channels.notify_owner("Das Update hat nicht geklappt, ich laufe mit der alten Fassung weiter." + (f" Die letzten Meldungen:\n{tail}" if tail else "") + "\nIm Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst.",
+                                  push="STAN: Update fehlgeschlagen", files=files)
     return True

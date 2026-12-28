@@ -11,7 +11,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta
 
-from ..ops.work import step
+from ..ops.work import duty, step
 from ..util import BERLIN, clip, iso
 
 log = logging.getLogger("stan.applications")
@@ -127,11 +127,14 @@ class Applications:
 
     def poll_sent(self) -> int:
         """Selbst gesendete Mails, auch direkt aus Gmail geschickte."""
+        from .mailwatch import reach, reached
         n = 0
-        for i in self.app.google.mail_ids("in:sent newer_than:3d", 50):
+        query, days = reach(self.app, "gesendet", "in:sent newer_than:3d")
+        for i in self.app.google.mail_ids(query, 50 * days):
             if not self.db.one("SELECT 1 FROM tasks WHERE dedupe_key=?", (f"gesendet:{i}",)):
                 self.app.ledger.add("application_mail", {"mail": self.app.google.mail_infos([i])[0]["handle"], "sent": True}, priority=6, dedupe_key=f"gesendet:{i}")
                 n += 1
+        reached(self.app, "gesendet")
         return n
 
     # ---------------- Nachfragen ----------------
@@ -143,11 +146,11 @@ class Applications:
         rows = self.quiet()
         if not rows:
             return False
-        with self.db.tx() as c:
-            c.executemany("UPDATE applications SET nachgefragt=? WHERE id=?", [(_today(), a["id"]) for a in rows])
         days = [(date.fromisoformat(_today()) - date.fromisoformat(a["seit"])).days for a in rows]
         text = "Seit mindestens zwei Wochen keine Antwort auf:\n" + "\n".join(f"• {self.name(a)} ({a['nr']}, still seit {n} Tagen)" for a, n in zip(rows, days))
-        self.app.channels.notify_owner(text + f"\nSoll ich {'eine freundliche Nachfrage' if len(rows) == 1 else 'freundliche Nachfragen'} als Entwurf schreiben?", push="STAN: Bewerbungen", push_kind="reminders")
+        with duty(self.app):
+            self.db.conn.executemany("UPDATE applications SET nachgefragt=? WHERE id=?", [(_today(), a["id"]) for a in rows])
+            self.app.channels.notify_owner(text + f"\nSoll ich {'eine freundliche Nachfrage' if len(rows) == 1 else 'freundliche Nachfragen'} als Entwurf schreiben?", push="STAN: Bewerbungen", push_kind="reminders")
         return True
 
     @staticmethod

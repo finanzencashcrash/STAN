@@ -74,10 +74,10 @@ def changing(path: Path | str) -> None:
 
 
 def disk_full(exc: BaseException) -> None:
-    """Nach einem misslungenen Schreiben: Liegt es an der Platte, wartet eine Hintergrundarbeit, bis sie wieder geht (ops/work.py)."""
+    """Nach einem misslungenen Schreiben: Liegt es an der Platte, warten Hintergrundarbeit und Gespräch, bis sie wieder geht (ops/work.py)."""
     if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS):
-        from .ops.work import gone
-        gone(exc, 120)
+        from .ops.work import disk
+        disk(exc, sure=True)
 
 
 def payload_hash(obj: Any) -> str:

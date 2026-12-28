@@ -121,15 +121,13 @@ def proven(ending) -> None:
     (prefix / "gut" / "versuche").write_text("0")
 
 
-def report() -> str:
-    """Einmal nach einer Rettung: was los war."""
+def report(tell) -> None:
+    """Einmal nach einer Rettung: sagen, was los war. Der Zettel verschwindet erst danach."""
     where = _installed()
     note = where[0] / "gut" / "meldung.txt" if where else None
-    if not note or not note.exists():
-        return ""
-    why = note.read_text(encoding="utf-8")
-    note.unlink()
-    return why
+    if note and note.exists():
+        tell(note.read_text(encoding="utf-8"), f"{note.stat().st_mtime:.0f}")
+        note.unlink()
 
 
 class Guarded:

@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, ORDERED, OWN, below
+from ..ops.work import duty
 from ..util import BERLIN, clip, parse_iso
 
 log = logging.getLogger("stan.own")
@@ -90,8 +91,9 @@ def tick(app) -> None:
     """Aus dem Uhr-Faden: angestoßene Neustarts und Messungen zu Ende bringen."""
     if s := _get(app, RESTART):
         if s["pid"] != os.getpid():
-            _put(app, RESTART, None)
-            app.channels.notify_owner("Neu gestartet, ich bin wieder da.", push="STAN: Neustart fertig")
+            with duty(app):
+                _put(app, RESTART, None)
+                app.channels.notify_owner("Neu gestartet, ich bin wieder da.", push="STAN: Neustart fertig")
         elif app.channels.quiet() and time.time() - s["ts"] > 3 or time.time() - s["ts"] > 600:
             log.warning("Neustart auf Wunsch")
             os.kill(os.getpid(), signal.SIGTERM)  # systemd startet neu
@@ -99,9 +101,10 @@ def tick(app) -> None:
         text = _log(app).read_text(encoding="utf-8", errors="replace") if _log(app).exists() else ""
         m = re.search(r"^ENDE:(\d+)\s*$", text, re.M)
         if m or time.time() - s["ts"] > GIVE_UP_S:
-            _put(app, TEMPO, None)
             end = "\n".join([x for x in text.splitlines() if x.strip() and not x.startswith("ENDE:")][-3:])
-            app.channels.notify_owner(f"{'Tempo gemessen.' if m and m[1] == '0' else 'Die Messung hat nicht geklappt, geändert ist nichts.'}\n{end}".strip(), push="STAN: Messung fertig")
+            with duty(app):
+                _put(app, TEMPO, None)
+                app.channels.notify_owner(f"{'Tempo gemessen.' if m and m[1] == '0' else 'Die Messung hat nicht geklappt, geändert ist nichts.'}\n{end}".strip(), push="STAN: Messung fertig")
 
 
 # ---------------- Tempo ----------------

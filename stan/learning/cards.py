@@ -17,7 +17,7 @@ import time
 from datetime import date, timedelta
 
 from .. import PIPELINE_VERSION
-from ..ops.work import step
+from ..ops.work import DUTY, step
 from ..util import BERLIN, iso, utcnow
 from .course import SCHEMA as COURSES
 
@@ -265,7 +265,10 @@ class Learning:
     def begin(self, conv, ids: list[str], **more) -> str:
         """Eine Abfrage über diese Karten beginnen. more: takt (kam von selbst, bis = gilt bis), exam (Probeklausur eines Kurses)."""
         state = {"quiz": {"cards": ids, "i": 0, "richtig": 0, "teilweise": 0, "falsch": 0, "await_grade": False, "last": None, **more}}
-        self.app.sessions.set_state(conv.conv_id, state)
+        if at := DUTY.get():  # kam von selbst: Die Abfrage beginnt mit der Meldung, die sie stellt
+            self.app.journal.report(at, "abfrage", {"conv_id": conv.conv_id, "state": state})
+        else:
+            self.app.sessions.set_state(conv.conv_id, state)
         conv.state = state
         return self._ask(self.get(ids[0]), 1, len(ids))
 

@@ -8,7 +8,7 @@ nicht lesbare Dokumente, blockierte Tasks. Schreibt briefings/<datum>.md nur, we
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from ..documents.pipeline import UNREADABLE
 from ..ops.ledger import PAUSED
@@ -111,15 +111,29 @@ def _news_today(app, task_id: str, today: str) -> bool:
     return not row or row["value"] == today
 
 
+def _on(e: dict, day) -> bool:
+    start, end = (datetime.fromisoformat(e[k] or e["start"]).astimezone(BERLIN) for k in ("start", "end"))
+    return start.date() <= day <= max(start, end - timedelta(seconds=1)).date()
+
+
+def _event(e: dict, day) -> str:
+    """Eine Zeile, wie man sie sich selbst aufschreiben würde: 09:00–10:00 Zahnarzt, Kiel."""
+    start, end = (datetime.fromisoformat(e[k] or e["start"]).astimezone(BERLIN) for k in ("start", "end"))
+    a, b = f"{start:%H:%M}" if start.date() == day else "", f"{end:%H:%M}" if end.date() == day else ""
+    clock = "ganztägig" if e["all_day"] or not a and not b else f"{a}–{b}" if a and b else f"ab {a}" if a else f"bis {b}"
+    return f"{clock} {e['title']}" + (f", {e['location']}" if e.get("location") else "")
+
+
 def _extras(app) -> list[str]:
     """Kalender, Wetter, Lernen, News – nur wenn eingerichtet; Ausfälle blockieren das Briefing nie."""
     out: list[str] = []
     try:
         if app.cfg.google.enabled and app.google.connected():
-            evs = app.google.today_and_tomorrow()
-            if evs:
-                out.append("\nKalender heute/morgen")
-                out += [f"• {x}" for x in first([f"{e['when']}: {e['title']}" for e in evs], 15)]
+            now = datetime.now(BERLIN)
+            evs = [e for e in app.google.today_and_tomorrow() if e["all_day"] or datetime.fromisoformat(e["end"] or e["start"]) > now]  # was heute früh schon vorbei ist, braucht niemand mehr
+            for name, day in (("Heute", now.date()), ("Morgen", now.date() + timedelta(days=1))):  # der Tag gehört in den Text: Sonst wäre das Briefing von heute dasselbe wie das von gestern und bliebe aus
+                if here := [_event(e, day) for e in evs if _on(e, day)]:
+                    out += [f"\n{name} im Kalender", *(f"• {x}" for x in first(here, 12))]
     except Exception as exc:
         out.append(f"\nKalender nicht abrufbar ({exc.__class__.__name__})")
     try:

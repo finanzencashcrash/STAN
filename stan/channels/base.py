@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from functools import cached_property
 
 from ..llm.client import LLMError, LLMUnavailable
-from ..ops.work import WORK
+from ..ops.work import DUTY, PATIENT, WORK, Later
 from ..util import clip, iso, new_id, phone
 
 log = logging.getLogger("stan.channels")
@@ -106,6 +106,7 @@ class ChannelHub:
         self.fresh: set[str] = set()       # hat ihn gerade erst angesprochen
         app.journal.handlers["whatsapp"] = self.outgoing
         app.journal.handlers["owner"] = lambda d, key: self._tell_owner(**{**d, "files": unpacked(d["files"])}, key=key) and None
+        app.journal.handlers["abfrage"] = lambda d, key: app.sessions.set_state(d["conv_id"], d["state"]) and None
         app.journal.handlers["person"] = lambda d, key: self._tell("whatsapp", d["to"], d["text"], unpacked(d["files"]), key) and None
         self.stuck: dict[tuple[str, str], str] = {}  # wohin gerade nichts durchkommt und warum
 
@@ -209,6 +210,8 @@ class ChannelHub:
         text = self.signed((p["pid"], "shared"), text)
         if work := WORK.get():
             work.say("person", {"to": p["phones"][0], "text": text, "files": packed(files)})
+        elif at := DUTY.get():
+            self.app.journal.report(at, "person", {"to": p["phones"][0], "text": text, "files": packed(files)})
         else:
             self._tell("whatsapp", p["phones"][0], text, files)
 
@@ -327,9 +330,10 @@ class ChannelHub:
         rows = self.app.db.query("SELECT operation, args_json, state FROM executions x WHERE scope=? AND state IN ('committed','outcome_unknown') AND created_at>=? AND EXISTS "
                                  "(SELECT 1 FROM audit_events a WHERE a.execution_id=x.execution_id AND a.actor_role!='system') ORDER BY created_at",
                                  (scope, iso(datetime.fromtimestamp(since, timezone.utc))))
-        done = "; ".join(f"{r['operation']} {clip(r['args_json'] or '', 160)}" + (" (lief gerade, Ergebnis unklar)" if r["state"] != "committed" else "") for r in rows[-25:])
+        done, half = ("; ".join(f"{r['operation']} {clip(r['args_json'] or '', 160)}" for r in rows[-25:] if (r["state"] == "committed") is sure) for sure in (True, False))
         return (f"Bei dieser Nachricht {why} und fängt noch einmal an. "
-                + (f"Seitdem schon ausgeführt, nicht wiederholen: {done}" if done else "Ausgeführt war noch nichts."))
+                + (f"Seitdem schon ausgeführt, nicht wiederholen: {done}" if done else "" if half else "Ausgeführt war noch nichts.")
+                + (f"\nLief gerade und ist noch nicht erledigt: {half}. Mit denselben Angaben noch einmal aufrufen. Hat es schon gewirkt, kommt nur das Ergebnis zurück, doppelt entsteht nichts." if half else ""))
 
     def _drain(self, key: str, q: queue.Queue) -> None:
         while True:
@@ -427,6 +431,7 @@ class ChannelHub:
             if item.said:
                 text, item.said = "\n".join([text, *item.said]).strip(), []
             since, patient = time.time(), msg.channel == "whatsapp" and n < self.TRIES
+            token = PATIENT.set(patient)
             try:
                 with self.turn(key):
                     conv = self.app.sessions.get_or_create(msg.channel, msg.group_id or msg.peer, *item.ident)
@@ -434,14 +439,16 @@ class ChannelHub:
                                                  incoming=lambda: self._listen(q, item, heard))
             except LLMUnavailable:
                 why = "fiel das Sprachmodell kurz aus. STAN wartet, bis es wieder da ist,"
-            except Exception as exc:
-                stuck = isinstance(exc, (sqlite3.OperationalError, OSError))  # Platte voll oder Datenbank belegt: vergeht oft, aber nicht in Sekunden
+            except (Exception, Later) as exc:
+                stuck = isinstance(exc, (sqlite3.OperationalError, OSError, Later))  # Platte voll oder Datenbank belegt: vergeht oft, aber nicht in Sekunden
                 n += 0.2 if stuck else 1
                 if not patient:
                     raise
                 log.warning("Neuer Anlauf für diese Nachricht: %s: %s", type(exc).__name__, exc, exc_info=not isinstance(exc, LLMError))
                 why = "ging beim ersten Mal im Programm etwas schief. STAN hat sie noch"
                 time.sleep(20 if stuck else 2 * n)
+            finally:
+                PATIENT.reset(token)
             note = "\n".join(x for x in (item.note, self._interrupted(item.ident[0], since, why)) if x)
 
     def _process(self, key: str, item: Item, q: queue.Queue | None = None) -> None:
@@ -602,9 +609,13 @@ class ChannelHub:
         Die Meldung kommt in den Gesprächsverlauf, damit „erledigt“, „ja“ oder „schreib ihm“ danach Bezug hat.
         remember als Text: nur dieser Teil kommt in den Verlauf (Kairos-Daten bleiben draußen).
 
-        Ist WhatsApp nicht erreichbar, wird die Meldung nachgereicht und ein neutraler Push versucht. Aus einer Hintergrundaufgabe geht sie mit deren gespeichertem Stand hinaus."""
+        Ist WhatsApp nicht erreichbar, wird die Meldung nachgereicht und ein neutraler Push versucht. Aus einer Hintergrundaufgabe geht sie mit deren gespeichertem Stand hinaus,
+        aus einer Pflicht nach der Uhr mit deren Vermerk (ops/work.py)."""
+        data = {"text": text, "push": push, "push_kind": push_kind, "files": packed(files), "remember": remember}
         if work := WORK.get():
-            return work.say("owner", {"text": text, "push": push, "push_kind": push_kind, "files": packed(files), "remember": remember})
+            return work.say("owner", data)
+        if at := DUTY.get():
+            return self.app.journal.report(at, "owner", data) or True
         return self._tell_owner(text, push, push_kind, files, remember)
 
     def _tell_owner(self, text: str, push: str | None, push_kind: str, files, remember: bool | str, key: str | None = None) -> bool:

@@ -15,12 +15,16 @@ from ..connectors.ops import draft_problem
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 
+from ..connectors.google import GoogleError
 from ..llm.client import LLMError
-from ..util import BERLIN, clip, iso
+from ..ops.work import duty
+from ..util import BERLIN, clip, iso, parse_iso, utcnow
 
 log = logging.getLogger("stan.mail")
+AHEAD_H = 24  # so weit im Voraus kennt er die Termine auch ohne Google
 DATE_OR_EMPTY = {"type": "string", "pattern": r"^(|\d{4}-\d{2}-\d{2})$"}
 TIME_OR_EMPTY = {"type": "string", "pattern": r"^(|([01]\d|2[0-3]):[0-5]\d)$"}
 TRIAGE_SCHEMA = {
@@ -60,18 +64,33 @@ def _mail_block(info: dict) -> str:
             f"{clip(info['body'], 12000)}\n" + (info.get("attachment_text") or "") + "\n</mail>")
 
 
+def reach(app, what: str, query: str) -> tuple[str, int]:
+    """War STAN länger weg, als die Suche zurückreicht (newer_than:2d), reicht sie bis zum letzten gelungenen Abruf. Nach einem langen Wochenende bleibt keine Mail unbemerkt.
+    Dazu, wie viele Tage das sind."""
+    row = app.db.one("SELECT value FROM meta WHERE key=?", (f"abgerufen:{what}",))
+    days = max(0, (utcnow() - parse_iso(row["value"])).days) if row else 0
+    return re.sub(r"\bnewer_than:(\d+)d\b", lambda m: f"newer_than:{max(int(m[1]), days + 2)}d", query), days + 1
+
+
+def reached(app, what: str) -> None:
+    with app.db.tx() as c:
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"abgerufen:{what}", iso()))
+
+
 def poll(app) -> int:
     """Neue Mails als Tasks einreihen (je Mail genau einmal)."""
     g = app.google
     if not (g.connected() and app.cfg.google.mail_watch):
         return 0
-    # Erst die Liste (eine Anfrage), dann nur zu neuen Mails die Angaben. Auch nach einem vollen Tag ohne PC bleibt keine liegen
-    new = [i for i in g.mail_ids(app.cfg.google.mail_query, 200) if not app.db.one("SELECT 1 FROM tasks WHERE dedupe_key=?", (f"mail:{i}",))]
+    # Erst die Liste (eine Anfrage), dann nur zu neuen Mails die Angaben
+    query, days = reach(app, "mail", app.cfg.google.mail_query)
+    new = [i for i in g.mail_ids(query, 200 * days) if not app.db.one("SELECT 1 FROM tasks WHERE dedupe_key=?", (f"mail:{i}",))]
     n = 0
     for m in g.mail_infos(new):
         own = "SENT" in m["labels"] or "DRAFT" in m["labels"]
         app.ledger.add("mail_triage", {"mail": m["handle"]}, priority=4, dedupe_key=f"mail:{m['id']}", status="done" if own else "ready")
         n += not own
+    reached(app, "mail")
     return n
 
 
@@ -163,10 +182,19 @@ def calendar_reminders(app) -> int:
     mins = app.cfg.google.reminder_minutes
     if not (g.connected() and mins):
         return 0
-    now = datetime.now(BERLIN)
+    now, away = datetime.now(BERLIN), None
+    try:  # gleich etwas weiter voraus: Ist Google kurz vor dem Termin nicht erreichbar, erinnert er trotzdem
+        ahead = [{k: e[k] for k in ("id", "title", "start", "location")} for e in g.events(now, now + timedelta(minutes=max(mins, AHEAD_H * 60))) if not e["all_day"]]
+        with app.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('kalender:voraus', ?)", (json.dumps(ahead, ensure_ascii=False),))
+    except GoogleError as exc:
+        if not exc.away:
+            raise
+        row, away = app.db.one("SELECT value FROM meta WHERE key='kalender:voraus'"), exc
+        ahead = [e for e in json.loads(row["value"]) if datetime.fromisoformat(e["start"]) > now] if row else []
     sent = 0
-    for e in g.events(now, now + timedelta(minutes=mins)):
-        if e["all_day"]:
+    for e in ahead:
+        if datetime.fromisoformat(e["start"]) > now + timedelta(minutes=mins):
             continue
         key = f"cal_reminded:{e['id']}:{e['start']}"
         if app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):
@@ -174,11 +202,12 @@ def calendar_reminders(app) -> int:
         start = datetime.fromisoformat(e["start"]).astimezone(BERLIN)
         left = max(0, int((start - now).total_seconds() // 60))
         where = f" · {e['location']}" if e["location"] else ""
-        app.channels.notify_owner(f"In {left} Min.: {e['title']} ({start.strftime('%H:%M')}){where}",
-                                  push="STAN: Termin in Kürze")
-        with app.db.tx() as c:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+        with duty(app):
+            app.db.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
+            app.channels.notify_owner(f"In {left} Min.: {e['title']} ({start.strftime('%H:%M')}){where}", push="STAN: Termin in Kürze")
         sent += 1
+    if away:
+        raise away
     return sent
 
 
