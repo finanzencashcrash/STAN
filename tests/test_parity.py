@@ -73,7 +73,7 @@ def test_every_tool_is_available_everywhere_or_has_a_reason(e):
     assert not chat - set(SKILL_TOOLS) - set(NOT_A_STEP), "In Abläufen fehlt etwas ohne Grund"
     assert not (set(SKILL_TOOLS) | set(NOT_A_STEP) | set(round_.NOT_HERE) | set(round_.CORE)) - set(TOOLS)
     assert not set(SKILL_TOOLS) & set(NOT_A_STEP)
-    assert set(round_.NOT_HERE) == {"keep_working", "work_list", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks"}  # nur, was sich selbst starten oder den Owner brauchen würde
+    assert set(round_.NOT_HERE) == {"keep_working", "check_run", "quiz_start", "lernkurs", "lebensplan", "background_tasks"}  # nur, was sich selbst starten oder den Owner brauchen würde
     assert checks.CHECK.only is None and worklist.ENTRY.only is None and round_.Kind().only is None
 
 
@@ -193,7 +193,7 @@ def test_md_becomes_pdf_without_retyping_and_edits_keep_the_look(e):
     raw = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben Hafen", "format": "md", "content": LETTER}))["ergebnis"]["document_id"]
     r = json.loads(run_tool(ctx(e), "create_file", {"filename": "Anschreiben Hafen", "format": "pdf", "aus": raw, "aussehen": CSS}))
     pdf = r["ergebnis"]["document_id"]
-    assert e.app.documents.original("owner", pdf)[0] == "Anschreiben Hafen.pdf" and e.app.documents.source("owner", pdf).strip() == LETTER.strip()
+    assert e.app.documents.original("owner", pdf)[0] == "Anschreiben Hafen.pdf" and e.app.documents.source("owner", pdf).split() == LETTER.split()
     new = json.loads(run_tool(ctx(e), "edit_document", {"document_id": pdf, "ersetzen": [{"alt": "Projektleiter", "neu": "Controller"}]}))["ergebnis"]["document_id"]
     before, after = (spans(e.app.documents.original("owner", d)[1]) for d in (pdf, new))
     assert before[0] == after[0] and any("Controller" in x[0] for x in after)

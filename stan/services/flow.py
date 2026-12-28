@@ -35,6 +35,7 @@ CHANGES = ("Gib nicht den ganzen Text aus, nur die Änderungen daran: alt = die 
 RESULT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ergebnis", "vermerk"], "properties": {"ergebnis": {"type": "string"}, "vermerk": {"type": "string", "maxLength": 1500}}}
 CHANGES_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["aenderungen"], "properties": {"aenderungen": {"type": "array", "maxItems": 20, "items": {
     "type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {"alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}}}}
+REPAIRS = 2  # so oft darf ein Schritt nachbessern
 MISSING = "nur wenn die Eingabe etwas ganz anderes oder leer ist: was fehlt. Sonst leer, auch wenn einzelne Angaben fehlen"
 TOOL_STEP = "Fill the arguments for tool {tool} as JSON for this step. Arguments not listed are filled automatically."
 
@@ -42,24 +43,65 @@ TOOL_STEP = "Fill the arguments for tool {tool} as JSON for this step. Arguments
 MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
 
 
+class Refused(SkillError):
+    """Ein Werkzeug hat die Angaben abgelehnt, geschehen ist nichts."""
+
+
+class Missing(SkillError):
+    """Die Eingabe passt nicht. Daran ändert eine andere Fassung des Ablaufs nichts."""
+
+
 def run_skill(app, scope: str, name: str, user_input: str, documents: list[str] | None = None, conv=None, heartbeat=None, state: dict | None = None, save=None, sk: dict | None = None) -> dict:
     """Ergebnis inkl. Fehlerstelle; wirft nicht bei Schrittfehlern. Mit demselben state geht es nach einer Unterbrechung dort weiter."""
-    return Flow(app, scope, name, user_input, documents or [], conv, state, save, sk).run(heartbeat or (lambda: None))
+    st, beat = {} if state is None else state, heartbeat or (lambda: None)
+    flow = Flow(app, scope, name, user_input, documents or [], conv, st, save, sk, state is not None)
+    res = flow.run(beat)
+    if sk:
+        return res
+    if res["error"] and (good := _instead(app, name, flow)):  # umgebaut, und jetzt klemmt es: Die Arbeit macht die Fassung, die schon einmal ganz durchlief
+        log.warning("%s: Fassung %s klemmt, weiter mit %s", name, flow.sk["version"], good["version"])
+        was = json.loads(json.dumps(st, ensure_ascii=False))
+        kept = {"eingabe": st["eingabe"], "fassung": good["version"], "statt": {"version": flow.sk["version"], "grund": res["error"]}}
+        st.clear()
+        st.update(kept, outputs=[], actions=[], approvals=[], zweifel=[], laeuft=0)
+        flow = Flow(app, scope, name, user_input, documents or [], conv, st, save, None, state is not None)
+        again = flow.run(beat)
+        if again["error"]:  # dann liegt es nicht am Umbau
+            st.clear()
+            st.update(was)
+            return res
+        res = again
+    if not res["error"]:
+        if bad := st.get("statt"):
+            app.skills.fared(name, kaputt=bad["version"])
+            res["hinweis"] = (f"Fassung {bad['version']} dieses Ablaufs blieb hängen bei {clip(bad['grund'], 300)}. Fertig gemacht hat es Fassung {flow.sk['version']}, die schon einmal ganz durchlief. "
+                              f"Mit ihr geht es auch weiter, bis der Ablauf „{flow.sk['name']}“ wieder geändert wird.")
+        elif flow.sk.get("version") == (app.skills.get(name) or {}).get("version"):
+            app.skills.fared(name, gut=flow.sk.get("version"))
+    return res
+
+
+def _instead(app, name: str, flow: Flow) -> dict | None:
+    """Die bewährte Fassung, wenn die heutige noch nie durchlief, bisher nichts bewirkt hat und die Eingabe in Ordnung ist."""
+    if flow.missing or flow.st.get("statt") or any(a.get("status") != "gelesen" for a in flow.ctx.actions or []):
+        return None
+    return app.skills.proven(name)
 
 
 class Flow:
-    def __init__(self, app, scope: str, name: str, user_input: str, documents: list[str], conv, state: dict | None, save, given: dict | None = None):
+    def __init__(self, app, scope: str, name: str, user_input: str, documents: list[str], conv, state: dict, save, given: dict | None = None, resumable: bool = True):
         from ..agent.broker import facts_block, profile_block
         from ..agent.tools import TurnContext
-        sk = given or app.skills.get(name)  # given: für eine andere Person, nicht aus den Abläufen des Owners
+        sk = given or app.skills.usable(name)  # given: für eine andere Person, nicht aus den Abläufen des Owners
         if not sk:
             raise SkillError(f"Skill {name} gibt es nicht")
         if sk.get("kind"):
             raise SkillError(f"{name} ist {'eine Anleitung' if sk['kind'] == 'anleitung' else 'ein Programm'}, kein Ablauf")
-        sk = _as_started(app, sk, state or {})
+        if state.get("fassung") and (pinned := app.skills.proven(name)):
+            sk = pinned
+        sk = _as_started(app, sk, state)
         self.app, self.scope, self.sk, self.cfg, self.user_input = app, scope, sk, app.cfg.skills, user_input
-        self.resumable, self.save = state is not None, save or (lambda: None)
-        self.st = state if state is not None else {}
+        self.resumable, self.save, self.st, self.missing = resumable, save or (lambda: None), state, False
         if "eingabe" not in self.st:
             self.st.update(eingabe=resolve_input(app, scope, user_input, documents, self.cfg.doc_chars), outputs=[], actions=[], approvals=[], zweifel=[], laeuft=0)
             self.save()
@@ -88,6 +130,7 @@ class Flow:
             except Exception as exc:
                 if self.resumable and isinstance(exc, (LLMBusy, LLMUnavailable)):
                     raise  # später genau hier weiter
+                self.missing = isinstance(exc, Missing)
                 error = f"Schritt {i} ({step['title']}): {exc}"
                 log.warning("Skill %s: %s", self.sk["name"], error)
                 break
@@ -105,7 +148,30 @@ class Flow:
             return self._written(i, step)
         if not again:
             again = {"args": self._posted(i, step, self._arguments(i, step)), "call": new_id("schritt")}
+        for _ in range(REPAIRS):
+            try:
+                return self._called(i, step["tool"], again)
+            except Refused as exc:  # abgelehnt, bevor etwas geschah: Das Modell bessert nach, statt dass der ganze Ablauf daran scheitert
+                if not (args := self._mended(i, step, again["args"], str(exc))):
+                    raise
+                log.info("%s, Schritt %d nachgebessert: %s", self.sk["name"], i, exc)
+                again = {"args": args, "call": new_id("schritt")}
         return self._called(i, step["tool"], again)
+
+    def _mended(self, i: int, step: dict, args: dict, why: str) -> dict | None:
+        """Neue Angaben nach einer Ablehnung: Ein Text wird an den genannten Stellen geändert, alles andere noch einmal ausgefüllt. None: Daran ist nichts zu ändern."""
+        text = args.get("content") if step["tool"] == "create_file" else None
+        if text:
+            got = self._json([{"role": "system", "content": self.system}, {"role": "user", "content": f"<daten name=\"text\">\n{text}\n</daten>\n\nDaraus sollte eine Datei werden, sie wurde abgelehnt:\n{why}\n\n{CHANGES}"}], CHANGES_SCHEMA)
+            new, _ = _changed(text, got["aenderungen"])
+            if new == text.strip():
+                return None
+            self._replaced(step, new)
+            return {**args, "content": new}
+        if not step.get("instruction"):
+            return None
+        new = self._arguments(i, step, f"\n\nBeim ersten Versuch abgelehnt: {why}\nDamals: {json.dumps(args, ensure_ascii=False)[:1500]}\nGib Angaben, mit denen es geht.")
+        return new if new != args else None
 
     # ---------------- Das Gespräch ----------------
     def _refs(self, i: int, step: dict) -> list[str]:
@@ -163,17 +229,17 @@ class Flow:
         return "\n\n".join(blocks)
 
     # ---------------- Schritt mit Werkzeug ----------------
-    def _arguments(self, i: int, step: dict) -> dict:
+    def _arguments(self, i: int, step: dict, more: str = "") -> dict:
         """Was der Ablauf fest vorgibt, setzt das Programm ein. Den Rest füllt das Modell aus."""
         from ..agent.steps import not_there
         from ..agent.tools import TOOLS
         name, bind, schema = step["tool"], step.get("bind") or {}, json.loads(json.dumps(TOOLS[step["tool"]].schema(self.ctx)))
-        fixed = {*bind, *(("reply_to", "forward", "draft") if name == "mail_draft" and "subject" in bind else ()), *(("aus", "vorlage", "aussehen") if name == "create_file" else ())}
+        fixed = {*bind, *(("reply_to", "forward", "draft") if name == "mail_draft" and "subject" in bind else ()), *(("aus", "vorlage", "aussehen", "eigene_gestaltung", "muster") if name == "create_file" else ())}
         schema["properties"] = {k: v for k, v in schema.get("properties", {}).items() if k not in fixed}
         schema["required"] = [k for k in schema.get("required", []) if k not in fixed]
         args = {}
         if schema["properties"] and step.get("instruction"):  # ohne Anweisung ist alles fest
-            messages, _ = self._ask(i, step, TOOL_STEP.format(tool=name))
+            messages, _ = self._ask(i, step, TOOL_STEP.format(tool=name) + more)
             args = self.app.llm.json(messages, schema, max_tokens=max(700, self.cfg.step_tokens // 2), priority="background", wait_s=WAIT_S)
             self._said(messages, json.dumps(args, ensure_ascii=False))
         for exc in jsonschema.Draft202012Validator(schema).iter_errors(args):
@@ -209,6 +275,9 @@ class Flow:
             got = json.loads(out) if out.startswith("{") else {}
         except ValueError:  # gekürztes Ergebnis: Inhalt trotzdem weiterreichen
             got = {}
+        if got.get("fehler") and got.get("status") in (None, "failed"):
+            raise Refused(f"{name}: {got['fehler']}")
+        self._doubts([str(x) for x in (got.get("ergebnis") or {}).get("prüfen") or []] if isinstance(got.get("ergebnis"), dict) else [])
         if got.get("fehler") or got.get("status") not in (None, "erledigt", "freigabe_nötig"):
             raise SkillError(f"{name}: {got.get('fehler') or got['status']}")
         return out
@@ -233,7 +302,7 @@ class Flow:
         if not out:
             raise SkillError("leere Antwort des Modells")
         if may_miss and out.startswith("FEHLT:"):
-            raise SkillError(f"Es fehlt {out[6:].strip()[:300]}")
+            raise Missing(f"Es fehlt {out[6:].strip()[:300]}")
         self._said(messages, out, i)
         return out
 
@@ -265,11 +334,16 @@ class Flow:
             self._doubts([f"steht noch im Brief: {x}" for x in faults(new, known, inner)])
         if dropped:
             self.st["vermerk"] = dropped[:1500]
+        if new != text:
+            self._replaced(step, new)
+        return {**args, "content": new}
+
+    def _replaced(self, step: dict, new: str) -> None:
+        """Was der Owner zu sehen bekommt, ist der Text, wie er in der Datei steht."""
         ref = (step.get("bind") or {}).get("content", "")
-        if new != text and (o := next((o for o in self.outputs if f"schritt{o['n']}" == ref), None)):  # was der Owner zu sehen bekommt, ist der Brief, wie er in der Datei steht
+        if o := next((o for o in self.outputs if f"schritt{o['n']}" == ref), None):
             o["text"] = new
             self._keep(o)
-        return {**args, "content": new}
 
     def _json(self, messages: list[dict], schema: dict) -> dict:
         return self.app.llm.json(messages, schema, max_tokens=2 * self.cfg.step_tokens, priority="background", wait_s=WAIT_S)
@@ -284,7 +358,7 @@ class Flow:
         schema = {"type": "object", "additionalProperties": False, "required": names, "properties": {k: {"type": "string", "maxLength": 2000} for k in names}}
         got, seen = self._json(messages, schema), _seen(messages)
         if may_miss and got.get("fehlt", "").strip():
-            raise SkillError(f"Es fehlt {got['fehlt'].strip()[:300]}")
+            raise Missing(f"Es fehlt {got['fehlt'].strip()[:300]}")
         if odd := unsupported("\n".join(got.values()), seen, long_ints=True):
             got = self._json([*messages, {"role": "assistant", "content": json.dumps(got, ensure_ascii=False)}, {"role": "user", "content": f"{_unproven(odd)} Gib alles noch einmal, ohne sie."}], schema)
             self._doubts(unsupported("\n".join(got.values()), seen, long_ints=True))
@@ -507,6 +581,7 @@ def report(res: dict) -> str:
         "Aktionen: " + action_line(writes) if writes else "",
         "Bitte prüfen, nicht belegt: " + ", ".join(res["doubt"][:8]) if res.get("doubt") else "",
         f"Fehler in {res['error']}. Erledigt bis dahin: {len(res['outputs'])} von {res['steps_total']} Schritten. „verbessere den Skill“ oder Eingabe prüfen." if res["error"] else "",
+        res.get("hinweis") or "",
         "Zu lang für einen Schritt, nur der Anfang wurde berücksichtigt: " + ", ".join(res["short"]) if res.get("short") else "",
         *map(approval_text, waiting),
         f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code." if len(waiting) > 1 else "",

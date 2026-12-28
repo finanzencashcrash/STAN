@@ -28,6 +28,9 @@ ROUNDS = {"job", "work_list", "check_run"}
 WITHOUT_MODEL = ["reflection", "briefing", "backup"]
 
 
+PAUSED = "angehalten"  # so beginnt der Grund, wenn jemand oder STAN selbst eine Aufgabe mit Absicht anhält
+
+
 class LeaseLost(Exception):
     pass
 
@@ -103,8 +106,8 @@ class Ledger:
         return {r["status"]: r["n"] for r in self.db.query("SELECT status, COUNT(*) n FROM tasks GROUP BY status")}
 
     def acquire(self, owner: str, kinds: list[str] | None = None, lease_s: int = 300, after: str | None = None) -> tuple[Task, Lease] | None:
-        """Nimmt die nächste fällige ready-Task, vergibt neuen Fencing-Token. after: die Aufgabe, die gerade eine Runde hatte. Dann ist dran,
-        wer am längsten wartet, und sie selbst nur, wenn sonst nichts da ist."""
+        """Nimmt die nächste fällige ready-Task, vergibt neuen Fencing-Token. after: die Aufgabe, die gerade eine Runde hatte. Vor ihrer nächsten kommt dran, was mindestens
+        so wichtig ist, bestellt wurde oder schon zwei Stunden wartet. Eigene Hauswirtschaft (7 und 8) drängt sich nicht dazwischen: Sie hat Aufträge früher doppelt so lange dauern lassen."""
         now = utcnow()
         with self.db.tx() as c:
             # retry_wait mit abgelaufenem not_before wieder bereitstellen
@@ -121,8 +124,8 @@ class Ledger:
                 q += f" AND kind IN ({','.join('?' * len(kinds))})"
                 params += kinds
             if after:
-                q += " ORDER BY task_id=?, updated_at LIMIT 1"
-                params.append(after)
+                q += (" ORDER BY CASE WHEN task_id=? THEN 1 WHEN priority<=MAX(6, (SELECT priority FROM tasks WHERE task_id=?)) OR created_at<? THEN 0 ELSE 2 END, updated_at LIMIT 1")
+                params += [after, after, iso(now - timedelta(hours=2))]
             else:
                 q += " ORDER BY priority, created_at LIMIT 1"
             r = c.execute(q, params).fetchone()
@@ -191,6 +194,17 @@ class Ledger:
     def stop_wanted(self, task_id: str) -> bool:
         return self.db.one("SELECT 1 FROM meta WHERE key=?", (f"anhalten:{task_id}",)) is not None
 
+    def waiting(self, task_id: str) -> bool:
+        """Wartet etwas Bestelltes, während diese Aufgabe läuft?"""
+        return self.db.one("SELECT 1 FROM tasks WHERE status IN ('ready','retry_wait') AND task_id<>? AND (not_before IS NULL OR not_before<=?) "
+                           "AND priority<=MAX(6, (SELECT priority FROM tasks WHERE task_id=?))", (task_id, iso(), task_id)) is not None
+
+    def pause(self, lease: Lease, why: str) -> None:
+        """Anhalten mit gespeichertem Stand. „Weiter“ (resolve retry) macht genau dort weiter, von allein passiert nichts."""
+        self.finish(lease, "blocked", error=f"{PAUSED}: {why}", uncounted=True)
+        with self.db.tx() as c:
+            c.execute("DELETE FROM meta WHERE key=?", (f"anhalten:{lease.task_id}",))
+
     def set_status(self, task_id: str, status: str, error: str | None = None) -> None:
         assert status in STATES
         with self.db.tx() as c:
@@ -203,11 +217,11 @@ class Ledger:
                              "WHERE status='blocked' AND last_error LIKE '%belegt%' "
                              "OR status='blocked' AND max_attempts>1 AND last_error LIKE '%strukturierte Ausgabe%'", (iso(),)).rowcount
 
-    HEAL_AFTER_H, HEAL_DAYS, DROP_DAYS = 6, 4, 14
+    HEAL_AFTER_H, HEAL_ORDERED_H, HEAL_DAYS, DROP_DAYS = 6, 1, 4, 14  # Bestelltes kommt nach einer Stunde wieder dran, alles andere nach sechs
 
     def healing(self, t: Task) -> bool:
         """Wird diese hängende Aufgabe noch von allein neu versucht? Einmalige (Mailentwürfe, Prüfungen) nie: sonst entstünde etwas doppelt."""
-        return t.max_attempts > 1 and t.created_at > iso(utcnow() - timedelta(days=self.HEAL_DAYS))
+        return t.max_attempts > 1 and not (t.last_error or "").startswith(PAUSED) and t.created_at > iso(utcnow() - timedelta(days=self.HEAL_DAYS))
 
     def heal(self) -> int:
         """Hängendes ohne Zutun des Owners neu versuchen, sehr Altes fallen lassen."""
@@ -216,8 +230,8 @@ class Ledger:
             c.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE status IN ('blocked','outcome_unknown') AND created_at<?",
                       (iso(now), iso(now - timedelta(days=self.DROP_DAYS))))
             return c.execute("UPDATE tasks SET status='ready', attempts=0, not_before=NULL, updated_at=? WHERE status='blocked' "
-                             "AND max_attempts>1 AND updated_at<? AND created_at>?",
-                             (iso(now), iso(now - timedelta(hours=self.HEAL_AFTER_H)), iso(now - timedelta(days=self.HEAL_DAYS)))).rowcount
+                             "AND max_attempts>1 AND updated_at<CASE WHEN priority<=6 THEN ? ELSE ? END AND created_at>? AND COALESCE(last_error, '') NOT LIKE ?",
+                             (iso(now), iso(now - timedelta(hours=self.HEAL_ORDERED_H)), iso(now - timedelta(hours=self.HEAL_AFTER_H)), iso(now - timedelta(days=self.HEAL_DAYS)), PAUSED + "%")).rowcount
 
     def unfinished(self, scope: str | None = "owner") -> dict[str, Task]:
         """Alles nicht Abgeschlossene mit kurzer Kennung (A12), Hängendes zuerst."""

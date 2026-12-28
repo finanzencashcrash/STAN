@@ -161,7 +161,7 @@ class Guarded:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["pruefen"]:
-        bad = broken(Path(sys.argv[2]).resolve())
+        bad = broken(Path(sys.argv[2]).resolve(), True)
         print(bad or "in Ordnung")
         sys.exit(bool(bad))
     began = time.monotonic()

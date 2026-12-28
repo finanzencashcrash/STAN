@@ -11,6 +11,7 @@ import re
 import secrets
 import tempfile
 import unicodedata
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,10 @@ def sha256_file(path: Path) -> str:
 
 def canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+# Woraus gerade etwas entsteht: Kennung des laufenden Aufrufs. Damit lässt sich nach einem Absturz erkennen, ob er noch gewirkt hat
+CALL: ContextVar[str] = ContextVar("aufruf", default="")
 
 
 def payload_hash(obj: Any) -> str:

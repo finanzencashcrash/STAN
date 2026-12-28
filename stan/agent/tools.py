@@ -80,6 +80,8 @@ class TurnContext:
     can_ask: bool = True
     # Jede hier erstellte Datei ist etwas Eigenes, auch bei gleichem Namen (Ablauf für mehrere Einträge)
     separate: bool = False
+    # Was in diesem Eintrag schon entstanden ist (Dateien, Entwürfe). Noch einmal dasselbe ist dann eine neue Fassung und kein Doppel. None: gibt es hier nicht
+    mine: list[str] | None = None
     # Gesprochen statt getippt: Auch ein langer Text ist dann von ihm selbst und nicht eingefügt
     spoken: bool = False
     # Kennung des laufenden Arbeitsschritts im Hintergrund: Nach einem Neustart noch einmal angefangen, wirkt er trotzdem nur einmal
@@ -139,7 +141,7 @@ def brief(data) -> str:
     """Kurzbeschreibung eines Ergebnisses (Kennung, Titel, Zeit) für die Aktionszeile."""
     if not isinstance(data, dict):
         return ""
-    keys = ("handle", "id", "event", "draft", "reminder_id", "document_id", "title", "titel", "subject", "betreff",
+    keys = ("handle", "id", "event", "draft", "entwurf", "reminder_id", "document_id", "title", "titel", "subject", "betreff",
             "when", "wann", "text", "anzahl", "count")
     vals = [str(data[k]) for k in keys if isinstance(data.get(k), (str, int, float)) and str(data[k]).strip()]
     return ", ".join(dict.fromkeys(vals))[:120]
@@ -177,7 +179,7 @@ def _exec(ctx, op: str, args: dict) -> str:
                      **({"schon_offen": older, "dazu": "Ist eine davon damit hinfällig: selbstkontrolle was=zurueckziehen"} if older and ctx.conv is not None else {}),
                      "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
-        ctx.record(op, "erledigt", text=", ".join(x for x in (brief(r.data), r.undo and f"nr {r.undo}") if x))
+        ctx.record(op, "erledigt", text=", ".join(x for x in (brief(r.data)[:108], r.undo and f"nr {r.undo}") if x))
         return _fmt({"status": "erledigt", "ergebnis": r.data, **({"nr": r.undo} if r.undo else {})})
     ctx.record(op, "fehler", text=r.message or r.status)
     return _fmt({"status": r.status, "fehler": r.message})
@@ -420,10 +422,27 @@ def _old_copies(ctx, r: dict) -> str:
     return f" An {', '.join(drafts)} hängt noch die alte Fassung {old}: mail_draft mit draft und attachments tauscht sie aus." if drafts else ""
 
 
+def _mine(ctx, ref: str) -> None:
+    if ctx.mine is not None and ref not in ctx.mine:
+        ctx.mine.append(ref)
+
+
+def _made_before(ctx, a) -> str:
+    """Die Datei dieses Namens, die in diesem Eintrag schon entstanden ist."""
+    from ..services.flow import latest
+    want = re.sub(r"\W+", "", f"{a.get('filename')}{a.get('format')}").lower()
+    for d in reversed([x for x in ctx.mine or [] if x[0] == "D"]):
+        if (m := latest(ctx.app, ctx.scope, d)) and re.sub(r"\W+", "", m["filename"]).lower() == want:
+            return m["document_id"]
+    return ""
+
+
 def t_create_file(ctx, a):
-    out = _exec(ctx, "document.create", {k: a[k] for k in ("filename", "format", "content", "aus", "vorlage", "aussehen") if a.get(k) not in (None, "", "D0")} | ({"eigenes": True} if ctx.separate else {}))
+    out = _exec(ctx, "document.create", {k: a[k] for k in ("filename", "format", "content", "aus", "vorlage", "aussehen", "eigene_gestaltung", "muster") if a.get(k) not in (None, "", "D0")}
+                | ({"ersetzt": old} if (old := _made_before(ctx, a)) else {"eigenes": True} if ctx.separate else {}))
     r = json.loads(out)
     if r.get("status") == "erledigt":
+        _mine(ctx, r["ergebnis"]["document_id"])
         name = _attach(ctx, r["ergebnis"]["document_id"])
         r["hinweis"] = f"{name} geht automatisch mit deiner Antwort an den Owner. Damit ist die Datei fertig zugestellt."
         if old := r["ergebnis"].get("ersetzt"):
@@ -655,8 +674,15 @@ def t_mail_draft(ctx, a):
             a.pop(k)
             notes.append(f"{masked(new)} steht nirgends, {'Empfänger' if k == 'to' else 'Cc'} deshalb nicht eingetragen. Adresse suchen (mail_search) oder den Owner fragen.")
     note = " ".join(notes)
+    if ctx.mine and not (a.get("draft") or a.get("reply_to") or a.get("forward")):
+        for h in reversed([x for x in ctx.mine if x[0] == "E"]):  # derselbe Brief an denselben Empfänger liegt in diesem Eintrag schon als Entwurf
+            d = ctx.app.google.draft_get(h)
+            if d["subject"].strip() == str(a.get("subject") or "").strip() and (d["to"] or "") == (a.get("to") or ""):
+                a["draft"] = h
+                break
     r = json.loads(_exec(ctx, "mail.draft", a))
     if r.get("status") == "erledigt":
+        _mine(ctx, r["ergebnis"]["entwurf"])
         d = r["ergebnis"]
         ctx.drafts = {**(ctx.drafts or {}), d["entwurf"]: (d["an"], d["betreff"], a.get("body") or "(Text unverändert)")}
         if raw := [n for n in d.get("anhänge") or [] if n.lower().endswith(".md")]:
@@ -1284,14 +1310,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "dataset_id": {"enum": _ds_ids(c)}, "sql": {"type": "string", "maxLength": 2000}, "join_dataset_ids": {"type": "array", "items": {"enum": _ds_ids(c)}, "maxItems": 3}}},
          t_chart, owner_only=True, arg_tokens=3000),
     Tool("create_file", "Datei erstellen und dem Owner schicken. content = Markdown "
-         "(# Überschrift, **fett**, Listen, | Tabelle |, Bild ![Titel](D…)). format: pdf für alles, was jemand liest oder bekommt, docx zum Bearbeiten, pptx (jede Überschrift eine Folie), xlsx/csv für Tabellen, md/txt nur auf Wunsch, jede andere Textart (html, ics, json, py …) mit ihrer Endung, content ist dann die Datei selbst. "
-         "aus = D… statt content: vorhandenes Dokument umwandeln. vorlage = D…, dessen Gestaltung gelten soll; aussehen = eigene Gestaltung als CSS "
-         "(@page margin, body, p, h1, .erster = Block ganz oben, .datum, .betreff).",
+         "(# Überschrift, **fett**, Listen, | Tabelle |, Bild ![Titel](D…)). format: pdf für alles, was jemand liest, docx zum Bearbeiten, pptx (jede Überschrift eine Folie), xlsx/csv für Tabellen, md/txt nur auf Wunsch, sonst jede Textart (html, ics, py …), content ist dann die Datei selbst. "
+         "aus = D… statt content: vorhandenes Dokument umwandeln. Briefe sehen von selbst aus wie der eigene des Owners; vorlage = D…, dessen Gestaltung gelten soll; "
+         "aussehen = CSS.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
              "content": {"type": "string", "minLength": 1, "maxLength": 12000}, "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
-             "aussehen": {"type": "string", "maxLength": 1500}}}, t_create_file, owner_only=True, arg_tokens=4200),
+             "aussehen": {"type": "string", "maxLength": 1500}, "eigene_gestaltung": {"type": "boolean"}, "muster": {"type": "boolean"}}}, t_create_file, owner_only=True, arg_tokens=4200),
     Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, csv, html …) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
          "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel: edit_table.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
@@ -2130,15 +2156,23 @@ def _picked(ctx, entry: str) -> list[str]:
     return ["\n".join(f"{k}: {v}" for k, v in rows[n - 1].items() if k != "nr" and v not in (None, "")) for n in want]
 
 
+def list_items(ctx, a) -> tuple[list[str], str | None]:
+    """Die Einträge einer Liste, aufgelöst, und der Ablauf dafür. ValueError, wenn etwas fehlt."""
+    from ..services.worklist import MAX_ITEMS, pick
+    skill = a.get("ablauf") if a.get("ablauf") not in (None, "", "keiner") else None
+    items = list(dict.fromkeys(i for e in a["eintraege"] for i in (pick(ctx.app, e) if pick(ctx.app, e) is not None else _picked(ctx, e)) if i))
+    if not 0 < len(items) <= MAX_ITEMS:
+        raise ValueError(f"{len(items)} Einträge; möglich sind 1 bis {MAX_ITEMS} je Liste." + (" Mit dem Wort heißt kein Dokument und kein Entwurf: list_documents zeigt alle." if not items else ""))
+    if not skill and len(a.get("auftrag") or "") < 10:
+        raise ValueError("Es fehlt, was mit jedem Eintrag geschehen soll (auftrag oder ablauf).")
+    return items, skill
+
+
 def t_work_list(ctx, a):
-    from ..services.worklist import MAX_ITEMS
-    app, skill = ctx.app, a.get("ablauf") if a.get("ablauf") not in (None, "", "keiner") else None
+    from ..services import worklist
+    app = ctx.app
     try:
-        items = list(dict.fromkeys(i for e in a["eintraege"] for i in _picked(ctx, e) if i))
-        if not 0 < len(items) <= MAX_ITEMS:
-            raise ValueError(f"{len(items)} Einträge; möglich sind 1 bis {MAX_ITEMS} je Liste.")
-        if not skill and len(a.get("auftrag") or "") < 10:
-            raise ValueError("Es fehlt, was mit jedem Eintrag geschehen soll (auftrag oder ablauf).")
+        items, skill = list_items(ctx, a)
         if app.stop.active():
             raise ValueError("STOP aktiv – keine neue Liste")
     except ValueError as exc:
@@ -2146,10 +2180,11 @@ def t_work_list(ctx, a):
     for t in app.ledger.list(None, 40):
         if t.kind == "work_list" and t.status in ("ready", "running", "retry_wait") and t.payload["items"] == items and t.payload.get("skill") == skill:
             return _fmt({"status": "läuft schon", "hinweis": "Genau diese Liste ist bereits in Arbeit."})
-    app.ledger.add("work_list", {"title": a["titel"], "items": items, "instruction": a.get("auftrag") or "", "skill": skill}, scope="owner", priority=4)
+    talk = "\n".join(f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 600)}" for h in app.sessions.history(ctx.conv.conv_id, limit=6)) if ctx.conv else ""
+    app.ledger.add("work_list", worklist.new(a["titel"], items, a.get("auftrag") or "", skill, words=ctx.message, talk=talk, foreign=not direct(ctx)), scope="owner", priority=4)
     ctx.record("work_list", "gestartet", text=f"{a['titel']}, {len(items)} Einträge")
     return _fmt({"status": "gestartet", "anzahl": len(items),
-                 "hinweis": "Läuft im Hintergrund. Jeder Eintrag meldet sich einzeln, wenn er fertig ist, am Ende kommt eine Übersicht. Dem Owner nur das kurz sagen."})
+                 "hinweis": "Läuft im Hintergrund. Jedes Ergebnis wird geprüft, am Ende kommt alles zusammen mit einer Übersicht. Dem Owner nur das kurz sagen, keine Dauer versprechen."})
 
 
 def _chains(ctx) -> list[str]:
@@ -2157,12 +2192,12 @@ def _chains(ctx) -> list[str]:
 
 
 TOOLS["work_list"] = Tool(
-    "work_list", "Denselben Auftrag für viele Einträge im Hintergrund abarbeiten (z. B. zu jeder Mail ein Antwortentwurf). "
-    "eintraege: Text oder Link je Eintrag, oder kurz aus einem früheren Ergebnis: „L7“ = alle, „L7:1-5,8“ = diese Nummern. Dazu ablauf (gespeicherter Ablauf je "
-    "Eintrag) oder auftrag (vollständig beschrieben, samt nötiger Dokumente D…).",
+    "work_list", "Dasselbe für mehrere Einträge: Dokumente prüfen, korrigieren, neu schreiben, je Mail ein Entwurf … Prüft jedes Ergebnis, tauscht auch Anhänge in Entwürfen. "
+    "eintraege: Kennung (D…, ENT…, M…), Text oder Link; alle auf einmal: „L7“ oder „L7:1-5,8“ aus einem früheren Ergebnis, „Dokumente: Wort“ (Wort im Namen), „Entwürfe“. "
+    "Dazu auftrag (was falsch ist, was herauskommen soll) oder ablauf.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["titel", "eintraege"], "properties": {
         "titel": {"type": "string", "minLength": 3, "maxLength": 80},
-        "eintraege": {"type": "array", "minItems": 1, "maxItems": 60, "items": {"type": "string", "minLength": 2, "maxLength": 1500}},
+        "eintraege": {"type": "array", "minItems": 1, "maxItems": 150, "items": {"type": "string", "minLength": 2, "maxLength": 1500}},
         "auftrag": {"type": "string", "maxLength": 2000}, "ablauf": _have(_chains(c))}}, t_work_list, owner_only=True, arg_tokens=2000)
 
 def t_keep_working(ctx, a):
@@ -2187,7 +2222,7 @@ def t_keep_working(ctx, a):
 
 
 TOOLS["keep_working"] = Tool(
-    "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist (viele Seiten sichten, bewerten, Liste pflegen). "
+    "keep_working", "Großen Auftrag im Hintergrund durcharbeiten, bis er fertig ist (viele Seiten sichten, bewerten). "
     "auftrag = vollständig: Ziel, Kriterien, Grenzen, was am Ende vorliegen soll (Dokument D…). zu = vorhandener Auftrag A…: ergänzen, ändern, weitermachen.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["auftrag"], "properties": {
         "auftrag": {"type": "string", "minLength": 10, "maxLength": 2500},

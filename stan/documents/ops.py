@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import ORDERED, below
-from ..util import BERLIN, clip
+from ..util import BERLIN, clip, payload_hash
 from .chart import KINDS
 from .parsers import ParseError
 
@@ -57,11 +58,13 @@ def _current(app, scope: str, document_id: str) -> dict:
 
 def _look_of(app, scope: str, ref: str, page: bool) -> str:
     """Aussehen eines Dokuments als CSS. page: Linien und Logos als Hintergrund dazu."""
+    from . import fonts
     from .look import backdrop, read
     if kept := app.documents.source_look(scope, ref):  # selbst erstellt: das genaue Aussehen ist bekannt
         return kept
     name, data = app.documents.original(scope, ref)
     css = read(data, name)
+    fonts.provide(app, css)
     try:
         if page and backdrop(data, name):
             css += f"\n@page {{background: {ref}}}"
@@ -70,24 +73,88 @@ def _look_of(app, scope: str, ref: str, page: bool) -> str:
     return css
 
 
+def made_here(m: dict) -> bool:
+    return any((p.get("source") or {}).get("channel") in ("erstellt", "skill") for p in m.get("provenance") or [])
+
+
+def text_of(app, doc_id: str, scope: str = "owner") -> str:
+    """Der Text eines Dokuments, wie das Modell ihn bearbeiten kann. Von einem Brief, den nur noch das PDF kennt: mit Absätzen statt Zeilen."""
+    docs, m = app.documents, app.documents.manifest(scope, doc_id) or {}
+    if docs.has_source(scope, doc_id):
+        return docs.source(scope, doc_id)
+    if m.get("source_kind") == "pdf" and made_here(m):
+        from . import apart, brief
+        from .look import as_text
+        try:
+            text = apart.run(as_text, docs.original(scope, doc_id)[1])
+            if brief.split(text):
+                return text
+        except Exception as exc:
+            log.info("%s nicht als Brief gelesen: %s", doc_id, exc)
+    return "\n\n".join(s["text"] for s in docs.segments(scope, doc_id))
+
+
+def unfit(app, scope: str, doc_id: str) -> list[str]:
+    """Das letzte Tor, bevor etwas rausgeht, egal auf welchem Weg es entstanden ist: Woran ein hier gebauter Brief sicher scheitert. Gewollte Muster und eigene Dateien des Owners bleiben unberührt."""
+    from .brief import split, wrong
+    m = app.documents.manifest(scope, doc_id)
+    if not m or not made_here(m) or m.get("source_kind") not in ("pdf", "docx") or any((p.get("source") or {}).get("muster") for p in m.get("provenance") or []):
+        return []
+    b = split(text_of(app, doc_id, scope))
+    return wrong(b) if b else []
+
+
 def own_letter(app, scope: str) -> str | None:
-    """Das Anschreiben, das in diesem Bereich selbst geschickt wurde: So sollen die Briefe dort aussehen. Ausdrücklich als Vorlage Benanntes zuerst, dann das neueste."""
+    """Das Anschreiben, das in diesem Bereich selbst geschickt wurde: So sollen die Briefe dort aussehen. Ausdrücklich als Vorlage Benanntes zuerst, dann das neueste.
+    Was STAN gebaut hat, ist nie Vorbild, auch wenn es zurückgeschickt wird: Sonst würde ein misslungener Brief zum Muster für alle folgenden."""
     from .letter import CLOSING, OPENING
-    found = []
+    found, made = [], None
     for m in app.documents.list(scope):
         names = " ".join([m.get("title") or "", m.get("filename") or "", *(m.get("aliases") or [])]).lower()
         if not re.search(r"anschreiben|bewerbung|motivation|cover.?letter|briefvorlage|formatierung", names) or re.search(r"automat|regel|pipeline|humanizer", names):
             continue
-        if any((p.get("source") or {}).get("channel") in ("erstellt", "skill", "gmail") for p in m.get("provenance") or []):
+        channels = {(p.get("source") or {}).get("channel") for p in m.get("provenance") or []}
+        if channels & {"erstellt", "skill", "gmail"}:
             continue
         try:
             lines = "\n".join(s["text"] for s in app.documents.segments(scope, m["document_id"])).splitlines()
         except Exception:
             continue
         opens = next((n for n, x in enumerate(lines) if OPENING.match(x.strip())), None)
-        if opens is not None and len(lines) < 160 and any(CLOSING.match(x.strip()) for x in lines[opens:]):
-            found.append((bool(re.search(r"vorlage|referenz|muster|formatierung", names)), m["document_id"]))
-    return max(found, key=lambda x: (x[0], int(x[1][1:])))[1] if found else None
+        if opens is None or len(lines) >= 160 or not any(CLOSING.match(x.strip()) for x in lines[opens:]):
+            continue
+        made = _made_here(app, scope) if made is None else made
+        mine, nr = _body_words(lines[opens:]), int(m["document_id"][1:])
+        if m.get("original_sha256") in made[0] or any(n < nr and _alike(mine, w) for n, w in made[1]):  # zurückgeschickt ist nur, was nach STANs Brief kam: Der eigene ist älter und ihnen natürlich ähnlich
+            continue
+        found.append((bool(re.search(r"vorlage|referenz|muster|formatierung", names)), not channels & {"pc", "bearbeitet"}, m["document_id"]))
+    return max(found, key=lambda x: (*x[:2], int(x[2][1:])))[2] if found else None
+
+
+def _made_here(app, scope: str) -> tuple[set, list[tuple[int, set]]]:
+    """Prüfsummen und (Nummer, Wörter) aller Briefe, die STAN hier geschrieben hat, auch der überholten."""
+    from .letter import OPENING
+    sums, words = set(), []
+    for m in app.documents.list(scope, include_superseded=True):
+        if {(p.get("source") or {}).get("channel") for p in m.get("provenance") or []} & {"erstellt", "skill"}:
+            sums.add(m.get("original_sha256"))
+            if app.documents.has_source(scope, m["document_id"]):
+                lines = app.documents.source(scope, m["document_id"]).splitlines()
+                if (n := next((n for n, x in enumerate(lines) if OPENING.match(x.strip())), None)) is not None:
+                    words.append((int(m["document_id"][1:]), _body_words(lines[n:])))
+    return sums, words
+
+
+def _body_words(lines: list[str]) -> set[str]:
+    return set(re.findall(r"\w{4,}", " ".join(lines).lower()))
+
+
+def _alike(a: set, b: set) -> bool:
+    return len(a & b) >= 0.8 * max(len(a), len(b), 1)
+
+
+HOW_ON = ". Behebe das und ruf es noch einmal auf. Nur für ein Muster mit gewollten Lücken: muster=true"  # nur für das Modell
+BY_CHOICE = "/* bewusst gewählt */\n"  # steht vor einer Gestaltung, die sich der Owner anders gewünscht hat als sein eigener Brief
 
 
 def _today() -> str:
@@ -105,6 +172,118 @@ def _letter_text(app, scope: str, ref: str) -> str:
     return "\n".join(apart.run(first_lines, data))
 
 
+def _fitted(app, scope: str, mine) -> str:
+    """Den eigenen Brief zur Probe selbst setzen und die Abstände nachstellen, bis er dem Original gleicht."""
+    from . import apart
+    from .brief import compose, split
+    from .look import as_text, marks, tuned
+    from .make import to_pdf
+    name, data = app.documents.original(scope, mine.doc)
+    try:
+        if not name.lower().endswith(".pdf") or not (b := split(apart.run(as_text, data), mine)):
+            return mine.css
+        text = compose(b, mine, _today(), fixed=True)
+        return tuned(mine.css, apart.run(marks, data), lambda look: to_pdf(text, look))
+    except Exception as exc:  # dann bleibt es bei dem, was gemessen ist
+        log.info("Gestaltung von %s nicht nachgestellt: %s", mine.doc, exc)
+        return mine.css
+
+
+def letter_home(app, scope: str, ref: str | None = None):
+    """Der eigene Brief als Vorbild (brief.Home), einmal gemessen und dann gemerkt. ref: dieses Dokument statt des üblichen, wirft NoLook, wenn es kein Aussehen hat. None: Es gibt keinen."""
+    from .brief import home
+    from .look import NoLook
+    named = ref is not None
+    ref = ref or own_letter(app, scope)
+    if not ref:
+        return None
+    known = app.documents.__dict__.setdefault("_homes", {})
+    if (scope, ref) not in known:
+        try:
+            css = _look_of(app, scope, ref, True) + "\n.text {text-align: justify}"
+        except NoLook as exc:
+            log.info("Gestaltung von %s nicht übernommen: %s", ref, exc)
+            if named:
+                raise
+            return None
+        mine = home(_letter_text(app, scope, ref).split("\n"), css, ref, (app.documents.manifest(scope, ref) or {}).get("title", ""))
+        known[scope, ref] = replace(mine, css=_fitted(app, scope, mine))
+    return known[scope, ref]
+
+
+def _letter(app, args: dict, scope: str, fmt: str, content: str, load):
+    """Einen Brief setzen: (Datei, Text, Gestaltung, Hinweise). None: Es ist keiner. Die Gestaltung kommt aus dem eigenen Brief und nur dann aus aussehen, wenn das jemand bewusst so wollte."""
+    from . import brief, fonts
+    from .make import Pictures, make
+    from .look import NoLook, page_margins
+    own, told = letter_home(app, scope), {}
+    b = brief.split(content, own)
+    if not b:
+        return None
+    mine, given, wish = own, args.get("aussehen") or "", args.get("eigene_gestaltung")
+    if args.get("vorlage") and (ref := _current(app, scope, args["vorlage"])["document_id"]) != (own.doc if own else ""):
+        try:
+            other = letter_home(app, scope, ref)
+        except NoLook:
+            if not own:
+                raise  # sagt, was stattdessen geht
+            other = None
+        if other and (other.absender or not own):
+            mine = brief.Home(own.absender or other.absender, own.ort or other.ort, other.folge, other.css, ref, other.titel) if own else other
+        else:  # ein Lebenslauf ist kein Vorbild für einen Brief, auch wenn das Modell ihn nennt
+            told["gestaltung"] = f"{ref} ist kein Brief, gesetzt ist er wie der eigene Brief {own.doc}"
+    if given.startswith(BY_CHOICE):
+        css, given = given, ""
+    else:
+        css = mine.css if mine else ""
+        if given and css and not wish:  # sonst sucht sich das Modell bei jedem Brief eine andere Schrift aus
+            given, told["gestaltung"] = "", f"Gesetzt wie der eigene Brief {mine.doc}, ohne aussehen. Hat der Owner das andere Aussehen ausdrücklich verlangt: noch einmal mit eigene_gestaltung=true"
+        css = f"{css}\n{given}" if given else css
+    text = brief.compose(b, mine, _today(), bool(b.datum) and args.get("datum") == b.datum)
+    if (bad := brief.wrong(b)) and not args.get("muster"):
+        raise OperationError("Nicht angelegt, so könnte der Brief nicht rausgehen: " + "; ".join(bad[:6]) + HOW_ON)
+    if fmt == "pdf":
+        fonts.provide(app, css)
+        look = css
+        data, css, found = brief.typeset(text, css, Pictures(load), letter=True)
+        if look and css != look:  # nie stillschweigend anders aussehen
+            log.warning("%s ließ sich nicht wie vorgesehen setzen", args.get("filename"))
+            told["prüfen"] = ["Die Gestaltung ließ sich so nicht setzen, der Brief sieht etwas anders aus als das Vorbild"]
+        if found["satz"]:
+            raise OperationError("Nicht angelegt, das Blatt ist nicht in Ordnung: " + "; ".join(found["satz"]))
+        if found["seiten"] > 1:
+            told["prüfen"] = [*told.get("prüfen", []), f"{found['seiten']} Seiten, für eine sind es etwa {found['zuviel']} Zeichen zu viel"]
+    else:
+        data = make(fmt, text, css or f"@page {{margin: {' '.join(f'{x:.0f}pt' for x in page_margins(''))}}}", load)
+    told |= {"aussehen_wie": f"{mine.doc} {mine.titel}".strip()} if mine and css.startswith(mine.css.split("\n")[0]) else {}
+    if b.daneben:
+        told["weggelassen"] = f"Das gehört nicht in den Brief und steht nicht drin: {clip(b.daneben, 300)}"
+    if gone := brief.missing(b):
+        told["prüfen"] = [*told.get("prüfen", []), *gone]
+    chosen = (args.get("aussehen") or "").startswith(BY_CHOICE) or bool(given and mine)
+    return data, text, (BY_CHOICE if chosen and not css.startswith(BY_CHOICE) else "") + css, told
+
+
+def _printed(app, args: dict, scope: str, fmt: str, content: str, load):
+    """Jede andere PDF- oder Word-Datei: (Datei, Text, Gestaltung, Hinweise)."""
+    from . import brief, fonts
+    from .make import Pictures, make
+    from ..util import printable
+    look, told = args.get("aussehen") or "", {}
+    if args.get("vorlage"):
+        look = _look_of(app, scope, _current(app, scope, args["vorlage"])["document_id"], fmt == "pdf") + "\n" + look
+    if fmt != "pdf":
+        return make(fmt, content, look, load), content, look, told
+    content = printable(content)
+    fonts.provide(app, look)
+    data, used, found = brief.typeset(content, look, Pictures(load))
+    if used != look:
+        told["gestaltung"] = "Die gewünschte Gestaltung war so nicht lesbar zu setzen, sie ist jetzt einfacher"
+    if found["satz"]:
+        told["prüfen"] = found["satz"]
+    return data, content, used, told
+
+
 def _create(app, args, scope):
     """Datei erzeugen (PDF, Word, Excel, CSV, Text) und als Dokument ablegen."""
     from .make import beside_tables, make
@@ -119,29 +298,14 @@ def _create(app, args, scope):
     if not content.strip():
         raise OperationError("Es fehlt der Inhalt: content oder aus (vorhandenes Dokument)")
     look, told = args.get("aussehen") or "", {}
+
+    def load(ref: str) -> bytes:
+        return app.documents.original(scope, _current(app, scope, ref)["document_id"])[1]
     try:
         if fmt in ("pdf", "docx"):
-            from .letter import complete, faults, gaps, parts, without_remarks
-            from .look import NoLook
-            letter, model = bool(parts(content)), _current(app, scope, args["vorlage"])["document_id"] if args.get("vorlage") else None
-            if letter:
-                content, dropped = without_remarks(content)
-                told = ({"weggelassen": f"Hinter der Unterschrift stand noch etwas, das nicht in den Brief gehört: {clip(dropped, 300)}"} if dropped else {})
-            if model:
-                look = _look_of(app, scope, model, fmt == "pdf") + ("\n.text {text-align: justify}" if letter else "") + "\n" + look
-                if letter and not args.get("aus") and model == own_letter(app, scope):
-                    content = complete(content, _letter_text(app, scope, model), _today())
-            elif letter and (mine := own_letter(app, scope)):
-                try:
-                    look = _look_of(app, scope, mine, fmt == "pdf") + "\n.text {text-align: justify}\n" + look
-                    if not args.get("aus"):
-                        content = complete(content, _letter_text(app, scope, mine), _today())
-                    told["aussehen_wie"] = f"{mine} {(app.documents.manifest(scope, mine) or {}).get('title', '')}".strip()
-                except NoLook as exc:
-                    log.info("Gestaltung von %s nicht übernommen: %s", mine, exc)
-            if letter and (bad := faults(content) + (gaps(content) if "aussehen_wie" in told else [])):
-                told["prüfen"] = bad
-        data = make(fmt, content, look, lambda ref: app.documents.original(scope, _current(app, scope, ref)["document_id"])[1])
+            data, content, look, told = _letter(app, args, scope, fmt, content, load) or _printed(app, args, scope, fmt, content, load)
+        else:
+            data = make(fmt, content, look, load)
     except ValueError as exc:
         raise OperationError(str(exc)) from exc
     if fmt == "xlsx":  # Ergebnisse der Formeln gleich mitspeichern, sonst zeigt die Vorschau auf dem Handy leere Zellen
@@ -150,7 +314,9 @@ def _create(app, args, scope):
             data = recalc(data)[0]
         except OSError as exc:
             log.info("Formeln nicht vorgerechnet: %s", exc)
-    q = app.documents.receive(scope, f"{stem}.{fmt}", data, {"channel": "erstellt"})
+    if args.get("gleicht") and fmt == "pdf" and _same_sheet(args["gleicht"], data):  # nur neu gesetzt, und es kam dasselbe heraus: keine neue Fassung
+        return OpResult({"document_id": args["ersetzt"], "datei": f"{stem}.{fmt}", "unverändert": True, **{k: v for k, v in told.items() if k == "prüfen"}}, target_ref=f"documents/manifests/{args['ersetzt']}.yaml")
+    q = app.documents.receive(scope, f"{stem}.{fmt}", data, {"channel": "erstellt", **({"muster": True} if args.get("muster") else {})})
     try:
         r = app.documents.process(scope, q, title=stem.replace("_", " "), replaces=args.get("ersetzt", "" if args.get("eigenes") else None))
     except ParseError as exc:
@@ -165,6 +331,13 @@ def _create(app, args, scope):
         pages = {"seiten": pymupdf.open("pdf", data).page_count}
     pages |= told
     return OpResult({"document_id": r.document_id, "datei": f"{stem}.{fmt}", **pages, **({"ersetzt": new["supersedes"]} if new.get("supersedes") else {})}, target_ref=f"documents/manifests/{r.document_id}.yaml")
+
+
+def _same_sheet(a: bytes, b: bytes) -> bool:
+    """Sehen zwei PDFs gleich aus?"""
+    import pymupdf
+    x, y = pymupdf.open("pdf", a), pymupdf.open("pdf", b)
+    return len(x) == len(y) and all(p.get_text() == q.get_text() and p.get_pixmap(dpi=60).samples == q.get_pixmap(dpi=60).samples for p, q in zip(x, y))
 
 
 def _typed(text: str) -> tuple[list, list[list]]:
@@ -225,11 +398,21 @@ def _edit(app, args, scope):
     old = app.documents.source(scope, m["document_id"])
     if fmt == "xlsx" and args.get("anhaengen") and any(x.strip() and not x.lstrip().startswith("|") for x in args["anhaengen"].splitlines()):
         raise OperationError("In eine Tabelle passen nur Zeilen der Form | A | B |, anderer Text ginge verloren")
-    text = apply_edits(args.get("neuer_inhalt") or old, args)
-    if text.strip() == old.strip():
-        raise OperationError("Keine Änderung angegeben")
-    res = _create(app, {"filename": m["filename"], "format": fmt, "content": text, "aussehen": app.documents.source_look(scope, m["document_id"]), "ersetzt": m["document_id"]}, scope)
+    text, again = apply_edits(args.get("neuer_inhalt") or old, args), bool(args.get("neu_setzen"))
+    if text.strip() == old.strip() and not again:
+        raise OperationError("Keine Änderung angegeben. Nur neu setzen: neu_setzen=true")
+    from .brief import split
+    look, more = app.documents.source_look(scope, m["document_id"]), {}
+    if args.get("aussehen"):
+        look, more = args["aussehen"], {"eigene_gestaltung": True}
+    elif fmt in ("pdf", "docx") and (home := letter_home(app, scope)) and (b := split(text, home)):
+        look = look if look.startswith(BY_CHOICE) else ""  # Briefe folgen dem eigenen Brief: Eine früher misslungene Gestaltung wird nicht weitergereicht
+        more = {"datum": b.datum} if b.datum and (was := split(old, home)) and was.datum != b.datum else {}  # ausdrücklich so geändert
+    new = {"filename": m["filename"], "format": fmt, "content": text, "ersetzt": m["document_id"], "muster": bool(args.get("muster")), **({"aussehen": look} if look else {}), **more}
+    res = _create(app, {**new, "gleicht": data} if again else new, scope)
     if res.data["document_id"] == m["document_id"]:
+        if again:
+            return res
         raise OperationError("Die Datei sieht danach genauso aus wie vorher, geändert ist nichts")
     return res
 
@@ -320,26 +503,41 @@ def _hide(app, args, scope):
                     target_ref=f"documents/manifests/{m['document_id']}.yaml")
 
 
+def _there(app, args, scope, since):
+    """Nach einem Absturz mitten im Schreiben: Steht die Datei, die aus genau diesem Aufruf entstand, schon da?"""
+    mark = payload_hash(args)
+    for m in sorted(app.documents.list(scope), key=lambda m: int(m["document_id"][1:]), reverse=True)[:20]:
+        if any((p.get("source") or {}).get("aufruf") == mark and p.get("received_at", "") >= since for p in m.get("provenance") or []):
+            return {"document_id": m["document_id"], "datei": m["filename"], **({"ersetzt": m["supersedes"]} if m.get("supersedes") else {})}
+    return None
+
+
+def _steps(args, r):
+    """Zurückdrehen heißt hier: ausblenden, und die Fassung davor gilt wieder."""
+    return [{"art": "dokument", "id": r["document_id"], "vorher": None, "nachher": {"superseded_by": None}}]
+
+
 def register(ex) -> None:
     ex.register(Operation("document.create", {
         "type": "object", "required": ["filename", "format"], "additionalProperties": False,
         "properties": {"filename": {"type": "string", "minLength": 1, "maxLength": 100}, "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
                        "content": {"type": "string", "minLength": 1, "maxLength": 60000}, "aus": {"type": "string", "pattern": r"^D\d+$"},
-                       "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
-        _create, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+                       "vorlage": {"type": "string", "pattern": r"^D\d+$"}, "eigenes": {"type": "boolean"}, "ersetzt": {"type": "string", "pattern": r"^D\d+$"}, "eigene_gestaltung": {"type": "boolean"}, "muster": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}}},
+        _create, roles={"owner", "runtime", "system", "shared"}, repeatable=True, applied=_there, steps_of=_steps,
+        side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.chart", {
         "type": "object", "required": ["titel"], "additionalProperties": False,
         "properties": {"titel": {"type": "string", "minLength": 1, "maxLength": 160}, "art": {"enum": KINDS}, "daten": {"type": "string", "maxLength": 20000}, "einheit": {"type": "string", "maxLength": 20},
                        "dataset_ids": {"type": "array", "maxItems": 4, "items": {"type": "string", "pattern": r"^T\d+$"}}, "sql": {"type": "string", "maxLength": 4000}}},
-        _chart, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+        _chart, roles={"owner", "runtime", "system", "shared"}, repeatable=True, applied=_there, steps_of=_steps, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.edit", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "neuer_inhalt": {"type": "string", "maxLength": 60000},
-                       "anhaengen": {"type": "string", "maxLength": 20000},
+                       "anhaengen": {"type": "string", "maxLength": 20000}, "neu_setzen": {"type": "boolean"}, "muster": {"type": "boolean"}, "aussehen": {"type": "string", "maxLength": 3000}, "eigene_gestaltung": {"type": "boolean"},
                        "ersetzen": {"type": "array", "maxItems": 20, "items": {
                            "type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                                "alt": {"type": "string", "minLength": 2, "maxLength": 4000}, "neu": {"type": "string", "maxLength": 4000}}}}}},
-        _edit, roles={"owner", "runtime", "system", "shared"}, repeatable=True, side_effects=["documents/originals", "documents/manifests"]))
+        _edit, roles={"owner", "runtime", "system", "shared"}, repeatable=True, applied=_there, side_effects=["documents/originals", "documents/manifests"]))
     ex.register(Operation("document.hide", {
         "type": "object", "required": ["document_id"], "additionalProperties": False,
         "properties": {"document_id": {"type": "string", "pattern": r"^D\d+$"}, "zurueck": {"type": "boolean"}}},

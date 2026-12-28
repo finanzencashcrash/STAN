@@ -16,6 +16,8 @@ from stan.documents.make import make
 from stan.documents.parsers import parse
 from stan.sandbox import add_document
 from stan.services import flow
+from stan.services.flow import report, run_skill
+from stan.services.skills import SkillError
 from stan.services.worker import Worker
 from stan.util import BERLIN
 
@@ -1153,23 +1155,35 @@ def test_whole_list_is_worked_off_in_the_background(e):
     _drain(e)
     said = "\n".join(e.wa.texts)
     assert "Excel und Berichten" in seen[0] and "Kennzahlen" in seen[1] and "Hafen AG" not in seen[0]  # je Eintrag die ganze Anzeige, nur diese
-    assert "2 von 3 erledigt" in said and "Der Anzeige fehlt der Ansprechpartner" in said and "Anschreiben, 3 von 3" in said
+    assert "2 von 3 erledigt" in said and "nicht mitgeschickt" in said and "Der Anzeige fehlt der Ansprechpartner" in said and len(e.wa.texts) == 1  # eine Meldung am Ende, nicht je Eintrag eine
+    assert len(e.wa.files) == 2
     assert not e.app.ledger.unfinished() or all(t.kind != "work_list" for t in e.app.ledger.unfinished().values())
 
 
 def test_list_survives_restart_and_can_be_stopped(e, monkeypatch):
     from stan.services import worklist
     ran = []
-    monkeypatch.setattr(worklist, "_run_item", lambda app, p, entry, item, nr, hb, save: ran.append(item) or {"ok": True, "text": "ok", "files": []})
-    add = lambda done: e.app.ledger.add("work_list", {"title": "Liste", "items": ["a", "b", "c"], "instruction": "tu was", "skill": None, "done": done})  # noqa: E731
-    add([{"state": "läuft"}])  # mitten im ersten Eintrag abgestürzt
+
+    def work(self, i, entry, after=lambda: None):
+        ran.append(self.p["items"][i])
+        after()
+        entry.update(state="erledigt", text="ok")
+        return True
+    monkeypatch.setattr(worklist.Batch, "_work", work)
+    add = lambda **k: e.app.ledger.add("work_list", {"title": "Liste", "items": ["a", "b", "c"], "instruction": "tu was", "skill": None, **k})  # noqa: E731
+    add(done=[{"state": "läuft"}])  # aus der früheren Fassung, mitten im ersten Eintrag abgestürzt
     _drain(e)
     assert ran == ["b", "c"] and "2 von 3 erledigt" in e.wa.texts[-1] and "unterbrochen" in e.wa.texts[-1]
     ran.clear()
-    tid = add([])
-    monkeypatch.setattr(worklist, "_run_item", lambda app, p, entry, item, nr, hb, save: ran.append(item) or e.app.ledger.want_stop(tid) or {"ok": True, "text": "ok", "files": []})
+    tid = add()
+    monkeypatch.setattr(worklist.Batch, "_work", lambda self, i, entry: work(self, i, entry, lambda: e.app.ledger.want_stop(tid)))
     _drain(e)
-    assert ran == ["a"] and "angehalten, 1 von 3" in e.wa.texts[-1]
+    assert ran == ["a"] and "angehalten, 1 von 3" in e.wa.texts[-1] and e.app.ledger.heal() == 0
+    assert "Steht still" in __import__("stan.agent.broker", fromlist=["x"]).running_block(e.app, e.conv())
+    monkeypatch.setattr(worklist.Batch, "_work", work)
+    r = run_tool(TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[]), "background_tasks", {"was": "nachholen"})  # „mach weiter“
+    _drain(e)
+    assert "Liste" in r and ran == ["a", "b", "c"] and "3 von 3 erledigt" in e.wa.texts[-1]
 
 
 def test_unattended_run_cannot_open_private_results_of_the_chat(e):
@@ -1474,3 +1488,53 @@ def test_reopened_mail_counts_as_private(e):
     job.start(e.app, "Lies weiter", e.conv(), kept=[mail, page], private=True)
     p = next(t for t in e.app.ledger.unfinished().values() if t.kind == "job").payload
     assert p["urls"] == ["https://firma.example/a"]
+
+
+# ---------------- Umgebaut und kaputt: Die Arbeit wird trotzdem fertig ----------------
+def _wf(*steps, **kw):
+    return {"name": "brief-ablauf", "title": "Brief schreiben", "goal": "Einen Brief schreiben und ablegen", "input": "Anzeige", "steps": list(steps), **kw}
+
+
+WRITE = {"title": "Schreiben", "instruction": "Schreib den Text."}
+FILE = {"title": "Datei", "tool": "create_file", "bind": {"filename": "=Notiz", "format": "=md", "content": "schritt1"}}
+
+
+def test_a_rebuilt_workflow_that_gets_stuck_does_not_stop_the_work(e):
+    e.app.skills.save(_wf(WRITE, FILE))
+    e.app.llm.answers = ["Guter Text."]
+    assert not run_skill(e.app, "owner", "brief-ablauf", "Stelle A", state={})["error"]
+    e.app.skills.save(_wf(WRITE, {"title": "Quelle", "tool": "read_document", "bind": {"document_id": "=D999"}}, FILE))  # umgebaut: das Dokument gibt es nicht
+    n, st = len(e.app.documents.list("owner")), {}
+    e.app.llm.answers = ["Neuer Text.", "Neuer Text."]
+    res = run_skill(e.app, "owner", "brief-ablauf", "Stelle B", state=st)
+    assert not res["error"] and "Fassung 2" in res["hinweis"] and "Fassung 1" in res["hinweis"] and "Fassung 2" in report(res)
+    assert len([m for m in e.app.documents.list("owner") if m["title"] == "Notiz"]) == 2 and len(e.app.documents.list("owner")) > n
+    e.app.llm.answers = ["Dritter Text."]  # beim nächsten Mal gleich mit der bewährten Fassung, ohne Umweg und ohne die Meldung zu wiederholen
+    res = run_skill(e.app, "owner", "brief-ablauf", "Stelle C", state={})
+    assert not res["error"] and not res.get("hinweis") and not e.app.llm.answers
+    e.app.skills.save(_wf(WRITE, FILE, title="Brief schreiben, neu"))  # repariert: Die neue Fassung gilt sofort
+    e.app.llm.answers = ["Vierter Text."]
+    assert run_skill(e.app, "owner", "brief-ablauf", "Stelle D", state={})["title"] == "Brief schreiben, neu"
+
+
+def test_the_old_version_is_not_tried_when_it_cannot_help(e):
+    e.app.skills.save(_wf(WRITE, FILE))
+    e.app.llm.answers = ["Guter Text."]
+    run_skill(e.app, "owner", "brief-ablauf", "Stelle A", state={})
+    e.app.skills.save(_wf({**WRITE, "instruction": "Schreib den Text neu."}, FILE))
+    e.app.llm.answers = ["FEHLT: die Anzeige"]
+    res = run_skill(e.app, "owner", "brief-ablauf", "Hallo", state={})
+    assert "die Anzeige" in res["error"] and not res.get("hinweis") and e.app.skills.usable("brief-ablauf")["version"] == 2
+
+
+def test_a_step_that_cannot_work_is_refused_when_saving(e):
+    for step, why in (({**FILE, "bind": {**FILE["bind"], "inhalt": "schritt1"}}, "kennt inhalt nicht"), ({"title": "Datei", "tool": "create_file", "bind": {"filename": "=Notiz"}}, "es fehlt")):
+        with pytest.raises(SkillError, match=why):
+            e.app.skills.save(_wf(WRITE, step))
+
+
+def test_a_damaged_workflow_file_falls_back_to_the_last_readable_version(e):
+    e.app.skills.save(_wf(WRITE, FILE))
+    e.app.skills.save(_wf({**WRITE, "title": "Neu"}, FILE))
+    e.app.skills._path("brief-ablauf").write_text('{"name": "brief-abl')
+    assert e.app.skills.get("brief-ablauf")["version"] == 1

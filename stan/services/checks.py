@@ -321,7 +321,7 @@ def report_schema(max_chars: int = 3500, suggest: bool = False) -> dict:
         "action": {"const": "report"}, "relevant": {"type": "boolean"}, "text": {"type": "string", "maxLength": max_chars}, **({"suggest": SUGGEST} if suggest else {})}}
 
 
-CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True), limits=LIMITS, rounds=12)
+CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True), limits=LIMITS, rounds=12, without=frozenset({"work_list"}))
 
 
 def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", evidence: str = "") -> dict:

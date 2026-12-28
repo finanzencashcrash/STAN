@@ -27,6 +27,16 @@ IGNORE_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".swp", "~")
 ORDERED = {"job": "Auftrag", "work_list": "Liste", "skill_run": "Ablauf", "research": "Recherche", "make_cards": "Lernkarten", "statement": "Kontoauszug"}
 
 
+def milestones(p) -> int:
+    """Wie weit eine Aufgabe ist: fertige Einträge einer Liste zählen viel, einzelne Schritte und Runden wenig. Wächst das, geht es voran."""
+    if isinstance(p, list):
+        return sum(map(milestones, p))
+    if not isinstance(p, dict):
+        return 0
+    return (1000 * (p.get("state") in ("erledigt", "zurück")) + 10 * p.get("mal", 0) * isinstance(p.get("mal"), int) + 20 * bool(p.get("plan")) + 20 * bool(p.get("doc")) + 5 * (p["round"] if isinstance(p.get("round"), int) else 0)
+            + sum(len(p[k]) for k in ("outputs", "log") if isinstance(p.get(k), list)) + sum(milestones(p[k]) for k in ("stand", "unterlauf", "run") if k in p))
+
+
 class Worker:
     def __init__(self, app, interval_s: float = 5.0):
         self.app = app
@@ -177,6 +187,8 @@ class Worker:
     def failed(self, task, lease, error: str, wait_s: int) -> None:
         """Noch einmal versuchen oder hängen lassen. Was der Owner selbst beauftragt hat, verschwindet dabei nie wortlos."""
         app = self.app
+        if task.max_attempts > 1 and self._moved_on(task, lease):  # seit dem letzten Fehler ging es voran: Das ist ein neuer Fehler, nicht derselbe noch einmal
+            return app.ledger.finish(lease, "retry_wait", error=error, retry_after_s=wait_s, progress=True)
         final = task.attempts >= task.max_attempts
         if final and app.selfcheck.rescue(task, lease, error):
             return
@@ -189,11 +201,26 @@ class Worker:
             from .tasks import Run
             Run(app, task, lease).tell("Das hat leider nicht geklappt. Schick es mir bitte noch einmal, am besten den Text der Anzeige statt des Links." if task.kind == "skill_run" else "Das hat leider nicht geklappt. Versuch es bitte später noch einmal.")
 
+    def _moved_on(self, task, lease) -> bool:
+        """Kam die Aufgabe seit dem letzten Fehler weiter? Sonst legten ein paar kurze Ausfälle, über Stunden verteilt, einen langen Auftrag still."""
+        now = self.app.ledger.get(task.task_id)
+        far = milestones(now.payload) if now else 0
+        if far <= (now.payload.get("fehler_bei", 0) if now else 0):
+            return False
+        now.payload["fehler_bei"] = task.payload["fehler_bei"] = far
+        self.app.ledger.save_payload(lease, now.payload)
+        return True
+
     def _gave_up(self, task, error: str) -> None:
         app, p, tried = self.app, task.payload, task.payload.get("rettung")
         what = first_of(p, "title", "goal", "topic", "name", "document_id")
+        key = f"hängt:{task.task_id}"
+        if not tried and app.db.one("SELECT 1 FROM meta WHERE key=?", (key,)):  # schon gesagt: Weitere Versuche laufen still, bis es klappt
+            return
+        with app.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, iso()))
         again = (f"Ich habe es {tried}-mal auf anderem Weg versucht und komme allein nicht weiter. Im Anhang ist ein Fehlerbericht ohne private Inhalte, den du Claude schicken kannst." if tried
-                 else "Ich versuche es in ein paar Stunden von selbst noch einmal." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll.")
+                 else "Ich versuche es in einer Stunde von selbst noch einmal, der Stand ist gespeichert." if task.max_attempts > 1 else "Sag Bescheid, wenn ich es noch einmal versuchen soll.")
         notes = "\n\nBis dahin:\n" + clip("\n".join(p["notes"]), 2500) if p.get("notes") else ""
         app.channels.notify_owner(f"{ORDERED[task.kind]} „{clip(' '.join(what.split()), 90)}“ hängt: {clip(error, 200)}. {again}{notes}",
                                   files=[app.selfcheck.report(f"Auftrag gescheitert: {error}", app.ledger.get(task.task_id))] if tried else None)

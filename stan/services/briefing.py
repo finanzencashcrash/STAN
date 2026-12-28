@@ -11,6 +11,7 @@ import re
 from datetime import date, datetime
 
 from ..documents.pipeline import UNREADABLE
+from ..ops.ledger import PAUSED
 from ..paths import safe_write_bytes
 from ..util import BERLIN, first, parse_iso, read_yaml, sha256_bytes, utcnow
 
@@ -61,7 +62,7 @@ def open_loops(app, horizon_days: int = 14) -> dict:
         if m.get("status") in UNREADABLE and _news_today(app, f"dokument:{m['document_id']}", today.isoformat()):
             out["dokumente_prüfen"].append(f"{m['document_id']} {m.get('title')}" + (f" ({m['warnings'][0]})" if m.get("warnings") else ""))
     for t in app.ledger.list("blocked", 20) + app.ledger.list("outcome_unknown", 20):
-        if t.scope != "owner" or t.kind in OWN_UPKEEP or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
+        if t.scope != "owner" or t.kind in OWN_UPKEEP or (t.last_error or "").startswith(PAUSED) or (app.ledger.healing(t) and t.kind not in ORDERED) or not _news_today(app, t.task_id, today.isoformat()):
             continue
         out["blockiert"].append(f"{task_title(app, t)}: {(t.last_error or 'Ausgang unklar')[:80]}")
     return out
@@ -86,7 +87,7 @@ def task_title(app, t) -> str:
         from .job import title
         name = f"{title(p)} (Runde {p['round']})"
     if t.kind == "work_list":
-        name = f"{p['title']}, {len(p.get('done') or [])} von {len(p['items'])} angefangen"
+        name = f"{p['title']}, {sum(e.get('state') in ('erledigt', 'zurück') for e in p.get('stand') or [])} von {len(p['items'])} fertig"
     name = name or p.get("topic") or p.get("name") or p.get("mail")
     return f"{label} „{name}“" if name else label
 

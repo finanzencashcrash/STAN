@@ -22,6 +22,8 @@ class FakeLLM:
         self.json_max_tokens: list = []
         self.means: dict = {}
         self.last = None
+        self.plans: list = []  # wie die Listenabarbeitung vorgehen soll; ohne Vorgabe läuft jeder Eintrag frei mit Werkzeugen
+        self.faults: list = []  # was die Endkontrolle bemängelt, je Prüfung eine Liste
         self.verdicts: list = []  # was die Selbstkontrolle sagt; ohne Vorgabe ist alles in Ordnung
 
     # Was das (gespielte) Modell auf eine offene Frage hin versteht; alles nicht Genannte ist eine Antwort
@@ -38,6 +40,11 @@ class FakeLLM:
             ask = next(k for k in ("voran", "erfuellt", "lehren") if k in props)
             i = next((i for i, v in enumerate(self.verdicts) if ask in v), None)
             return self.verdicts.pop(i) if i is not None else {"voran": {"voran": True, "grund": "", "anderer_weg": ""}, "erfuellt": {"erfuellt": True, "fehlt": []}, "lehren": {"lehren": []}}[ask]
+        if "vorgehen" in props and "pruefpunkte" in props:
+            plan = {"ziel": "", "art": "werkzeuge", "unterlagen": [], "vorgehen": "", "pruefpunkte": [], "format": "", "gestaltung": "", "entwurf": False, "anhaenge": []}
+            return {**plan, **(self.plans.pop(0) if self.plans else {})}
+        if "maengel" in props:  # Endkontrolle eines Listeneintrags: ohne Vorgabe nichts zu beanstanden
+            return {"maengel": self.faults.pop(0) if self.faults else []}
         self.calls.append(("json", messages, schema))
         self.json_max_tokens.append(max_tokens)
         if not self.steps:
@@ -64,8 +71,9 @@ class FakeLLM:
 
 @pytest.fixture(autouse=True)
 def own_home(tmp_path_factory, monkeypatch):
-    """Kein Test schreibt in das echte Benutzerverzeichnis."""
+    """Kein Test schreibt in das echte Benutzerverzeichnis oder fragt das echte Internet."""
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("heim")))
+    monkeypatch.setattr("stan.documents.fonts._fetched", lambda app, family: False)  # und keiner holt Schriften aus dem Netz
 
 
 @pytest.fixture

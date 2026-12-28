@@ -21,7 +21,7 @@ from pathlib import Path
 from .. import PIPELINE_VERSION, schemas
 from ..ops import undo
 from ..paths import check_scope, safe_read_bytes, safe_write_bytes
-from ..util import compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
+from ..util import CALL, compact_ids, dump_yaml, iso, new_id, read_yaml, sha256_bytes
 from . import more, parsers
 from .catalog import Catalog
 from .parsers import ParseError, parse, sniff_kind
@@ -120,6 +120,7 @@ class DocumentService:
         if len(data) > MAX_BYTES:
             raise ParseError(f"Datei zu groß ({len(data) // 1_048_576} MB)")
         qref = new_id("q")
+        source = {**source, **({"aufruf": CALL.get()} if CALL.get() else {})}
         base = self.L.quarantine_dir(scope)
         base.mkdir(parents=True, exist_ok=True)
         safe_write_bytes(base, f"{qref}.bin", data, exclusive=True, mode=0o600)

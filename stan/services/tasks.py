@@ -45,6 +45,13 @@ class Run:
         """Nächste Runde oder fertig. Zwischen zwei Runden kommen auch andere Aufgaben an die Reihe."""
         self.app.ledger.finish(self.lease, "ready" if more else "done", result=None if more else result, uncounted=more, progress=more)
 
+    def went(self, how: str) -> None:
+        """weiter, fertig oder pause: Bei pause bleibt der Stand liegen, „weiter“ holt ihn wieder hervor."""
+        if how == "pause":
+            self.app.ledger.pause(self.lease, "Der Stand ist gespeichert, „mach weiter“ setzt genau dort fort")
+        else:
+            self.more(how == "weiter")
+
     def tell(self, text: str | None, about: str = "", kind: str = "reminders", **how) -> None:
         """Wer es bestellt hat, bekommt das Ergebnis: der Owner oder die Person, in deren Bereich es entstanden ist."""
         if text and self.task.scope != "owner":
@@ -119,13 +126,13 @@ def _application(r: Run) -> None:
 @handles("job")
 def _job(r: Run) -> None:
     from .job import step
-    r.more(step(r.app, r.task, r.lease))
+    r.went(step(r.app, r.task, r.lease))
 
 
 @handles("work_list")
 def _work_list(r: Run) -> None:
     from .worklist import step
-    r.more(step(r.app, r.task, r.lease))
+    r.went(step(r.app, r.task, r.lease))
 
 
 @handles("check_run")

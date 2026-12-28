@@ -71,7 +71,8 @@ def _manifest_locked(data: bytes) -> bool:
 
 def boxed(d: str, *show: str) -> list[str]:
     """Davor gesetzt läuft ein Befehl ohne Netz und sieht von den Dateien des Owners nur den Ordner d, dazu lesend, was in show steht. Leer, wo es das nicht gibt."""
-    bwrap = shutil.which("bwrap")
+    from .fonts import folder
+    bwrap, show = shutil.which("bwrap"), (*show, *([str(folder())] if folder().is_dir() else []))  # nachgeholte Schriften gehören dazu
     cmd = [bwrap or "", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", str(Path.home()), "--tmpfs", "/tmp", "--bind", d, d, *(x for s in show for x in ("--ro-bind", s, s)),
            "--unshare-net", "--die-with-parent", "--new-session"]
     return cmd if bwrap and subprocess.run([*cmd, "true"], capture_output=True, timeout=20).returncode == 0 else []

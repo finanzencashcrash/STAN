@@ -8,7 +8,8 @@ import pymupdf
 import pytest
 
 from conftest import ingest
-from stan.documents import letter, look, make
+from stan.agent.tools import TurnContext, run_tool
+from stan.documents import brief, letter, look, make
 from stan.services.flow import _changed, run_skill
 
 BODY = ["Mit großem Interesse habe ich Ihre Ausschreibung gelesen. Als Assistenz im Projektmanagement habe ich in den letzten drei Jahren Termine, Budgets und Abstimmungen für mehrere "
@@ -20,16 +21,16 @@ END = "\n\nMit freundlichen Grüßen\n\nMax Beispiel"
 LETTER = HEAD + "\n\n".join(BODY) + END
 
 
-def reference() -> bytes:
+def reference(face: str = "serif", more: str = "", size: float = 11.5) -> bytes:
     """Ein eigener Brief mit Farbe, Linie, Datum rechts und Blocksatz."""
-    css = ("body{font-family:serif;font-size:11.5pt;line-height:1.4;margin:0} p{margin:0 0 10pt 0} .n{font-size:22pt;color:#1f4e79;margin:0} .k{font-size:9pt;margin-bottom:40pt}"
-           ".d{text-align:right}.b{font-size:13pt;color:#1f4e79;margin:14pt 0}.t{text-align:justify}.u{margin-top:36pt}")
+    css = (f"body{{font-family:{face};font-size:{size}pt;" + "line-height:1.4;margin:0} p{margin:0 0 10pt 0} .n{font-size:22pt;color:#1f4e79;margin:0} .k{font-size:9pt;margin-bottom:40pt}"
+           ".d{text-align:right}.b{font-size:13pt;color:#1f4e79;margin:14pt 0}.t{text-align:justify" + more + "}.u{margin-top:36pt}")
     html = ("<p class=n>Max Beispiel</p><p class=k>Musterweg 1 | 24103 Kiel | 0431 555010</p><p>Nordbau GmbH<br/>Frau Petersen<br/>24114 Kiel</p><p class=d>Kiel, 3. März 2026</p>"
             "<p class=b><b>Bewerbung als Projektassistenz</b></p><p>Sehr geehrte Frau Petersen,</p>" + "".join(f"<p class=t>{x}</p>" for x in BODY)
             + "<p>Mit freundlichen Grüßen</p><p class=u>Max Beispiel</p>")
     buf, page = io.BytesIO(), pymupdf.paper_rect("a4")
     w = pymupdf.DocumentWriter(buf)
-    story, dev = pymupdf.Story(html, user_css=css), w.begin_page(page)
+    story, dev = pymupdf.Story(f'<html lang="de"><body>{html}</body></html>', user_css=css), w.begin_page(page)
     story.place(page + (75, 50, -65, -50))
     story.draw(dev)
     w.end_page()
@@ -99,6 +100,60 @@ def test_new_letter_looks_like_the_reference():
     assert len(page.get_drawings()) >= 2 and "Petersen" not in page.get_text() and "Musterweg 1 | 24103 Kiel" in page.get_text()
 
 
+def _lines_of(data):
+    return [(round(ln["box"][0], 1), round(ln["spans"][0]["origin"][1], 1), look._said(ln)) for ln in look._lines(pymupdf.open("pdf", data)[0], 0)]
+
+
+@pytest.mark.parametrize("face", ["serif", "sans-serif"])
+def test_the_own_letter_comes_out_line_by_line_the_same(app, face):
+    """Regression (28.12.): Schrift, Größe, Trennung und Abstände waren jeweils fast richtig, und zusammen sah der Brief anders aus als das Vorbild."""
+    ref = reference(face, ";hyphens:auto", 10.56)
+    ingest(app, "Anschreiben_Nordbau.pdf", ref)
+    r = json.loads(run_tool(TurnContext(app, None, "owner", "runtime", 3000, touched_docs=[]), "create_file", {"filename": "Neu", "format": "pdf", "content": look.as_text(ref).replace("3. März 2026", "27. Dezember 2026")}))
+    a, b = _lines_of(ref), _lines_of(app.documents.original("owner", r["ergebnis"]["document_id"])[1])
+    assert any(x[2].endswith("-") for x in a) and len(a) == len(b) and "prüfen" not in r["ergebnis"]
+    for old, new in zip(a, b):
+        assert (new[2].lower() == old[2].lower() or "Kiel, " in old[2]) and abs(old[1] - new[1]) < 1 and (abs(old[0] - new[0]) < 0.5 or "Kiel, " in old[2]), (old, new)
+
+
+def test_missing_font_is_fetched_once_and_twins_step_in(app, monkeypatch, tmp_path):
+    import httpx
+    from stan.documents import fonts
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(fonts, "_installed", lambda family: {})
+    monkeypatch.setattr(fonts, "_tried", {})
+    asked, data = [], b"\0\1\0\0" + b"x" * 6000
+
+    def answer(req):
+        asked.append(str(req.url))
+        if "Calibri" in asked[-1]:
+            return httpx.Response(400)
+        return httpx.Response(200, content=data) if "gstatic" in asked[-1] else httpx.Response(200, text="".join(
+            f"@font-face {{font-style: {s}; font-weight: {w}; src: url(https://fonts.gstatic.com/{s}{w}.ttf)}}" for w in (400, 700) for s in ("normal", "italic")))
+    app.http_transport = httpx.MockTransport(answer)
+    fonts.provide(app, 'body {font-family: "Lato", sans-serif}')
+    assert len(fonts.files("Lato")) == 4 and str(tmp_path) in fonts.files("Lato")["bold", "normal"]
+    n = len(asked)
+    fonts.provide(app, 'body {font-family: "Lato", sans-serif}')
+    assert len(asked) == n and not any("Beispiel" in x for x in asked)
+    fonts.provide(app, 'body {font-family: "Calibri", sans-serif}')
+    assert "Carlito-normal" in fonts.files("Calibri")["normal", "normal"]
+    app.http_transport = httpx.MockTransport(lambda req: httpx.Response(503))
+    fonts.provide(app, 'body {font-family: "Roboto", sans-serif}')  # kein Netz: es geht weiter
+    assert fonts.files("Roboto") == {}
+
+
+def test_a_look_that_cannot_be_set_is_never_replaced_silently(app, monkeypatch):
+    ingest(app, "Anschreiben_Nordbau.pdf", reference())
+    real = brief.sheet
+    monkeypatch.setattr(brief, "sheet", lambda data, text, css="", letter=False: real(data, text, css, letter) | ({"satz": ["auf dem Blatt fehlt Text: pflege"]} if "background" in css else {}))
+    r = json.loads(run_tool(TurnContext(app, None, "owner", "runtime", 3000, touched_docs=[]), "create_file", {"filename": "Neu", "format": "pdf", "content": LETTER}))
+    css = look.rules(look.read(app.documents.original("owner", r["ergebnis"]["document_id"])[1], "x.pdf"))
+    assert "etwas anders aus" in str(r["ergebnis"]["prüfen"]) and css["betreff"]["color"] == "#1f4e79" and css["datum"]["text-align"] == "right"  # nur die Linie fehlt, alles andere bleibt
+
+
 def test_letter_that_runs_over_is_pulled_together():
     long = HEAD + "\n\n".join(BODY * 4 + BODY[:1]) + END
     assert len(pymupdf.open("pdf", make.to_pdf(long, make.LETTER.replace("11pt", "11.5pt")))) == 1
@@ -162,6 +217,7 @@ OWN = "Max Beispiel\nMusterweg 1 · 24103 Kiel\n+49 431 5550100 · max@example.o
 ME = "Max Beispiel\nMusterweg 1\n24103 Kiel\nTel.: +49 431 5550100\nE-Mail: max@example.org"
 REST = "Sehr geehrte Damen und Herren,\n\n" + BODY[0] + "\n\nDas passt zu mir.\n\nMit freundlichen Grüßen\n"
 TO = "Werft Kiel AG\n24143 Kiel"
+MINE = brief.home(OWN.split("\n"))
 
 
 @pytest.mark.parametrize("text", [
@@ -170,21 +226,23 @@ TO = "Werft Kiel AG\n24143 Kiel"
     f"# Max Beispiel\n\nMusterweg 1 | 24103 Kiel | +49 431 5550100 | max@example.org\n\n{TO}\n\nKiel, 27. Dezember 2026\n\n## Bewerbung als Controller\n\n{REST}\nMax Beispiel",
     f"{ME}\n\n{TO}\n\nKiel, 27. Dezember 2026\n\nBewerbung als Controller\n\n{REST}"])
 def test_every_way_to_write_the_head_gives_the_same_letter(text):
-    got = make.blocks(letter.complete(text, OWN, "27. Dezember 2026"))
+    b = brief.split(text, MINE)
+    got = make.blocks(brief.compose(b, MINE, "27. Dezember 2026"))
     flat = [make._plain(v) for _, v in got]
     role = look.roles([(x, False) for x in flat])
     by = dict(zip(role, flat))
     assert role == ["erster", "empfaenger", "datum", "betreff", "anrede", "text", "text", "gruss"] + ["unterschrift"] * ("\n" not in by["gruss"]), role
     assert by["erster"] == "Max Beispiel\nMusterweg 1 · 24103 Kiel\n+49 431 5550100 · max@example.org" and by["empfaenger"] == TO
     assert by["datum"] == "Kiel, 27. Dezember 2026" and by["betreff"] == "Bewerbung als Controller"
-    assert flat[-1].endswith("Max Beispiel") and not letter.gaps(letter.complete(text, OWN, "27. Dezember 2026"))
+    assert flat[-1].endswith("Max Beispiel") and not brief.missing(b) and not brief.wrong(b)
 
 
 def test_head_without_recipient_is_named_and_other_senders_stay():
-    bare = letter.complete(REST + "\nMax Beispiel", OWN, "27. Dezember 2026")
-    assert bare.startswith("Max Beispiel\nMusterweg") and letter.gaps(bare) == ["Empfänger fehlt", "Betreff fehlt"]
+    b = brief.split(REST + "\nMax Beispiel", MINE)
+    assert brief.compose(b, MINE, "27. Dezember 2026").startswith("Max Beispiel\nMusterweg") and brief.missing(b) == ["der Empfänger fehlt", "der Betreff fehlt"]
     moved = f"{ME.replace('max@example.org', 'neu@example.org')}\n\n{TO}\n\n27. Dezember 2026\n\n**Bewerbung**\n\n{REST}\nMax Beispiel"
-    assert "neu@example.org" in letter.complete(moved, OWN, "x") and "max@example.org" not in letter.complete(moved, OWN, "x")
+    whole = brief.compose(brief.split(moved, MINE), MINE, "27. Dezember 2026")
+    assert "neu@example.org" in whole and "max@example.org" not in whole
 
 
 def test_a_date_is_no_list():

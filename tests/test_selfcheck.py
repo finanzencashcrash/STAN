@@ -60,7 +60,7 @@ def test_no_progress_changes_the_course_and_then_ends_honestly(e):
     e.app.llm.steps = [x for i in range(3) for x in (_sum(60 + i), dict(GO_ON))]
     assert rounds(e, tid, 3).payload["stockt"] == 2
     e.app.llm.steps = [done("Zwei von drei Teilen stehen.", ["Teil drei geht nicht"])]
-    assert rounds(e, tid, 1).status == "done" and "Teil drei geht nicht" in e.wa.texts[-1]
+    assert rounds(e, tid, 1).status == "blocked" and "Teil drei geht nicht" in e.wa.texts[-1] and "Mach weiter" in e.wa.texts[-1]  # der Stand bleibt
 
 
 def test_progress_clears_the_hint(e):
@@ -90,14 +90,14 @@ def test_broken_order_tries_another_way_then_a_fresh_start_then_reports(e):
     e.app.llm.steps = [_sum(1), dict(GO_ON)]
     rounds(e, tid, 1)
     e.app.llm.verdicts = [{"voran": False, "grund": "", "anderer_weg": "Kleinere Teile."}]
-    for i in range(3 * 3):
+    for i in range(1 + 3 * 3):  # der erste Fehler nach einem Fortschritt zählt noch nicht
         assert ledger.get(tid).status != "blocked" and not e.wa.texts, i
         e.app.llm.steps = [cut] * 4
         ready(e)
         w.jobs()
-        if i == 2:
+        if i == 3:
             assert ledger.get(tid).payload["hinweis"] == "Kleinere Teile."
-        if i == 5:
+        if i == 6:
             assert "Neuanfang" in ledger.get(tid).payload["hinweis"]
     assert ledger.get(tid).status == "blocked" and "allein nicht weiter" in e.wa.texts[-1]
     name, data = e.wa.files[-1][0], e.wa.files[-1][1]

@@ -10,7 +10,6 @@ text (Fließtext), gruss, unterschrift, dazu b1, b2 … der Reihe nach. Ränder:
 from __future__ import annotations
 
 import re
-import subprocess
 from collections import Counter
 
 from . import apart
@@ -70,6 +69,13 @@ def roles(items: list[tuple[str, bool]], named: bool = False) -> list[str]:
     if out[last] == "empfaenger" and (items[last][1] or items[last][0].count("\n") < 2 and not re.search(r"\b\d{5}\b", items[last][0]) and out[:last].count("empfaenger")):
         out[last] = "betreff"
     return out
+
+
+def page_size(css: str) -> tuple[float, float]:
+    """Blattgröße der Vorlage, solange es A4 ist (manche Programme runden sie anders)."""
+    m = re.search(r"@page\s*\{[^}]*size\s*:\s*([\d.]+)pt ([\d.]+)pt", css or "")
+    w, h = (float(m[1]), float(m[2])) if m else (595.0, 842.0)
+    return (w, h) if abs(w - 595) < 4 and abs(h - 842) < 4 else (595.0, 842.0)
 
 
 def paper(css: str) -> str:
@@ -151,7 +157,7 @@ def _measured(data: bytes, filename: str) -> str:
     for ln in lines:
         for s in ln["spans"]:
             n = len(s["text"].strip())
-            count.update({("size", round(s["size"] * 2) / 2): n, ("font", _family(s)): n, ("color", s["color"]): n, "alles": n})
+            count.update({("size", round(s["size"], 2)): n, ("font", _family(s)): n, ("color", s["color"]): n, "alles": n})
     if count["alles"] < 40:
         raise NoLook(f"{filename} enthält keinen Text, an dem sich die Gestaltung ablesen ließe (Scan oder Bild)")
 
@@ -165,7 +171,7 @@ def _measured(data: bytes, filename: str) -> str:
         y0 = max(15.0, y0 - float(top[1]))
         own = own[1:]
     family = (f'"{face}", ' if face else "") + usual("font")
-    css = [f"@page {{margin: {y0:.0f}pt {page.width - x1:.0f}pt {min(page.height - y1, 85):.0f}pt {x0:.0f}pt}}",
+    css = [f"@page {{size: {page.width:.2f}pt {page.height:.2f}pt; margin: {y0:.2f}pt {page.width - x1 - 0.02:.2f}pt {min(page.height - y1, 85):.2f}pt {x0:.2f}pt}}",
            f"body {{font-family: {family}; font-size: {usual('size'):g}pt; line-height: {_spacing(lines, x0, x1):g}; color: #{usual('color'):06x}}}"]
     return "\n".join(css + own)
 
@@ -205,6 +211,22 @@ def first_lines(data: bytes) -> list[str]:
     return ["".join(s["text"] + (" " if len(ln["spans"]) > 1 and not s["text"].endswith(" ") else "") for s in ln["spans"]).strip() for ln in _lines(pymupdf.open("pdf", data)[0], 0)]
 
 
+def as_text(data: bytes) -> str:
+    """Der Text eines PDFs als Markdown: Absätze statt Zeilen, Hervorgehobenes fett. Für Dateien, deren Ausgangstext niemand aufgehoben hat."""
+    import pymupdf
+    from .letter import is_prose
+    out, doc = [], pymupdf.open("pdf", data)
+    for no in range(min(len(doc), 12)):
+        for p in _paragraphs(_lines(doc[no], no)):
+            lines = [x.strip() for x in p["text"].split("\n") if x.strip()]
+            if len(lines) > 1 and (is_prose(" ".join(lines)) and max(map(len, lines)) > 60):  # Fließtext: Zeilen verbinden, Trennungen am Zeilenende auflösen
+                text = re.sub(r"(?<=[a-zäöüß])[-\u00ad] (?!(?:und|oder|bzw|sowie|noch|wie|als)\b)(?=[a-zäöüß])", "", " ".join(lines))
+            else:
+                text = "\n".join(lines)
+            out.append(f"**{text}**" if text and "\n" not in text and _bold(p["spans"]) else text)
+    return "\n\n".join(x for x in out if x)
+
+
 def _bold(spans: list[dict]) -> bool:
     return all(s["flags"] & 16 or "bold" in s["font"].lower() for s in spans)
 
@@ -234,27 +256,8 @@ def _paragraphs(lines: list[dict]) -> list[dict]:
 def _face(font: str) -> str:
     """Name der Schriftart ohne Zusätze: „ABCDEF+Calibri-Bold“ -> „Calibri“, „ArialMT“ -> „Arial“, „TimesNewRomanPSMT“ -> „Times New Roman“."""
     name = re.sub(r"(PS)?(MT)?$", "", re.split(r"[-,]", font.split("+")[-1])[0])
-    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).strip()
+    name = re.sub(r"\s+(Regular|Roman|Book|Bold|Italic|Oblique)\b.*$", "", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).strip())
     return name if re.fullmatch(r"[A-Za-z][A-Za-z0-9 ]{2,40}", name) else ""
-
-
-def font_files(family: str) -> dict[tuple[str, str], str]:
-    """Dateien einer auf diesem PC vorhandenen Schrift, oder einer mit denselben Maßen (Carlito für Calibri). Leer, wenn es sie nicht gibt."""
-    twins = {"calibri": "carlito", "cambria": "caladea", "arial": "liberation sans", "helvetica": "liberation sans", "times new roman": "liberation serif", "courier new": "liberation mono",
-             "arimo": "liberation sans", "tinos": "liberation serif", "cousine": "liberation mono"}
-    out = {}
-    for weight in ("normal", "bold"):
-        for style in ("normal", "italic"):
-            try:
-                got = subprocess.run(["fc-match", "-f", "%{file}|%{family}", f"{family}:{'bold' if weight == 'bold' else 'regular'}:{'italic' if style == 'italic' else 'roman'}"],
-                                     capture_output=True, text=True, timeout=10).stdout
-            except (OSError, subprocess.TimeoutExpired):
-                return {}
-            file, _, names = got.partition("|")
-            if not {n.replace(" ", "").lower() for n in names.split(",")} & {x.replace(" ", "") for x in (family.lower(), twins.get(family.lower(), family.lower()))} or not file.lower().endswith((".ttf", ".otf")):
-                continue
-            out[weight, style] = file
-    return out if ("normal", "normal") in out else {}
 
 
 def _family(span: dict) -> str:
@@ -277,17 +280,59 @@ def _spacing(lines: list[dict], left: float, right: float) -> float:
     return min(1.8, max(1.0, found.most_common(1)[0][0])) if found else 1.35
 
 
-def _parts(lines: list[dict], left: float, right: float) -> list[str]:
-    """Wie Absender, Datum, Betreff und die anderen festen Teile auf der ersten Seite gesetzt sind."""
-    inner, paras = right - left, _paragraphs(lines)
-    body = Counter(round(s["size"] * 2) / 2 for p in paras if is_prose(p["text"]) for s in p["spans"])
+def _said(ln: dict) -> str:
+    return "".join(s["text"] for s in ln["spans"]).strip()
+
+
+def marks(data: bytes) -> list[tuple[str, float]]:
+    """Grundlinie der ersten Zeile jedes Briefteils auf Seite eins, von oben nach unten."""
+    import pymupdf
+    return [(p["role"], round(p["lines"][0]["spans"][0]["origin"][1], 2)) for p in _roled(_paragraphs(_lines(pymupdf.open("pdf", data)[0], 0)))]
+
+
+def tuned(css: str, target: list[tuple[str, float]], render) -> str:
+    """Die gemessene Gestaltung einmal setzen, nachmessen und nachstellen, bis jede Zeile da sitzt, wo sie im Vorbild sitzt. Jede Schrift bringt etwas andere Höhen mit, das lässt sich
+    vorher nicht ausrechnen. render: Gestaltung -> PDF desselben Textes."""
+    best, off = css, 1e9
+    for _ in range(4):
+        now = marks(render(css))
+        if [x[0] for x in now] != [x[0] for x in target]:
+            return best
+        far = max(abs(a[1] - b[1]) for a, b in zip(target, now))
+        if far >= off or off > 1e8 and far > 12:  # so weit daneben ist kein Feinschliff mehr, sondern anders gelesen
+            return best
+        best, off = css, far
+        if far < 0.15:
+            return best
+        seen: set[str] = set()
+        for k, ((role, y), (_, is_)) in enumerate(zip(target, now)):
+            if not k:
+                css = re.sub(r"(@page \{[^}]*margin: )([\d.]+)pt", lambda m: f"{m[1]}{max(15.0, float(m[2]) + y - is_):.2f}pt", css, count=1)
+            elif role and role not in seen:
+                more = (y - target[k - 1][1]) - (is_ - now[k - 1][1])
+                css = re.sub(rf"(\.{role} \{{text-align[^}}]*margin-top: )([\d.]+)pt", lambda m: f"{m[1]}{max(0.0, float(m[2]) + more):.2f}pt", css, count=1)
+            seen.add(role)
+    return best
+
+
+def _roled(paras: list[dict]) -> list[dict]:
+    """Absätze mit ihrer Rolle, Zusammengehöriges verbunden (Firma fett, Ort normal: beides Empfänger)."""
+    body = Counter(round(s["size"], 2) for p in paras if is_prose(p["text"]) for s in p["spans"])
     named = bool(body and len(paras) > 3 and len(paras[0]["lines"]) == 1 and paras[0]["spans"][0]["size"] > max(body) + 1)
     found: list[dict] = []
     for p, role in zip(paras, roles([(p["text"], _bold(p["spans"])) for p in paras], named)):
-        if found and found[-1]["role"] == role and role != "text":  # Firma fett, Ort normal: beides Empfänger
+        if found and found[-1]["role"] == role and role != "text":
             found[-1]["lines"] += p["lines"]
         else:
             found.append({"role": role, "lines": list(p["lines"])})
+    return found
+
+
+def _parts(lines: list[dict], left: float, right: float) -> list[str]:
+    """Wie Absender, Datum, Betreff und die anderen festen Teile auf der ersten Seite gesetzt sind."""
+    inner, paras = right - left, _paragraphs(lines)
+    body = Counter(round(s["size"], 2) for p in paras if is_prose(p["text"]) for s in p["spans"])
+    found = _roled(paras)
     texts = [q for q in found if q["role"] == "text"]
     steps = [b["box"][3] - a["box"][3] for q in texts for a, b in zip(q["lines"], q["lines"][1:])]
     usual = sorted(steps)[len(steps) // 2] if steps else 0.0
@@ -297,7 +342,7 @@ def _parts(lines: list[dict], left: float, right: float) -> list[str]:
         spans = [s for ln in p["lines"] for s in ln["spans"]]
         size, high = max(s["size"] for s in spans), first["box"][3] - first["box"][1]
         own = sorted(b["box"][3] - a["box"][3] for a, b in zip(p["lines"], p["lines"][1:]))
-        lead = max(size, own[len(own) // 2] if own else usual if role == "text" and usual else size * 1.3)
+        lead = max(size, own[len(own) // 2] if own else usual if usual and (role == "text" or abs(size - max(body)) < 0.3) else size * 1.3)
         # Der Abstand zählt von Zeile zu Zeile; was die Zeilenhöhen schon mitbringen, geht ab
         gap = first["box"][3] - prev[0] - prev[1] - (lead + high) / 2 if prev else (lead - high) / 2
         prev = (p["lines"][-1]["box"][3], (lead - (p["lines"][-1]["box"][3] - p["lines"][-1]["box"][1])) / 2)
@@ -315,9 +360,10 @@ def _parts(lines: list[dict], left: float, right: float) -> list[str]:
             align = "justify"
         bold = [_bold(ln["spans"]) for ln in p["lines"]]
         head = role == "empfaenger" and len(bold) > 1 and bold[0] and not any(bold[1:])
+        torn = role == "text" and any(re.search(r"[a-zäöüß][-\u00ad]$", _said(a)) and re.match(r"[a-zäöüß]", _said(b)) for q in texts for a, b in zip(q["lines"], q["lines"][1:]))
         # Leerraum gibt es im Brief nur einmal: über dem Absatz
-        css.append(f".{role} {{text-align: {align}; font-size: {round(size * 2) / 2:g}pt; color: #{spans[0]['color']:06x}; font-weight: {'bold' if all(bold) else 'normal'}; "
-                   f"line-height: {lead / size:.2f}; margin-top: {min(max(gap, 0.0), 90):.0f}pt; margin-bottom: 0pt}}")
+        css.append(f".{role} {{text-align: {align}; font-size: {size:.4g}pt; color: #{spans[0]['color']:06x}; font-weight: {'bold' if all(bold) else 'normal'}; "
+                   f"line-height: {lead / size:.3f}; margin-top: {min(max(gap, 0.0), 90):.1f}pt; margin-bottom: 0pt{'; hyphens: auto' if torn else ''}}}")
         if head:
             css.append(".empfaenger {kopfzeile: fett}")
         if role == "erster" and (m := re.search(r"\S ?([|•·]) ?\S", "\n".join("".join(s["text"] for s in ln["spans"]) for ln in p["lines"]))):

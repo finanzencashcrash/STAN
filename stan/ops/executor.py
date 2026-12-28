@@ -18,7 +18,7 @@ from typing import Any, Callable
 import jsonschema
 
 from ..schemas import fits
-from ..util import iso, new_id, payload_hash, reason
+from ..util import CALL, iso, new_id, payload_hash, reason
 from . import undo
 from .approvals import Approval, ApprovalError
 from .audit import AuditError
@@ -57,6 +57,8 @@ class Operation:
     # Steht die Wirkung schon da? Klärt nach einem Absturz oder einer verlorenen Antwort, ob es noch gewirkt hat. (app, args, scope, seit wann) -> das Ergebnis,
     # wie run es geliefert hätte, oder None = hat nicht gewirkt
     applied: Callable[[Any, dict, str, str], dict | None] | None = None
+    # Wie sich das zurückdrehen lässt, wenn STAN zwischen Wirkung und Mitschrift abgestürzt ist: (args, Ergebnis) -> Schritte wie in ops/undo.py
+    steps_of: Callable[[dict, dict], list[dict]] | None = None
     describe: Callable[[Any, dict, str], tuple[str, str]] | None = None
     # liefert (target_ref, sha256 des aktuellen Zielzustands oder None)
     target_state: Callable[[Any, dict, str], tuple[str | None, str | None]] | None = None
@@ -175,8 +177,12 @@ class Executor:
             return ExecResult("blocked", message="Audit nicht möglich – Aktion blockiert")
         kept = app.undo
         try:
-            with undo.paused() if name in undo.NEVER else undo.recording() as steps:
-                res = op.run(app, args, scope)
+            token = CALL.set(payload_hash(args))
+            try:
+                with undo.paused() if name in undo.NEVER else undo.recording() as steps:
+                    res = op.run(app, args, scope)
+            finally:
+                CALL.reset(token)
         except OperationError as exc:
             return x.ended("failed", exc, str(exc))
         except ExternalUncertain as exc:
@@ -184,7 +190,7 @@ class Executor:
             if there:
                 x.state("committed", "Antwort verloren, Wirkung gefunden", result=there)
                 x.audit("committed")
-                return ExecResult("done", data=there, execution_id=x.id)
+                return ExecResult("done", data=there, execution_id=x.id, undo=self._number(x.id, name, args, scope, there))
             if approval_id is None and _again and (there is False or op.repeatable):  # nicht angekommen, oder doppelt schadet nicht
                 x.state("failed", str(exc))
                 return self.run(name, args, scope=scope, role=role, task_id=task_id, lease=lease, _again=False)
@@ -235,15 +241,16 @@ class Executor:
         kommt das Ergebnis vom ersten Mal zurück, statt dass etwas doppelt entsteht. nth: die wievielte Ausführung dieser Art im Schritt."""
         row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1 OFFSET ?", (task_id, name, nth))
         if row and row["state"] != "committed":
-            there = self._there(self.ops[name], args, row["scope"], row["created_at"]) if row["args_sha256"] == payload_hash(args) else None
+            first = json.loads(row["args_json"] or "null") or args  # beim zweiten Anlauf können die Angaben schon andere sein: Gesucht wird, was der erste wollte
+            there = self._there(self.ops[name], first, row["scope"], row["created_at"])
             if there:
                 self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
-                return ExecResult("done", data=there, execution_id=row["execution_id"])
+                return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, first, row["scope"], there))
             if there is False:
                 self.settle(row["execution_id"], "failed", "hatte nicht gewirkt")
                 row = None
         if row and row["state"] == "committed":
-            return ExecResult("done", data=json.loads(row["result_json"] or "{}"), execution_id=row["execution_id"])
+            return self._again(row)
         if row and not self.ops[name].repeatable:
             return ExecResult("outcome_unknown", execution_id=row["execution_id"],
                               message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
@@ -259,15 +266,43 @@ class Executor:
             there = self._there(op, args, row["scope"], row["created_at"])
             if there:
                 self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
-                return ExecResult("done", data=there, execution_id=row["execution_id"])
+                return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, args, row["scope"], there))
             row = row if there is None else None
         if row and row["state"] == "committed":
-            return ExecResult("done", data=json.loads(row["result_json"] or "{}"), execution_id=row["execution_id"])
+            return self._again(row)
         if row and not op.repeatable:
             self.settle(row["execution_id"], "failed", "vom Modell geprüft")  # der nächste Aufruf mit denselben Angaben ist bewusst
             return ExecResult("outcome_unknown", execution_id=row["execution_id"],
                               message="Lief gerade, als STAN neu gestartet wurde. Ob es noch gewirkt hat, ist offen: erst nachsehen, dann erst wiederholen")
         return self.run(name, args, task_id=turn, **kw)
+
+    def found(self, name: str, task_id: str) -> ExecResult | None:
+        """Was aus einem früheren Anlauf dieses Arbeitsschritts geworden ist, ohne ihn zu wiederholen. None: nichts. outcome_unknown: gerade nicht festzustellen."""
+        row = self.app.db.one("SELECT * FROM executions WHERE task_id=? AND operation=? AND state!='failed' ORDER BY rowid LIMIT 1", (task_id, name))
+        if not row or row["state"] == "committed":
+            return self._again(row) if row else None
+        args = json.loads(row["args_json"] or "{}")
+        there = self._there(self.ops[name], args, row["scope"], row["created_at"])
+        if there:
+            self.settle(row["execution_id"], "committed", "Wirkung nach Neustart gefunden", None, there)
+            return ExecResult("done", data=there, execution_id=row["execution_id"], undo=self._number(row["execution_id"], name, args, row["scope"], there))
+        if there is False:
+            self.settle(row["execution_id"], "failed", "hatte nicht gewirkt")
+            return None
+        return ExecResult("outcome_unknown", execution_id=row["execution_id"], message="Noch nicht festzustellen, ob es gewirkt hat")
+
+    def _again(self, row) -> ExecResult:
+        """Das Ergebnis vom ersten Mal, samt der Nummer zum Zurückdrehen."""
+        data = json.loads(row["result_json"] or "{}")
+        return ExecResult("done", data=data, execution_id=row["execution_id"], undo=self._number(row["execution_id"], row["operation"], json.loads(row["args_json"] or "{}"), row["scope"], data))
+
+    def _number(self, execution_id: str, name: str, args: dict, scope: str, data) -> int | None:
+        """Unter welcher Nummer sich eine wiedergefundene Wirkung zurückdrehen lässt. Fehlt die Mitschrift, wird sie nachgeholt."""
+        if had := self.app.db.one("SELECT nr, weg FROM undo WHERE execution_id=?", (execution_id,)):
+            return None if had["weg"] else had["nr"]
+        op = self.ops.get(name)
+        steps = op.steps_of(args, data) if op and op.steps_of and isinstance(data, dict) else []
+        return self.app.undo.keep(execution_id, name, args, scope, data, steps) if steps else None
 
     def _there(self, op: Operation, args: dict, scope: str, since: str) -> dict | bool | None:
         """Hat eine unklare Ausführung gewirkt? Dann ihr Ergebnis. False = nein, None = lässt sich nicht feststellen."""

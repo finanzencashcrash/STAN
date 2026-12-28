@@ -198,8 +198,24 @@ def _tighter(look: dict, by: float) -> str:
 
 
 def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
+    """PDF, dessen Text sich auch wieder auslesen lässt: Manche Schriften ziehen „fl“ und „fi“ zu einem Zeichen zusammen, und Bewerberportale lesen dann „p?ege“ statt „pflege“."""
+    data = _pdf(text, css, pics)
+    if _swallowed(data, text):
+        apart = _pdf(text, css, pics, joined=False)
+        return data if _swallowed(apart, text) else apart
+    return data
+
+
+def _swallowed(data: bytes, text: str) -> bool:
     import pymupdf
-    from .look import font_files, page_margins, paper, rules
+    there = "".join(p.get_text() for p in pymupdf.open("pdf", data))
+    return "f" in text and (re.search("[\ufb00-\ufb06]", there) is not None or any(there.count(x) < _plain(text).count(x) for x in ("fl", "fi", "ff")))
+
+
+def _pdf(text: str, css: str, pics: Pictures | None, joined: bool = True) -> bytes:
+    import pymupdf
+    from . import fonts
+    from .look import page_margins, page_size, paper, rules
     body, store = [], pymupdf.Archive()
     text, css, letter = as_letter(text, css)
     look = rules(css)
@@ -220,19 +236,23 @@ def to_pdf(text: str, css: str = "", pics: Pictures | None = None) -> bytes:
                                             for c in row) + "</tr>" for r, row in enumerate(val))
             body.append(f"<table>{rows}</table>")
     top, right, bottom, left = page_margins(css)
-    ref = paper(css)
+    ref, css_given = paper(css), css
     css = ("body {margin: 0; font-family: sans-serif; font-size: 10.5pt; line-height: 1.35;} p {margin: 0 0 9pt 0;} "
            "h1 {font-size: 16pt; margin: 0 0 10pt 0;} h2 {font-size: 13pt; margin: 10pt 0 6pt 0;} "
            "h3, h4 {font-size: 11pt; margin: 8pt 0 4pt 0;} li {margin-bottom: 3pt;} td {padding: 2pt 8pt 2pt 0;}\n" + re.sub(r"@page\s*\{[^}]*\}|\.\w+ \{(trenner|kopfzeile)[^}]*\}", "", css))
     if m := re.match(r"\"([^\"]+)\"", look.get("body", {}).get("font-family", "")):
-        for (weight, style), file in font_files(m[1]).items():
+        for (weight, style), file in fonts.files(m[1]).items():
             name = f"{weight}-{style}{file[-4:]}"
             store.add(Path(file).read_bytes(), name)
             css += f'\n@font-face {{font-family: "{m[1]}"; font-weight: {weight}; font-style: {style}; src: url("{name}")}}'
-    page = pymupdf.paper_rect("a4")
+    page = pymupdf.Rect(0, 0, *page_size(css_given))
+    html_ = "".join(body) or "<p></p>"
+    if not joined:
+        html_ = re.sub(r"(<[^>]*>)|f(?=[fijltbhk])", lambda m: m[1] or "f<span></span>", html_)
+    lang = "en" if len(re.findall(r"\b(?:the|and|for|with)\b", text)) > len(re.findall(r"\b(?:der|die|und|mit)\b", text)) else "de"  # für die Silbentrennung
 
     def pages(extra: str) -> pymupdf.Document:
-        story = pymupdf.Story(html="".join(body) or "<p></p>", user_css=css + extra, archive=store)
+        story = pymupdf.Story(html=f'<html lang="{lang}"><body>{html_}</body></html>', user_css=css + extra, archive=store)
         buf = io.BytesIO()
         writer = pymupdf.DocumentWriter(buf)
         for _ in range(3000):

@@ -618,7 +618,7 @@ def test_a_whole_batch_of_letters_is_turned_into_pdfs_and_swapped_in(e):
         names = [p.get_filename() for p in m.walk() if p.get_content_disposition() == "attachment"]
         assert names == [f"Anschreiben Firma {n}.pdf", "Lebenslauf.docx"], names
         assert m["To"] == f"hr{n}@firma.example" and f"Unterlagen {n}" in str(m)
-    assert len(e.wa.files) == 9  # alle fertigen PDFs kommen mit dem Bericht
+    assert len(e.wa.files) == 1 and "alle 9" in e.wa.files[0][0]  # alle fertigen PDFs kommen mit dem Bericht, zum Durchlesen in einer Datei
 
 
 # ---------------- Empfänger: nur, was wirklich irgendwo steht ----------------

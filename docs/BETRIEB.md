@@ -360,10 +360,14 @@ einrichtest. STAN liest daraus Titel, Firma, Ort und Link und sucht die ganze An
 **Frühere Ergebnisse:** Suchtreffer, gelesene Seiten und Mails bleiben lokal abgelegt (die letzten 300), damit du später
 nach den Links fragen kannst, ohne dass STAN neu suchen muss.
 
-**Listen abarbeiten** (`work_list`): „Mach zu allen ein Anschreiben“ läuft im Hintergrund, je Eintrag ein eigener Lauf (höchstens 60).
-Jeder fertige Eintrag kommt einzeln mit seiner Datei, am Ende eine Übersicht mit allem, was offen blieb. Ist ein Link gesperrt, sucht STAN
-dieselbe Sache auf einer anderen Seite und nennt dir die benutzte Quelle. Gesendet oder gelöscht wird dabei nichts. „Halt die Liste an“
-stoppt nach dem aktuellen Eintrag.
+**Listen abarbeiten** (`work_list`): „Prüf alle Bewerbungen“, „Schreib zu allen Stellen ein Anschreiben mit Mailentwurf“, „Mach je Kunde eine Rechnung“. Läuft im Hintergrund, bis zu 150 Einträge.
+- **Einmal planen, dann abarbeiten.** STAN überlegt einmal, was je Eintrag herauskommen soll und welche Unterlagen er dafür braucht, und liest sie einmal. Danach genügt je Eintrag meist ein Zug des Modells,
+  die Datei baut das Programm: Schrift, Ränder, Briefkopf kosten keine Denkzeit.
+- **Endkontrolle.** Jedes neue oder geänderte Ergebnis liest er samt Dateiname und Mail noch einmal gegen Auftrag und Unterlagen. Was nicht stimmt, geht zurück, bis zu drei Anläufe, danach auf einem anderen Weg.
+  Bleibt etwas falsch, bekommst du es nicht, sondern den Grund. Reste eines misslungenen Anlaufs nimmt er selbst wieder weg.
+- **Eine Nachricht am Ende** mit allem, was fertig ist und was nicht. Mehr als sechs PDF kommen als eine Datei mit Inhaltsverzeichnis, einzeln auf Zuruf. Hängt eine alte Fassung an einem Mailentwurf, tauscht er sie dort aus.
+- **Unterbrechungen.** Neustart, Stromausfall, kein Internet, Google oder das Modell kurz weg: Es geht an derselben Stelle weiter, nichts entsteht doppelt. Ein Eintrag, an dem es immer wieder hakt, hält die anderen nicht auf.
+- Ist ein Link gesperrt, sucht STAN dieselbe Sache auf einer anderen Seite und nennt dir die Quelle. Gesendet oder gelöscht wird nichts. „Halt die Liste an“ stoppt nach dem aktuellen Schritt.
 
 **Aufträge zu Ende bringen** (`keep_working`): Was nicht in eine Antwort passt (viele Seiten sichten, alles bewerten, ein Dokument pflegen),
 läuft im Hintergrund in Runden weiter, bis es fertig ist. Jede Runde beginnt mit leerem Arbeitsspeicher und bekommt den Auftrag, die Notizen
@@ -371,7 +375,8 @@ der bisherigen Runden und eine Liste der schon erledigten Aufrufe. Du bekommst e
 Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit, Schritten oder Platz scheitert oder er nach echter Arbeit nur noch
 ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab dem nächsten Schritt.
-- Grenzen: höchstens 40 Runden oder 5 Stunden; zwei Runden ohne neuen Schritt beenden den Auftrag. Fehlt etwas, steht es unter „Offen geblieben“.
+- Es gibt keine Zeitgrenze. Kommt er mehrmals hintereinander nicht voran, hält er an, behält alles bisher Erreichte und sagt, woran es liegt. „Mach weiter“ setzt genau dort fort, nichts beginnt von vorn.
+- Geht es um viele gleichartige Dinge, übergibt er sie an die Listenabarbeitung (oben) und macht mit deren Ergebnis weiter.
 - Gespeicherte Abläufe und Anleitungen nutzt er auch dabei: Für jede Stelle läuft zum Beispiel der Bewerbungsablauf mit, so wie du ihn eingerichtet hast.
   Wird er mittendrin unterbrochen, geht es im selben Schritt weiter.
 - Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht, fragt er mit dem Bericht an und macht nach dem „ja“ weiter (siehe „Freigaben und Sicherheit“). Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
@@ -383,10 +388,13 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
   Datum, Betreff, Abstände, Blocksatz. Fehlen im Text Absender, Datum oder der Name unter dem Gruß, ergänzt er sie von dort. Was hinter der Unterschrift steht (Prüfvermerke), kommt nicht in
   die Datei. Getrennte oder zusammengeklebte Wörter setzt er zusammen oder auseinander, läuft der Brief knapp über, rückt er auf eine Seite. Ein neueres eigenes Anschreiben löst das alte ab.
 - „Nimm D9 als Vorlage“: STAN misst Seitenränder, Schriftart, Größe, Zeilenabstand, Farben und die Anordnung von Absender, Datum und Betreff an einer PDF- oder
-  Word-Datei und wendet sie an. Übernommen wird die Art der Schrift (mit oder ohne Serifen), nicht die genaue; Logos, Bilder und mehrere Spalten gehen nicht.
+  Word-Datei und wendet sie an. Auch die genaue Schrift: Fehlt sie auf dem PC, holt STAN sie einmal von Google Fonts oder nimmt eine maßgleiche; dorthin geht nur der Name der Schrift. Logos, Bilder und mehrere Spalten gehen nicht.
   Steht die Gestaltung nur beschrieben in einem Text, setzt er sie selbst um. Beim späteren Ändern bleibt sie erhalten.
 - Gleicher Name und ähnlicher Inhalt heißt neue Fassung. Steht unter demselben Namen etwas ganz anderes („Rechnung.pdf“ von zwei Firmen), bleiben beide
   sichtbar. Hängt die alte Fassung noch an einem Mail-Entwurf, sagt er es und kann den Anhang tauschen. „Nimm wieder die alte“ geht auch.
+
+- **Kaputtes geht nicht raus.** Bevor eine Datei an dich, an einen Mailentwurf oder in einen Bericht geht, prüft STAN das fertige Blatt: Platzhalter, Prüfvermerke, fehlender Text, sichtbare Formatzeichen, doppelte Absätze,
+  zwei Schriften, Überlauf. Was hängen bleibt, bessert er nach oder nennt dir den Grund. Ein Muster mit gewollten Lücken geht mit „als Muster“.
 
 **Präsentationen**: „Mach daraus eine Präsentation“ ergibt eine PowerPoint-Datei, die du weiterbearbeiten kannst. Jede Überschrift wird eine Folie, mit Stichpunkten, Tabellen und Bildern; zu volle Folien teilt
 STAN auf. „Mit Notizen für mich“ schreibt Sprechernotizen darunter.
@@ -525,6 +533,9 @@ bis zum Mailentwurf“. Ein Skill ist kein Programmcode. Er ist eine geprüfte K
 
 Passt die Eingabe nicht zum Ablauf (Bewerbung ohne Stellenanzeige), bricht er ab und sagt, was fehlt, bevor ein Entwurf oder Dokument entsteht. Nimmt STAN eine frühere Nachricht als Eingabe,
 sagt er, welche.
+
+**Umbauen kann nichts kaputt machen.** Beim Speichern prüft STAN jeden Schritt: Gibt es das Werkzeug, passen die Angaben, fehlt eine nötige? Sonst wird die Änderung abgelehnt. Bleibt eine geänderte Fassung im Einsatz trotzdem
+stecken, bevor sie etwas bewirkt hat, läuft sofort die letzte, die nachweislich durchlief, und du liest es im Ergebnis. Ist die Datei eines Ablaufs beschädigt, gilt die letzte lesbare Fassung.
 
 So geht es im Chat:
 
@@ -750,6 +761,7 @@ löscht STAN nie selbst (kein `prune`).
 | WhatsApp antwortet nicht | `journalctl --user -u stan-whatsapp`, Web-UI → WhatsApp-Status, ggf. neu koppeln |
 | Suche findet nichts | `stan reindex` |
 | STAN kündigt nur an („Ich lege das an …“), es passiert nichts | `deploy/update.sh`, dann `/neu`; siehe „Ausführen statt Ankündigen“ |
+| „… hängt“ | nichts nötig: STAN versucht Bestelltes nach einer Stunde von selbst weiter, vier Tage lang, und meldet sich nur einmal. „Mach weiter“ geht sofort |
 | Etwas an STAN klemmt | `/bericht`, die Datei weitergeben |
 | Falsches Dokument benutzt | `/neu`, dann mit ID fragen, oder `/alias` setzen |
 

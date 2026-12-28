@@ -113,6 +113,8 @@ def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
             raise SkillError(f"Schritt {i}: revise geht nur bei einem Schritt mit Text, {st['revise']} ist ein Werkzeug")
         if st.get("bind") and not st.get("tool"):
             raise SkillError(f"Schritt {i}: bind nur zusammen mit tool")
+        if app is not None and st.get("tool"):
+            _check_tool(app, i, st)
     skill = {k: v for k, v in skill.items()}
     skill["documents"] = docs
     skill["trigger"] = [t.lower().strip() for t in skill.get("trigger") or []]
@@ -127,6 +129,17 @@ def _check_kind(i: int, st: dict) -> None:
         raise SkillError(f"Schritt {i} braucht instruction (ohne geht es nur mit text, fields oder einem tool, dessen Argumente alle in bind stehen)")
     if bad := [k for k in st.get("fields") or {} if not re.fullmatch(r"[a-z][a-z0-9_]{0,29}", k)]:
         raise SkillError(f"Schritt {i}: Name {bad[0]!r} in fields nur aus kleinen Buchstaben, Ziffern und _")
+
+
+def _check_tool(app, i: int, st: dict) -> None:
+    """Passt der Schritt zu seinem Werkzeug? Sonst fiele es erst mitten im Lauf auf."""
+    from ..agent.tools import TOOLS, TurnContext
+    schema = TOOLS[st["tool"]].schema(TurnContext(app, None, "owner", "runtime", 1000, touched_docs=[]))
+    known, bind = schema.get("properties", {}), st.get("bind") or {}
+    if bad := [k for k in bind if k not in known]:
+        raise SkillError(f"Schritt {i}: {st['tool']} kennt {', '.join(bad)} nicht. Möglich sind: {', '.join(known)}")
+    if not st.get("instruction") and (gap := [k for k in schema.get("required", []) if k not in bind]):
+        raise SkillError(f"Schritt {i}: Ohne instruction muss in bind stehen, was {st['tool']} braucht, es fehlt: {', '.join(gap)}")
 
 
 def render(skill: dict) -> str:
@@ -199,7 +212,44 @@ class SkillStore:
 
     def get(self, name: str) -> dict | None:
         p = self._path(name)
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+        if not p.exists():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:  # beschädigte Datei: die letzte lesbare Fassung
+            log.warning("Skill %s unlesbar: %s", name, exc)
+            for _, was in sorted(self.versions(name).items(), reverse=True):
+                try:
+                    return json.loads(was.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+            raise SkillError(f"{name} ist beschädigt und eine frühere Fassung gibt es nicht") from exc
+
+    def _fate(self, name: str) -> dict:
+        r = self.app.db.one("SELECT value FROM meta WHERE key=?", (f"ablauf:{name}",))
+        return json.loads(r["value"]) if r else {}
+
+    def fared(self, name: str, **what) -> None:
+        """Merken, welche Fassung zuletzt ganz durchgelaufen ist (gut) und welche hängen blieb (kaputt)."""
+        if (now := {**self._fate(name), **what}) != self._fate(name):
+            with self.app.db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"ablauf:{name}", json.dumps(now)))
+
+    def proven(self, name: str) -> dict | None:
+        """Die Fassung, die zuletzt ganz durchgelaufen ist, wenn es nicht die heutige ist."""
+        now, n = self.get(name), self._fate(name).get("gut")
+        if not now or not n or n == now.get("version") or n not in (was := self.versions(name)):
+            return None
+        try:
+            sk = json.loads(was[n].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return None if sk.get("kind") else sk
+
+    def usable(self, name: str) -> dict | None:
+        """Womit gearbeitet wird: die heutige Fassung, es sei denn, sie blieb schon hängen und eine frühere lief durch."""
+        now = self.get(name)
+        return (self.proven(name) if now and now.get("version") and self._fate(name).get("kaputt") == now["version"] else None) or now
 
     def delete(self, name: str) -> dict:
         old = self.get(name)

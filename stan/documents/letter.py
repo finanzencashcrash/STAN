@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 
 OPENING = re.compile(r"^\W*(sehr geehrte[rsn]?|guten (tag|morgen)|hallo|liebe[rs]?|dear)\b[^\n]{0,110}$", re.I)
-CLOSING = re.compile(r"^\W*(mit (freundlich|best|herzlich|vielen)\w*|(freundlich|viele|best|schön|herzlich)\w*)\s+(gr(ü|ue)(ß|ss)\w*|empfehlung\w*)|^\W*(kind|best) regards", re.I)
+_ENDS = r"(mit (freundlich|best|herzlich|vielen)\w*|(freundlich|viele|best|schön|herzlich|lieb)\w*)\s+(gr(u|ü|ue)(ß|ss)\w*|empfehlung\w*)\b|\W*hochachtungsvoll\b|\W*(kind|best|yours) (regards|sincerely|faithfully)"
+CLOSING = re.compile(rf"^\W*{_ENDS}", re.I)
 PROSE = 160  # ab so vielen Zeichen ist ein Absatz Fließtext
 _ALSO = r"(?:und|oder|bzw|beziehungsweise|bis|sowie|wie|als|noch|statt|aber|denn)\b"
 _WEB = re.compile(r"https?://|www\.|@|`")
@@ -55,53 +56,6 @@ def _pieces(line: str) -> list[str]:
     return [re.sub(r"[^\w@+]", "", re.sub(r"^\W*(tel\w*|mobil|handy|e-?mail|mail)\b\.?:?", "", x.strip(), flags=re.I)).lower() for x in re.split(r"\s[|•·]\s|,\s|\s{2,}", line) if x.strip()]
 
 
-def complete(text: str, own: str, today: str) -> str:
-    """Der Briefkopf nach dem eigenen Brief des Owners (own, reiner Text): Absender wie dort, das Datum in seiner eigenen Zeile, kein „Betreff:“ vor dem Betreff.
-    Nennt der neue Brief andere Absenderdaten, bleibt sein Absender. today: das heutige Datum ausgeschrieben."""
-    from .look import DATE
-    lines, mine = text.strip().split("\n"), [x.strip() for x in own.strip().split("\n")]
-    start = next((n for n, x in enumerate(lines) if OPENING.match(x.strip())), None)
-    if not parts(text) or start is None:
-        return text
-    mine = mine[:next((n for n, x in enumerate(mine) if OPENING.match(x)), 0)]
-    reach = [n for n, x in enumerate(mine) if re.search(r"@|www\.|\+?\d[\d /()-]{7,}", x)]
-    sender, head = [x for x in mine[:max(reach) + 1] if x] if reach else [], lines[:start]
-    if sender and max(reach) < 7:
-        known = "".join(p for x in sender for p in _pieces(x))
-        n = last = 0
-        while n < len(head) and (not (p := _pieces(re.sub(r"[*#_]", "", head[n]))) or all(x in known for x in p)):
-            n += 1
-            last = n if p else last
-        rest = "\n".join(head[last:])
-        if not re.search(r"@", rest):  # sonst stehen dort andere Absenderdaten
-            head = [sender[0], *sender[1:], "", *head[last:]]
-    out = []
-    for x in head:
-        bare = re.sub(r"[*_]", "", x).strip()
-        if x.strip() and len(bare) < 60 and DATE.search(bare) and not re.search(r"@", x):
-            out += ["", bare, ""]
-        else:
-            out.append(re.sub(r"^(\W*)(betreff|betr\.)\s*:\s*", r"\1", x, flags=re.I))
-    if not any(DATE.search(x) for x in out):
-        place = next((m[1] for x in mine if (m := re.match(r"(.{2,40}?),\s*(?:den\s+)?\d{1,2}\.", x)) and DATE.search(x)), "")
-        filled = [n for n, x in enumerate(out) if x.strip()]
-        k = next((n for n in range(filled[-1], -1, -1) if not out[n].strip()), 0) if filled else 0  # vor den Betreff
-        k = len(out) if k <= len(sender) else k  # es gibt nur den Absender
-        out[k:k] = ["", f"{place + ', ' if place else ''}{today}", ""]
-    rest = "\n".join(lines[start:]).rstrip()
-    if sender and CLOSING.match(rest.split("\n")[-1].strip()):
-        rest += f"\n\n{sender[0]}"
-    return "\n".join(out).strip() + "\n\n" + rest
-
-
-def gaps(text: str) -> list[str]:
-    """Was im Kopf eines Briefs fehlt."""
-    from .look import roles
-    from .make import _plain, _whole_bold, blocks
-    have = roles([(_plain(v), k[0] == "h" or _whole_bold(v)) for k, v in blocks(text) if isinstance(v, str)])
-    return [f"{name} fehlt" for role, name in (("empfaenger", "Empfänger"), ("betreff", "Betreff")) if role not in have]
-
-
 def without_remarks(text: str) -> tuple[str, str]:
     """(Brief, was weggelassen wurde). Nach Gruß, Name und Anlagen ist ein Brief zu Ende: Prüfvermerke dahinter sind für den Schreibenden."""
     if not (found := parts(text)):
@@ -138,7 +92,7 @@ def _cut(text: str, got: list, n: int) -> tuple[str, str]:
     return head.rstrip() + "\n", text[at:].strip()
 
 
-CLOSING_LINE = re.compile(r"(?im)^\W*(mit (freundlich|best|herzlich|vielen)\w*|(freundlich|viele|best|schön|herzlich)\w*)\s+(gr(ü|ue)(ß|ss)|empfehlung)|^\W*(kind|best) regards")
+CLOSING_LINE = re.compile(rf"(?im)^\W*{_ENDS}")
 
 
 def faults(text: str, known: str = "", foreign: list[str] = ()) -> list[str]:

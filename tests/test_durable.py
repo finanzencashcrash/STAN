@@ -347,7 +347,7 @@ def test_model_that_only_produces_too_long_steps_still_reports(e):
     e.app.llm.steps = [cut] * 40
     for _ in range(6):
         Worker(e.app).jobs()
-    assert e.app.ledger.get(tid).status == "done" and "nicht fertig geworden" in e.wa.texts[-1]
+    assert e.app.ledger.get(tid).status == "blocked" and "nicht fertig geworden" in e.wa.texts[-1] and "Mach weiter" in e.wa.texts[-1]
 
 
 def test_order_stuck_on_a_too_long_step_goes_on_after_a_restart(e):

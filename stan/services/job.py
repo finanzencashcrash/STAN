@@ -22,11 +22,12 @@ import time
 
 from ..llm.client import LLMUnavailable
 from ..util import addresses, clip
-from .round import Kind, Round, urls_in
+from .round import Kind, NotYet, Round, urls_in
 
 log = logging.getLogger("stan.job")
 
-MAX_HOURS, IDLE_ROUNDS = 5, 2
+MANY_FILES = 6  # mehr einzelne PDFs auf einmal liest niemand auf dem Handy
+IDLE_ROUNDS = 2  # so viele Runden ohne etwas Neues, dann hält der Auftrag an und sagt, woran es hängt. Eine Zeitgrenze gibt es nicht: Wer vorankommt, arbeitet weiter
 
 
 def new_state(goal: str, *, talk: str = "", private: bool = False, foreign: bool = False, **more) -> dict:
@@ -79,8 +80,8 @@ def _still_here(app, p: dict) -> None:
     app.channels.notify_owner(text, remember=False)
 
 
-def step(app, task, lease) -> bool:
-    """Eine Runde. True, wenn es weitergeht."""
+def step(app, task, lease) -> str:
+    """Eine Runde: „weiter“, „fertig“ oder „pause“. Bei pause bleibt der Stand, und „mach weiter“ setzt genau dort fort."""
     p = task.payload
 
     def heartbeat() -> None:  # vor jedem Schritt, also nie direkt vor dem fertigen Bericht
@@ -88,8 +89,8 @@ def step(app, task, lease) -> bool:
         _still_here(app, p)
 
     if app.ledger.stop_wanted(task.task_id):
-        _deliver(app, p, "Angehalten: " + title(p) + ("\n\nBis dahin:\n" + "\n".join(p["notes"]) if p["notes"] else ""))
-        return False
+        _deliver(app, p, "Angehalten: " + title(p) + ("\n\nBis dahin:\n" + "\n".join(p["notes"]) if p["notes"] else ""), done=False, whole=False)
+        return _paused(app, lease, p)
     remarks = _remarks(app, task.task_id)
     if len(remarks) > p.get("remarks", 0):  # neue Ansage: noch einmal ganz prüfen
         p["checked"], p["idle"], p["remarks"] = False, 0, len(remarks)
@@ -103,38 +104,54 @@ def step(app, task, lease) -> bool:
     def save() -> None:
         app.ledger.save_payload(lease, p)
 
-    d = round_(app, p, Kind(), heartbeat, save, remarks, news)
+    d = round_(app, p, Kind(), heartbeat, save, remarks, news, lambda: app.ledger.waiting(task.task_id))
     if d is None:
         heartbeat()
         app.selfcheck.review(p)
         save()
-        return True
-    if not d.get("unfinished") and (gap := app.selfcheck.missing(p, d["text"])):
+        return "weiter"
+    gap = [] if d.get("unfinished") else app.selfcheck.missing(p, d["text"])
+    if not d.get("unfinished") and not p.get("gerügt") and (bad := _faulty(app, p)):  # einmal zurück zum Ausbessern, was dann noch kaputt ist, bleibt hier
+        p["gerügt"] = True
+        gap += [f"{k} geht so nicht raus: {', '.join(x[:4])}. Mit edit_document beheben" for k, x in bad.items()]
+    if gap and not d.get("forced"):
         p["notes"].append("Berichtsentwurf:\n" + clip(d["text"], 3000))
         p["todo"] = "Beim Gegencheck mit dem Auftrag fehlte noch: " + "; ".join(gap)
         save()
-        return True
+        return "weiter"
+    if d.get("unfinished") or d.get("forced") and (gap or d.get("offen")):  # nicht fertig ist nicht fertig: Halbes geht nicht raus, und nichts davon geht verloren
+        p["todo"] = "; ".join([*gap, *(d.get("offen") or [])]) or p["todo"]
+        _deliver(app, p, d["text"] + (f"\n\nNoch offen: {clip(p['todo'], 800)}" if p["todo"] else ""), done=False, whole=not d.get("unfinished") and not gap)
+        return _paused(app, lease, p)
     text = d["text"] + ("\n\nOffen geblieben:\n" + "\n".join(f"• {o}" for o in d["offen"]) if d.get("offen") else "")
     if len(_remarks(app, task.task_id)) > p.get("remarks", 0):  # kam während der letzten Runde dazu
         p["notes"].append("Berichtsentwurf vor der neuen Ansage:\n" + text)
         save()
-        return True
+        return "weiter"
     _deliver(app, p, text)
     if app.selfcheck.worth_learning(p):
         app.ledger.add("lessons", {"goal": p["goal"], "schritte": [x["z"] for x in p["log"][-90:]]}, priority=8, max_attempts=2, dedupe_key=f"lehren:{task.task_id}")
-    return False
+    return "fertig"
 
 
-def round_(app, p: dict, kind: Kind, heartbeat, save, remarks: list[str] = (), news=None) -> dict | None:
-    """Eine Runde mit gesichertem Stand. Fertiger Bericht oder None, wenn es weitergeht."""
+def _paused(app, lease, p: dict) -> str:
+    """Beim Weitermachen zählen Runden und Leerlauf von vorn."""
+    p.update(ab=p["round"], idle=0, checked=False)
+    app.ledger.save_payload(lease, p)
+    return "pause"
+
+
+def round_(app, p: dict, kind: Kind, heartbeat, save, remarks: list[str] = (), news=None, others=None) -> dict | None:
+    """Eine Runde mit gesichertem Stand. Fertiger Bericht oder None, wenn es weitergeht. others: Wartet gerade etwas anderes? Dann endet die Runde früher."""
     if not app.llm.health().get("ok"):
         raise LLMUnavailable("Sprachmodell nicht bereit")
     p["round"] += 1
     log.info("Runde %d, bisher %d Schritte: %s", p["round"], len(p["log"]), title(p))
-    # gezählt wird Arbeitszeit: Über Nacht ausgeschaltet oder auf das Modell gewartet ist nicht gearbeitet
-    last, began = p["round"] >= kind.rounds or p.get("worked", 0) > MAX_HOURS * 3600 or p.get("idle", 0) >= IDLE_ROUNDS, time.monotonic()
+    last, began = p["round"] - p.get("ab", 0) >= kind.rounds or p.get("idle", 0) >= IDLE_ROUNDS, time.monotonic()
     try:
-        d = Round(app, p, list(remarks), last, heartbeat, save, kind, news).work()
+        d = Round(app, p, list(remarks), last, heartbeat, save, kind, news, others).work()
+    except NotYet:  # hat nur für anderes Platz gemacht
+        p["ab"], d = p.get("ab", 0) + 1, None
     except Exception:  # Modell belegt oder weg: Diese Runde zählt nicht, was sie herausgefunden hat, bleibt
         p["round"] -= 1
         p["worked"] = p.get("worked", 0) + int(time.monotonic() - began)
@@ -182,11 +199,55 @@ def open_approvals(app, p: dict) -> str:
     return "\n\n".join([*(approval_text(a, whole(a)) for a in waiting), *([f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code."] if len(waiting) > 1 else [])])
 
 
-def _deliver(app, p: dict, text: str) -> None:
+def bundled(files: list[tuple[str, bytes, str]], name: str) -> tuple[list[tuple[str, bytes, str]], str]:
+    """Viele PDFs als eine Datei zum Durchlesen, und der Satz dazu."""
+    from ..documents.pipeline import safe_filename
+    pdfs = [f for f in files if f[0].lower().endswith(".pdf")]
+    if len(pdfs) <= MANY_FILES:
+        return files, ""
+    try:
+        whole = _bound(pdfs)
+    except Exception as exc:  # eine davon ist kaputt oder verschlossen: dann eben einzeln
+        log.warning("%s nicht zusammengefasst: %s", name, exc)
+        return files, ""
+    return [(safe_filename(f"{name} (alle {len(pdfs)}).pdf"), whole, "application/pdf"), *(f for f in files if f not in pdfs)], (
+        "Zum Durchlesen hängen alle in einer Datei an, mit Inhaltsverzeichnis. Einzeln schicke ich sie dir auf Zuruf.")
+
+
+def _bound(files: list[tuple[str, bytes, str]]) -> bytes:
+    """Mehrere PDFs hintereinander, jedes mit seinem Namen im Inhaltsverzeichnis."""
+    import pymupdf
+    whole, marks = pymupdf.open(), []
+    for name, data, _ in files:
+        marks.append([1, name.rsplit(".", 1)[0], len(whole) + 1])
+        whole.insert_pdf(pymupdf.open("pdf", data))
+    whole.set_toc(marks)
+    return whole.tobytes(garbage=3, deflate=True)
+
+
+def _faulty(app, p: dict) -> dict[str, list[str]]:
+    """Dateien dieses Auftrags, die so nicht rausgehen dürfen, egal womit sie gebaut wurden."""
+    from ..documents.ops import unfit
+    from .flow import latest
+    now = dict.fromkeys(m["document_id"] for d in p["docs"] if (m := latest(app, "owner", d)))
+    return {d: bad for d in now if (bad := unfit(app, "owner", d))}
+
+
+def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> None:
+    """Bericht an den Owner. done: Der Auftrag ist fertig, sonst hält er an. whole: Was daliegt, ist fertig. Halbfertiges geht nie mit, es sähe sonst aus wie das Ergebnis."""
     files, seen = files_of(app, p)
-    text = "\n\n".join(x for x in (text, open_approvals(app, p)) if x)
+    if not whole:
+        text += f"\n\nAngefangen, aber noch nicht fertig und deshalb nicht mitgeschickt: {', '.join(f[0] for f in files)}." if files else ""
+        files = []
+    elif bad := _faulty(app, p):
+        files, seen = files_of(app, {**p, "docs": [d for d in seen if d not in bad]})
+        text += "\n\nNicht mitgeschickt, weil so nicht zu gebrauchen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in bad.items())
+    if not done:
+        text += "\n\nDer Stand ist gespeichert. „Mach weiter“, und ich setze genau dort fort."
+    files, note = bundled(files, title(p))
+    text = "\n\n".join(x for x in (text, note, open_approvals(app, p)) if x)
     conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
     if conv:
         app.sessions.add(conv.conv_id, "assistant", text, {"announce": False, "actions": [
             {"op": "keep_working", "status": "erledigt", "text": title(p)}, *({"op": "edit_document", "status": "erledigt", "text": d} for d in seen)]})
-    app.channels.notify_owner(text, push="STAN: Auftrag fertig", files=files, remember=conv is None)
+    app.channels.notify_owner(text, push="STAN: Auftrag fertig" if done else "STAN: Auftrag angehalten", files=files, remember=conv is None)

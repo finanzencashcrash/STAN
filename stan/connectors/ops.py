@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
+from ..documents.ops import unfit
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
 from ..services.reminders import RECUR, repeat_de
@@ -75,6 +76,8 @@ def _draft(app, a, scope):
             files.append(app.documents.original(scope, d))
         except (ValueError, OSError) as exc:
             raise OperationError(f"Anhang {d}: {exc}") from exc
+        if bad := unfit(app, scope, d):
+            raise OperationError(f"Anhang {d} ist so nicht zu verschicken: {', '.join(bad[:4])}. Erst mit edit_document beheben, dann die neue Fassung anhängen")
     if a.get("draft"):  # vorhandenen Entwurf ändern: was nicht genannt ist, bleibt, auch was der Owner in Gmail daran geändert hat
         info = _call(app.google.draft_update, a["draft"], to=a.get("to") or None, cc=a.get("cc"), subject=a.get("subject") or None, body=a.get("body") or None,
                      files=files if "attachments" in a else None, file_ids=ids, reply_handle=a.get("reply_to"))
@@ -90,7 +93,7 @@ def _draft(app, a, scope):
 def _draft_there(app, a, scope, since):
     if a.get("draft"):  # Ändern: zweimal dasselbe ist wie einmal
         return None
-    for d in app.google.drafts(5)[0]:
+    for d in app.google.drafts(40)[0]:  # die Frage kommt manchmal erst spät, inzwischen liegen andere davor
         if (_same(d["body"], a["body"]) if not a.get("forward") else f"Betreff: {app.google.resolve(a['forward'], 'mail')[1].get('subject', '')}" in d["body"]) and (not a.get("to") or a["to"] in d["to"]):
             return {"entwurf": d["handle"], "an": d["to"] or "(noch leer)", "betreff": d["subject"], **({"anhänge": d["attachments"]} if d["attachments"] else {})}
     return None
@@ -498,7 +501,8 @@ def register(ex) -> None:
                        "subject": {"type": "string", "maxLength": 300}, "body": {"type": "string", "minLength": 1, "maxLength": 20000},
                        "reply_to": HANDLE, "forward": HANDLE, "draft": HANDLE,
                        "attachments": {"type": "array", "maxItems": 15, "items": {"type": "string", "pattern": r"^D\d+$"}}}},
-        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
+        _draft, roles={"owner", "runtime", "system"}, external=True, describe=_draft_describe, applied=_draft_there,
+        steps_of=lambda a, r: [] if a.get("draft") else [{"art": "entwurf", "griff": r["entwurf"], "vorher": None, "nachher": True, "info": {}}], about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Entwurf im eigenen Gmail-Postfach"]))
     ex.register(Operation("mail.send", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": HANDLE}},
