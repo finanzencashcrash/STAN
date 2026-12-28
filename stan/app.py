@@ -220,6 +220,11 @@ class App:
         return Quality(self)
 
     @cached_property
+    def control(self):
+        from .services.control import Control
+        return Control(self)
+
+    @cached_property
     def selfcheck(self):
         from .services.selfcheck import SelfCheck
         return SelfCheck(self)

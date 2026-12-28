@@ -233,7 +233,8 @@ def research(app, conv, arg):
     if app.ledger.under_way(key):
         return f"Recherche zu „{topic}“ läuft bereits. Geduld ist auch eine Tugend."
     app.ledger.add("research", {"topic": topic[:300]}, scope=conv.scope, priority=5, dedupe_key=key)
-    return f"Recherche zu „{topic}“ läuft im Hintergrund. Bericht kommt hierher, sobald fertig."
+    long = app.control.when("research", {}).get("dauert")
+    return f"Recherche zu „{topic}“ läuft im Hintergrund{f', dauert {long}' if long else ''}. Bericht kommt hierher, sobald fertig."
 
 
 # ---------------- Prüfaufgaben und Abläufe ----------------

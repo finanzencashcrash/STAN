@@ -283,10 +283,10 @@ def facts_block(app, scope: str = "owner") -> str:
     return f"Merkliste ({'vom Owner, ' if scope == 'owner' else ''}gilt immer):\n" + "\n".join(f"- {f['id']}: {f['text']}" for f in fs) if fs else ""
 
 
-def _jobs_block(jobs: dict) -> str:
+def _jobs_block(app, jobs: dict) -> str:
     stuck = ("blocked", "outcome_unknown")
     return "\n".join((f"Steht still, niemand arbeitet daran (Grund: {(t.last_error or 'unbekannt')[:160]}), Auftrag {h}: " if t.status in stuck else f"Du arbeitest im Hintergrund an {h}: ")
-                         + f"{t.payload['goal'][:300]} (Runde {t.payload['round']}, {len(t.payload['log'])} Schritte)"
+                         + f"{t.payload['goal'][:300]} (Runde {t.payload['round']}, {len(t.payload['log'])} Schritte{app.control.still(t)})"
                          + (f"\nStand: {t.payload['notes'][-1][:500]}" if t.payload["notes"] else "") + (f"\nOffen: {t.payload['todo'][:300]}" if t.payload["todo"] else "")
                          for h, t in jobs.items()) + "\nErgänzt oder ändert der Owner das: keep_working mit zu=A…" + (
                              " Das bringt auch einen stillstehenden wieder in Gang, auch bei einem bloßen „mach weiter“." if any(t.status in stuck for t in jobs.values()) else "")
@@ -294,7 +294,7 @@ def _jobs_block(jobs: dict) -> str:
 
 def _lists_block(app, lists: dict) -> str:
     from ..services.briefing import task_title
-    lines = [f"{'Steht still' if t.status == 'blocked' else 'Läuft im Hintergrund'}: {task_title(app, t)}, {h}" for h, t in lists.items()]
+    lines = [f"{'Steht still' if t.status == 'blocked' else 'Läuft im Hintergrund'}: {task_title(app, t)}, {h}{app.control.still(t)}" for h, t in lists.items()]
     return "\n".join(lines) + ("\nWeitermachen, wo sie steht: background_tasks was=nachholen mit dieser Kennung" if any(t.status == "blocked" for t in lists.values()) else "")
 
 
@@ -303,7 +303,7 @@ def running_block(app, conv) -> str:
     going = app.ledger.unfinished() if conv.role == "owner" else {}
     lists, jobs = ({h: t for h, t in going.items() if t.kind == k} for k in ("work_list", "job"))
     if lists or jobs:
-        return "\n".join(x for x in (_lists_block(app, lists) if lists else "", _jobs_block(jobs) if jobs else "") if x)
+        return "\n".join(x for x in (_lists_block(app, lists) if lists else "", _jobs_block(app, jobs) if jobs else "") if x)
     fl = app.finance.store.flow(conv.scope)
     if fl and fl["mode"] == "paused":
         return "Offen: Lebensplan-Fragebogen pausiert (weitermachen: lebensplan was=weiter)."

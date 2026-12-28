@@ -250,6 +250,8 @@ class LLMClient:
              priority: str = "interactive", wait_s: float | None = None, preempt: bool = True, think: int = 0, checked: str = "") -> Completion:
         """think: So viele Token darf das Modell vorher überlegen (0 = gar nicht). Der Gesprächsanfang im Zwischenspeicher bleibt dabei gültig.
         checked: wie bei json. Ohne die Angabe ist der Text geprüft und berichtigt."""
+        if json_schema is None and self.quality and not checked:
+            messages = self.quality().told(messages)
         comp = self._chat(messages, slot=slot, max_tokens=max_tokens, temperature=temperature, json_schema=json_schema, on_token=on_token, stop=stop, priority=priority, wait_s=wait_s, preempt=preempt, think=think)
         if json_schema is None and self.quality and not checked and comp.text and comp.finish_reason != "length":
             comp.text = self.quality().fixed([*messages, {"role": "assistant", "content": comp.text}], comp.text, slot=slot, priority=priority, wait_s=wait_s)
@@ -322,7 +324,7 @@ class LLMClient:
         self.history = (self.history + [{"ts": time.time(), "prompt": comp.prompt_tokens, "cached": comp.cached_tokens,
                                          "gen": comp.completion_tokens, "ms": comp.total_ms, "chat": priority == "interactive", "start": start,
                                          "wait_ms": max(0.0, (time.monotonic() - start) * 1000 - comp.total_ms),
-                                         "read_ms": comp.prompt_ms, "write_ms": comp.gen_ms}])[-50:]
+                                         "read_ms": comp.prompt_ms, "write_ms": comp.gen_ms}])[-400:]
         return comp
 
     def _patience(self, body: dict) -> httpx.Timeout:
@@ -562,6 +564,8 @@ class LLMClient:
         """on_text bekommt den Text einer Antwort schon beim Schreiben. Strukturierte Ausgabe. Leere/abgebrochene/ungültige Ausgaben => LLMError (blockiert, kein Raten).
         Was zurückkommt, ist geprüft und, wo nötig, berichtigt. Prüft es der Aufrufer selbst, weil er mehr weiß (Quellen, Empfänger, Dateiart), nennt checked, wo das geschieht.
         Wer nichts sagt, bekommt die Prüfung: Vergessen kann man sie nicht (stan/doors.py)."""
+        if self.quality and not checked:
+            messages = self.quality().told(messages, schema)
         d = self._record(messages, schema, slot=slot, max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text)
         return d if checked or not self.quality else self.quality().record(messages, schema, d, slot=slot, priority=priority, wait_s=wait_s)
 

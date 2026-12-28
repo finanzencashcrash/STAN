@@ -300,7 +300,7 @@ class Round:
             f"Schon aufgerufen (nicht wiederholen):\n{self._log()}" if p["log"] else "",
             "In diesem Auftrag angelegt oder geändert: " + ", ".join(p["docs"]) if p["docs"] else "",
             f"Deine Selbstkontrolle sagt, so kommst du nicht weiter. Geh jetzt anders vor: {p['hinweis']}" if p.get("hinweis") else "",
-            app.selfcheck.lessons_block(p["goal"] + " " + " ".join({x["n"] for x in p["log"]})), self.kind.note,
+            app.selfcheck.lessons_block(p["goal"] + " " + " ".join({x["n"] for x in p["log"]})), self.kind.note, app.control.hint("auftrag", "datei", "mail", "nachricht"),
             "Das ist die letzte Runde: Schreib jetzt den Bericht mit allem, was du hast." if self.last else "") if x]
 
     def _log(self) -> str:
@@ -405,10 +405,13 @@ class Round:
             self.asked_formal = True
             return FORMAL_HINT
         q, seen = self.app.quality, self._seen()
-        if not self.counted and (odd := q.sourceless(d["text"], seen)[:8]):
+        odd, bad = [] if self.counted else q.sourceless(d["text"], seen)[:8], q.form(d["text"], seen)
+        if not self.counted:
+            self.app.control.saw("auftrag", [*bad, *(f"steht in keiner Quelle: {x}" for x in odd)])
+        if odd:
             self.counted = True
             return NUMBERS_HINT.format(", ".join(odd)).replace("wie_zuvor", "genauso noch einmal")
-        if bad := q.form(d["text"], seen):
+        if bad:
             d["text"] = self._mend(d["text"], bad, lambda x: q.form(x, seen))
         return ""
 

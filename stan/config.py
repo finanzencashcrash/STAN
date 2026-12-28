@@ -67,6 +67,8 @@ class AgentConfig:
     # Einmal am Tag von sich aus nachsehen, ob etwas übersehen wird; meldet sich nur, wenn es sich lohnt (stan/services/ahead.py)
     think_ahead: bool = True
     think_ahead_hour: int = 16
+    # Wiederkehrende Fehler im eigenen Programm selbst beheben: nachstellen, in einer Kopie ändern, beweisen, beobachten (stan/services/repair.py)
+    self_repair: bool = True
     # Werkzeugliste vorne im Prompt (Cache bei Folgenachrichten); false = wie früher hinter dem Kontext
     tools_in_system: bool = True
 
@@ -432,6 +434,7 @@ agent:
   inline_answer: true      # Antwort ohne zweiten Modellaufruf, wenn kein Werkzeug nötig ist
   learn: true              # merkt sich in Gesprächspausen Fakten, Vorlieben und Korrekturen (steht unter der nächsten Antwort)
   think_ahead: true        # denkt einmal am Tag mit und meldet sich nur, wenn dir sonst etwas entgeht
+  self_repair: true        # behebt wiederkehrende Fehler im eigenen Programm selbst, nur wenn er es beweisen kann, und nimmt es sonst zurück
   tools_in_system: true    # Werkzeugliste vorne im Prompt (schnellere Folgenachrichten)
 
 whatsapp:

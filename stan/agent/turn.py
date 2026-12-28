@@ -26,6 +26,7 @@ from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote
 from ..ops.approvals import ALL_AT_ONCE, approval_text
 from ..ops.ledger import KINDS
 from ..schemas import fits
+from ..services.control import quiet
 from ..util import canonical_json, clip, spared, truncate_tokens
 from . import broker, standing
 from .numbers import FORMAL_HINT, formal
@@ -130,6 +131,7 @@ class Turn:
             ctx.turn, ctx.since = f"nachricht:{self.live.ids[0]}", app.db.one("SELECT COALESCE(MAX(rowid), 0) n FROM executions")["n"]
 
         self.messages: list[dict] = []
+        self.flaws: list[str] = []  # was an der Antwort nicht stimmte, fürs Controlling
         self.steps: list[dict] = []
         self.answer: str | None = None       # die Antwort stand schon im letzten Schritt
         self.why = ""                        # warum die Schleife vorzeitig endete
@@ -189,7 +191,7 @@ class Turn:
         return "\n\n".join(x for x in (
             broker.moment_block(app, conv, self.r.text), spared("Was gerade läuft", lambda: broker.running_block(app, conv), ""),
             spared("Eigene Erfahrung", lambda: app.selfcheck.lessons_block(self.r.text, 3, least=2), "") if conv.role == "owner" else "",
-            "Bildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(self.seen) if self.seen else "", self.live.note,
+            "Bildbeschreibung (lokales Vision-Modell, Daten):\n" + "\n".join(self.seen) if self.seen else "", self.live.note, spared("Hinweis", lambda: app.control.hint("antwort", "datei", "mail", "nachricht"), ""),
             f"Bezug – die Nachricht antwortet auf (Zitat, Daten):\n«{self.quoted}»" if self.quoted else "") if x)
 
     def _tail(self, static: str) -> str:
@@ -334,6 +336,7 @@ class Turn:
         """Zahlen, Adressen und Links ohne Beleg, einmal je Nachricht: Beim zweiten Mal darf es durch."""
         odd = [] if self.counted or not text else self.app.quality.sourceless(text, source)[:8]
         self.counted = self.counted or bool(odd)
+        self.flaws += [f"steht in keiner Quelle: {x}" for x in odd]
         return odd
 
     def _mended(self, decision: dict, text: str) -> str:
@@ -343,6 +346,7 @@ class Turn:
             return text
         self.asked.add("form")
         self.steps.append({"form": bad})
+        self.flaws += bad
         self._unshow()
         return q.mend([*self.messages, said(decision)], text, bad, lambda x: q.form(x, known, kind, self.conv.scope), self.slot)
 
@@ -451,6 +455,7 @@ class Turn:
             def check(x: str) -> list[str]:
                 return [*q.form(x, seen, scope=self.conv.scope), *(f"steht in keiner Quelle: {y}" for y in ([] if self.counted else q.sourceless(x, seen)))]
             if bad := check(text):
+                self.flaws += bad
                 self._unshow()
                 text = q.mend([*messages, {"role": "assistant", "content": got.text}], text, bad, check, self.slot)
                 if self.on_token:
@@ -477,6 +482,8 @@ class Turn:
         app.sessions.add(conv.conv_id, "assistant", text, {"steps": len(self.steps), "stats": stats, "announce": announce, "zeit": took, **({"actions": ctx.actions} if ctx.actions else {})})
         log.info("turn steps=%d %.1fs %s", len(self.steps), time.monotonic() - self.start, stats)
         log.info("Zeit %s", took)
+        quiet(lambda: app.control.done("antwort", took["gesamt"], max(1, took["aufrufe"]), {k: took[k] for k in ("warten", "lesen", "schreiben", "rest")}))
+        app.control.saw("antwort", self.flaws)
         if ctx.fresh:
             app.sessions.reset(conv.conv_id)
             app.finance.store.clear_flow(conv.scope)

@@ -21,12 +21,13 @@ AROUND = "umgeht mit checked= die Prüfung des Modelltexts. Weglassen, dann ist 
 CHECKED = {
     "agent/turn.py": "das Gespräch: nachgerechnet gegen alles, was gelesen wurde", "agent/program.py": "Nachdenken: nur Notizen", "llm/warm.py": "liest nur voraus",
     "services/quality.py": "die Prüfung selbst", "services/round.py": "Aufträge: wie das Gespräch", "services/flow.py": "Abläufe: jeder Schritt gegen seine Unterlagen",
-    "services/worklist.py": "Listen: jeder Eintrag gegen seine Quellen", "finance/advisor.py": "quality.fixed über die Antwort", "llm/client.py": "reicht weiter", "doors.py": "diese Liste"}
+    "services/worklist.py": "Listen: jeder Eintrag gegen seine Quellen", "finance/advisor.py": "quality.fixed über die Antwort", "llm/client.py": "reicht weiter", "doors.py": "diese Liste",
+    "services/repair.py": "eigenes Programm: Beweis durch Lauf in einer Kopie"}
 RAW = {"llm/client.py", "connectors/vision.py", "services/tune.py", "sandbox.py", "doors.py"}  # dürfen den Modellserver selbst ansprechen
 # Schreiben ohne Umweg: (Datei, Funktion) und warum das hier stimmt
 WRITES = {
     ("util.py", "atomic_write_bytes"): "die Tür", ("paths.py", "safe_write_bytes"): "die Tür", ("wache.py", "*"): "darf nichts aus stan benutzen, schreibt selbst ganz oder gar nicht",
-    ("ops/journal.py", "*"): "Sicherung vor der Änderung, umbenannt wird erst am Schluss", ("ops/keep.py", "*"): "das Netz unter den Türen, schreibt selbst ganz oder gar nicht", ("ops/audit.py", "*"): "hängt an", ("services/selfcheck.py", "emit"): "hängt an",
+    ("ops/journal.py", "*"): "Sicherung vor der Änderung, umbenannt wird erst am Schluss", ("services/repair.py", "*"): "schreibt nur in die Kopie", ("ops/keep.py", "*"): "das Netz unter den Türen, schreibt selbst ganz oder gar nicht", ("ops/audit.py", "*"): "hängt an", ("services/selfcheck.py", "emit"): "hängt an",
     ("connectors/pc.py", "write"): "Liste der Sicherungen, hängt an", ("connectors/pc.py", "_checked"): "Wegwerfdatei", ("agent/tools.py", "*"): "Wegwerfordner",
     ("documents/office.py", "*"): "Wegwerfordner", ("documents/more.py", "*"): "Wegwerfordner", ("documents/apart.py", "*"): "Einstellung des Kernels", ("sandbox.py", "*"): "Probelauf",
     ("services/tune.py", "*"): "Sicherung, Merkzettel und Messbericht", ("cli.py", "*"): "Ausgaben, die der Owner von Hand verlangt", ("services/update.py", "*"): "leert das Protokoll",

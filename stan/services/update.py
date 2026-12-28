@@ -67,7 +67,7 @@ def _save(app, key: str, value: str | None) -> None:
             c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
 
 
-def launch(root: Path, protocol: Path) -> None:
+def launch(root: Path, protocol: Path, *how: str) -> None:
     """update.sh losgelöst starten: Es beendet STAN und darf nicht mit ihm sterben."""
     if not shutil.which("systemd-run"):
         raise UpdateError("systemd-run fehlt")
@@ -76,9 +76,16 @@ def launch(root: Path, protocol: Path) -> None:
     if node.is_file() and (m := re.search(r"STAN_NODE=(\S+)", node.read_text(encoding="utf-8"))):
         path = f"{Path(m[1]).parent}:{path}"
     r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit=stan-update-{int(time.time())}", f"--setenv=PATH={path}", "/bin/bash", "-c",
-                        'bash "$1" > "$2" 2>&1; echo "ENDE:$?" >> "$2"', "stan-update", str(root / "deploy" / "update.sh"), str(protocol)], capture_output=True, text=True, timeout=30)
+                        's="$1" p="$2"; shift 2; bash "$s" "$@" > "$p" 2>&1; echo "ENDE:$?" >> "$p"', "stan-update", str(root / "deploy" / "update.sh"), str(protocol), *how], capture_output=True, text=True, timeout=30)
     if r.returncode:
         raise UpdateError(clip(r.stderr.strip(), 300) or "der Start wurde abgelehnt")
+
+
+def take_over(app) -> None:
+    """Was sich im Programmordner geändert hat, einbauen und neu starten, ohne etwas Neues zu holen. Laufende Arbeit geht danach weiter."""
+    protocol = app.layout.implementation / "einbau.log"
+    protocol.parent.mkdir(parents=True, exist_ok=True)
+    launch(_root(), protocol, "--nur-einbauen")
 
 
 def start(app) -> str:

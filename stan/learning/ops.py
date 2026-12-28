@@ -22,7 +22,7 @@ def _make(app, a, scope):
         return OpResult({"dokument": a["document_id"].upper(), "titel": m.get("title"), "hinweis": "Läuft schon; STAN meldet sich, wenn die Karten fertig sind."})
     tid = app.ledger.add("make_cards", {"document_id": a["document_id"].upper(), "max_cards": a.get("max_cards"), "conv_id": a.get("gespraech")},
                          scope=scope, priority=5, dedupe_key=key)
-    return OpResult({"task": tid, "dokument": a["document_id"].upper(), "titel": m.get("title"),
+    return OpResult({"task": tid, "dokument": a["document_id"].upper(), "titel": m.get("title"), **app.control.when("make_cards", {"document_id": a["document_id"]}, scope),
                      "hinweis": "Läuft im Hintergrund; STAN meldet sich, wenn die Karten fertig sind."})
 
 

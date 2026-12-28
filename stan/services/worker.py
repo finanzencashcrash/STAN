@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 
 from ..llm.client import LLMBusy, LLMError
@@ -18,6 +19,7 @@ from ..ops.approvals import UNATTENDED
 from ..ops.ledger import KINDS, ROUNDS, WITHOUT_MODEL, LeaseLost
 from ..ops.work import WORK, Later, Work, duty
 from ..util import BERLIN, clip, first_of, iso
+from .control import quiet, shares
 from .tasks import HANDLERS, Run
 
 log = logging.getLogger("stan.worker")
@@ -108,7 +110,7 @@ class Worker:
         self.schedule()
         if app.stop.active():
             return
-        self.each(("Erinnerungen", app.reminders.deliver), ("Ausfälle", self.watch), ("Selbstkontrolle", app.selfcheck.tick), ("Update", self.after_update), ("Selbstverwaltung", lambda: own.tick(app)),
+        self.each(("Erinnerungen", app.reminders.deliver), ("Ausfälle", self.watch), ("Selbstkontrolle", app.selfcheck.tick), ("Controlling", app.control.tick), ("Update", self.after_update), ("Selbstverwaltung", lambda: own.tick(app)),
                   ("Lernen", lambda: app.cfg.learning.enabled and app.courses.tick()), ("Eingangsordner", self.scan_inbox), ("Dienste", self.connectors))
 
     def each(self, *parts) -> None:
@@ -168,6 +170,7 @@ class Worker:
     def run_task(self, task, lease) -> None:
         """Ein Anlauf. Was dabei geschieht, hält ops/work.py fest, bis der Stand gespeichert ist."""
         app, run, token, stopped = self.app, Run(self.app, task, lease), WORK.set(Work(self.app, task.task_id)), None
+        began = time.monotonic()
         try:
             if app.stop.active():
                 app.ledger.finish(lease, "ready", error="STOP aktiv", uncounted=True)
@@ -183,6 +186,8 @@ class Worker:
         if stopped:
             self._stopped(task, lease, stopped)
         app.journal.follow(task.task_id)
+        took = time.monotonic() - began
+        quiet(lambda: app.control.worked(task, took, shares(app.llm, began, took)))
 
     def _stopped(self, task, lease, exc: BaseException) -> None:
         app = self.app

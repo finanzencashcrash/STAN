@@ -87,7 +87,7 @@ def _contract(app, a, scope):
         if app.ledger.under_way(f"auszug:{did}"):
             return OpResult({"hinweis": "Läuft schon"})
         app.ledger.add("statement", {"document_id": did}, priority=5, dedupe_key=f"auszug:{did}")
-        return OpResult({"hinweis": "Läuft im Hintergrund, je Seite etwa ein bis zwei Minuten; das Ergebnis kommt von selbst."}, target_ref=did)
+        return OpResult({**app.control.when("statement", {"document_id": did}), "hinweis": "Läuft im Hintergrund, das Ergebnis kommt von selbst."}, target_ref=did)
     for k in ("kuendigen_bis", "laeuft_bis"):
         if a.get(k):
             try:

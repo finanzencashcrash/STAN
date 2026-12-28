@@ -475,3 +475,19 @@ def guarded(check) -> list[str]:
         log.exception("Prüfung ausgefallen")
         return []
     return [got] if isinstance(got, str) and got else list(got or [])
+
+
+# Welche Art Mangel das ist: So zählt das Controlling gleiche zusammen und sagt sie dem Modell beim nächsten Mal vorher
+SORTS = (("steht in keiner Quelle", "Zahlen, Adressen oder Links, die in keiner Quelle stehen"), ("dieses Datum gibt es nicht", "ein Datum, das es nicht gibt"), (r": der [\d.]+ ist ein ", "falscher Wochentag zum Datum"),
+         (r"das sind \d+ ", "falsche Dauer zwischen zwei Daten"), ("richtig ist|die Posten darüber ergeben|ergibt sich nicht aus", "Summen und Rechnungen, die nicht aufgehen"), ("^Platzhalter", "Platzhalter, die noch jemand ausfüllen müsste"),
+         ("^doppelt|im Kreis", "derselbe Satz zweimal"), ("steht nichts$", "eine Überschrift ohne Text darunter"), ("mitten im Satz", "zu lang für den Platz, der Text bricht mitten im Satz ab"), ("auf Englisch", "englische Sätze im deutschen Text"),
+         ("Kennung|gibt es nicht$", "Kennungen, die es nicht gibt oder die der Empfänger nicht kennt"), ("Betreff|Anrede|nach dem Gruß|Bemerkung an den Owner", "Bemerkungen, die nicht zum Text gehören"),
+         ("Schriftzeichen|Umlaute|Steuerzeichen", "kaputte Zeichen"))
+
+
+def kind_of(flaw: str) -> str:
+    return next((label for rx, label in SORTS if re.search(rx, flaw)), None) or clip_words(flaw)
+
+
+def clip_words(flaw: str) -> str:
+    return " ".join(re.sub(r"[„\"'].*?[“\"']|\d+", "", flaw).split())[:70].strip(" :,;.") or "Sonstiges"

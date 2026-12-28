@@ -208,6 +208,24 @@ def _lessons(r: Run) -> None:
     r.done({"gelernt": r.app.selfcheck.learn(r.payload)})
 
 
+@handles("repair")
+def _repair(r: Run) -> None:
+    from . import repair
+    if not r.heavy():
+        return
+    if got := repair.run(r.app, r.payload, r.beat):
+        stand, text, daten = got
+        r.tell(text, "Eigener Fehler behoben")
+
+        def end():
+            with r.app.db.tx():
+                r.app.control.mark(r.payload["vorfall"], stand, daten)
+                r.app.ledger.finish(r.lease, "done")
+        r.end = end
+    else:
+        r.done()
+
+
 @handles("ahead")
 def _ahead(r: Run) -> None:
     from .ahead import think

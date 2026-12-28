@@ -6,9 +6,10 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="$HOME/.local/share/stan"
 CFG="$HOME/.config/stan"
 
+eigen=0
+if [ "${1:-}" != "--nur-einbauen" ]; then  # sonst: nur übernehmen, was STAN hier selbst geändert hat
 echo "== Code holen"
 # Hat STAN oder jemand anderes hier selbst etwas geändert, darf das kein Update verhindern und nicht verloren gehen
-eigen=0
 if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
   git -C "$REPO" -c user.name=stan -c user.email=stan@localhost stash push -q -m "vor dem Update $(date '+%d.%m.%Y %H:%M')" && eigen=1
 fi
@@ -21,6 +22,7 @@ if [ "$eigen" = 1 ]; then
     git -C "$REPO" reset -q --hard HEAD
     echo "   Eigene Änderungen am Programm passen nicht zur neuen Version. Sie liegen noch da: git -C $REPO stash show -p"
   fi
+fi
 fi
 
 echo "== Programm aktualisieren"

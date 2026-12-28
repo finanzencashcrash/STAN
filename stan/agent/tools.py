@@ -1213,7 +1213,7 @@ def t_skill_run(ctx, a):
                                        "conv_id": getattr(ctx.conv, "conv_id", None)},
                          scope=ctx.scope, priority=4)
     ctx.record("skill_run", "gestartet", text=f"{a['name']} ({tid})")
-    return _fmt({"status": "gestartet", "skill": a["name"], **taken,
+    return _fmt({"status": "gestartet", "skill": a["name"], **taken, **app.control.when("skill_run", app.ledger.get(tid).payload, ctx.scope),
                  "hinweis": "Läuft im Hintergrund, Ergebnis kommt als eigene Nachricht. Dem Owner nur das kurz sagen."})
 
 
@@ -2040,8 +2040,12 @@ def proofread(ctx: TurnContext, name: str, args: dict, mend: Callable, known: st
 
     def check(x: str) -> list[str]:
         return q.form(x, known, kind, ctx.scope)
+    first = [f"steht in keiner Quelle: {x}" for x in q.sourceless(args[key], known)[:8]]
     if bad := check(args[key]):
+        ctx.app.control.saw(kind, [*bad, *first])
         args = {**args, key: mend(args[key], bad, check)}
+    else:
+        ctx.app.control.saw(kind, first)
     return args, bad, q.sourceless(args[key], known)[:8]
 
 
@@ -2233,10 +2237,10 @@ def t_work_list(ctx, a):
         if t.kind == "work_list" and t.status in ("ready", "running", "retry_wait") and t.payload["items"] == items and t.payload.get("skill") == skill:
             return _fmt({"status": "läuft schon", "hinweis": "Genau diese Liste ist bereits in Arbeit."})
     talk = "\n".join(f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 600)}" for h in app.sessions.history(ctx.conv.conv_id, limit=6)) if ctx.conv else ""
-    app.ledger.add("work_list", worklist.new(a["titel"], items, a.get("auftrag") or "", skill, words=ctx.message, talk=talk, foreign=not direct(ctx)), scope="owner", priority=4)
+    app.ledger.add("work_list", order := worklist.new(a["titel"], items, a.get("auftrag") or "", skill, words=ctx.message, talk=talk, foreign=not direct(ctx)), scope="owner", priority=4)
     ctx.record("work_list", "gestartet", text=f"{a['titel']}, {len(items)} Einträge")
-    return _fmt({"status": "gestartet", "anzahl": len(items),
-                 "hinweis": "Läuft im Hintergrund. Jedes Ergebnis wird geprüft, am Ende kommt alles zusammen mit einer Übersicht. Dem Owner nur das kurz sagen, keine Dauer versprechen."})
+    return _fmt({"status": "gestartet", "anzahl": len(items), **(long := app.control.when("work_list", order)),
+                 "hinweis": "Läuft im Hintergrund. Jedes Ergebnis wird geprüft, am Ende kommt alles zusammen mit einer Übersicht. Dem Owner nur das kurz sagen" + (", mit der Dauer." if long else ", keine Dauer versprechen.")})
 
 
 def _chains(ctx) -> list[str]:
@@ -2270,7 +2274,7 @@ def t_keep_working(ctx, a):
     job.start(app, said, ctx.conv, kept=sorted(ctx.kept), words=ctx.message, proof=ctx.proof, private=any(x["op"] in PRIVATE | {"read_more"} for x in ctx.actions or []),
               foreign=not direct(ctx), pc_free=ctx.pc_free)
     ctx.record("keep_working", "gestartet", text=a["auftrag"])
-    return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})
+    return _fmt({"status": "gestartet", **app.control.when("job", {}), "hinweis": "Läuft im Hintergrund, bis alles fertig ist; das Ergebnis kommt von selbst. Dem Owner nur das kurz sagen."})
 
 
 TOOLS["keep_working"] = Tool(

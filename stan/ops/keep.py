@@ -579,6 +579,8 @@ class RootKeeper(Keeper):
                 continue
             with duty(app):
                 fresh = [r["text"] for r in rows if first_time(app, f"geheilt:{r['id']}:{r['sha'][:12]}")]
+                for r in rows:
+                    app.control.incident(f"datei:{r['ort']}", "datei", r["text"])
                 if fresh:
                     app.channels.notify_owner("Bei meinen Dateien war etwas nicht in Ordnung:\n" + "\n".join(f"- {t}" for t in fresh[:8]) + (f"\n- und {len(fresh) - 8} weitere" if len(fresh) > 8 else ""))
             k.told([r["id"] for r in rows])

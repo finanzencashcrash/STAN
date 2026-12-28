@@ -77,7 +77,7 @@ class Watch(logging.Handler):
         try:
             if not r.name.startswith("stan") and r.levelno < logging.WARNING:
                 return
-            line = {"ts": f"{datetime.now(BERLIN):%Y-%m-%d %H:%M:%S}", "art": r.levelname, "wo": r.name, "text": self.text(r)}
+            line = {"nr": time.time_ns(), "ts": f"{datetime.now(BERLIN):%Y-%m-%d %H:%M:%S}", "art": r.levelname, "wo": r.name, "text": self.text(r)}
             if r.exc_info and r.exc_info[0]:
                 line["fehler"] = r.exc_info[0].__name__ + ": " + self.check.black(str(r.exc_info[1]))[:300]
                 line["stelle"] = [f"{'/'.join(Path(f.filename).parts[-3:])}:{f.lineno} {f.name}" for f in traceback.extract_tb(r.exc_info[2])][-14:]
@@ -281,7 +281,8 @@ class SelfCheck:
                     # Lädt eine Datei nicht, knallt es überall, wo sie gebraucht wird: Das ist ein Fehler, nicht einer je Stelle
                     what = x["fehler"].split(":")[0]
                     count[k] = count.get(k := what if what in ("IndentationError", "SyntaxError", "TabError") else f"{what} in {own}", 0) + 1
-            out += [(f"fehler:{k}", f"Derselbe Programmfehler ist heute {n}-mal aufgetreten ({k}).") for k, n in count.items() if n >= 10]
+            out += [(f"fehler:{k}", f"Derselbe Programmfehler ist heute {n}-mal aufgetreten ({k}).") for k, n in count.items() if n >= 10 and not app.control.on_it(k)]
+        out += app.control.helpless()
         free = app.resources.snapshot()["disk_free_pct"]
         if free < min(5, app.cfg.resources.disk_warn_pct):
             out.append(("platte", f"Die Festplatte ist fast voll, nur noch {free} % frei. Bitte Platz schaffen, sonst kann ich nichts mehr speichern."))
@@ -370,6 +371,8 @@ class SelfCheck:
             return "\n".join(f"{x['ts']} {x['art']} {x['wo']}: {x['text']}" + (f"\n    {x['fehler']}\n    " + "\n    ".join(x["stelle"]) if x.get("stelle") else "") for x in rows)
         if rows := self.history()[-60:]:
             parts.append("## Warnungen und Fehler\n" + lines(rows))
+        if seen := safe(app.control.incidents):
+            parts.append("## Vorfälle\n" + (seen if isinstance(seen, str) else "\n".join(f"{v['n']}-mal {self.black(v['text'])} [{v['stand']}]" + "".join(f"\n    {k}: {self.black(v['daten'][k])}" for k in ("ursache", "versuch") if v["daten"].get(k)) for v in seen[-40:])))
         if self.watching and self.watching.last:
             parts.append("## Letzte Meldungen\n" + lines([x for x in self.watching.last if "stelle" not in x][-80:]))
         return f"STAN-Fehlerbericht_{now:%Y-%m-%d_%H%M}.txt", ("\n\n".join(parts) + "\n").encode(), "text/plain"
@@ -380,4 +383,5 @@ class SelfCheck:
         return {"probleme": [text for _, text in self.problems()] or "keine",
                 "aufträge": [{"was": task_title(self.app, t), "stand": t.status, **({"selbst_umgesteuert": t.payload["rettung"]} if t.payload.get("rettung") else {}),
                               **({"hinweis_der_selbstkontrolle": t.payload["hinweis"]} if t.payload.get("hinweis") else {})} for t in tasks],
+                **self.app.control.overview(),
                 "gelernt": [{"nr": x["id"], "lage": x["lage"], "besser": x["besser"]} for x in self.lessons()[:20]]}

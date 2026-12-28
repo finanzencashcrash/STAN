@@ -380,6 +380,7 @@ class Batch:
         text = clip(text, max(4000, (self.room - 9000) * 3 - len(shared)), "gekürzt")
         again = f"\n\nBeim letzten Versuch ist es daran gescheitert: {entry['gruende'][-1]}" if entry.get("gruende") else ""
         messages = [{"role": "system", "content": shared}, {"role": "user", "content": f"Eintrag {i + 1} von {len(p['items'])}:\n<eintrag>\n{text}\n</eintrag>{again}\n\nErledige ihn jetzt."}]
+        messages = self.app.control.told(messages, "liste")
         form, seen, bad = self._form(docs, drafts), shared + text, []
         for turn in range(TURNS):
             d = self._ask(messages, form)
@@ -427,7 +428,7 @@ class Batch:
 
         def check(x: str) -> list[str]:
             return [y for y in [*q.form(x, seen, kind), *(f"das steht in keinen Daten: {z}" for z in q.sourceless(x, seen, long_ints=True))] if y not in entry.get("zahlen", [])]
-        if not text or not (bad := check(text)):
+        if not text or not (bad := self.app.control.saw("liste", check(text))):
             return text
         self.beat()
         text = q.mend(messages, text, bad, check, self.slot, priority="background", wait_s=WAIT_S)

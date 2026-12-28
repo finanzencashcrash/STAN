@@ -117,7 +117,7 @@ def t_application(ctx, a):
             return _fmt({"status": "läuft schon"})
     app.ledger.add("skill_run", {"name": sk["name"], "sk": sk, "input": text, "documents": docs, "conv_id": ctx.conv.conv_id if ctx.conv else None}, scope=ctx.scope, priority=4)
     ctx.record("bewerbung", "gestartet")
-    return _fmt({"status": "gestartet", "hinweis": "Läuft im Hintergrund, das Ergebnis kommt als eigene Nachricht in diesen Chat. Nur das kurz sagen."})
+    return _fmt({"status": "gestartet", **app.control.when("skill_run", {"name": sk["name"], "input": text}, ctx.scope), "hinweis": "Läuft im Hintergrund, das Ergebnis kommt als eigene Nachricht in diesen Chat. Nur das kurz sagen."})
 
 
 def _args(required: list[str], **props):

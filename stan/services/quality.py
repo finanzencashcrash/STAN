@@ -23,6 +23,7 @@ from ..flaws import cut_off, fits, garbled, guarded, measured, texts
 from ..llm.client import LLMBadOutput, LLMError
 from ..agent.steps import variant
 from ..util import MAIL, clip, mail_in
+from .control import quiet, way
 
 log = logging.getLogger("stan.quality")
 
@@ -46,6 +47,15 @@ NOTHING_SAID = "Das Ergebnis ist leer"
 class Quality:
     def __init__(self, app):
         self.app = app
+
+    # ---------------- 0. Aus dem Controlling (control.py): was hier zuletzt schiefging, und was diesmal ----------------
+    def told(self, messages: list[dict], schema: dict | None = None) -> list[dict]:
+        where = way(schema)
+        return quiet(lambda: self.app.control.told(messages, where)) or messages
+
+    def saw(self, schema: dict | None, bad: list[str]) -> None:
+        where = way(schema)
+        quiet(lambda: self.app.control.saw(where, bad))
 
     # ---------------- 1. Nachrechnen ----------------
     def faults(self, text: str, seen: str, kind: str = "antwort", scope: str = "owner") -> list[str]:
@@ -125,13 +135,15 @@ class Quality:
 
         def check(x: str) -> list[str]:
             return [*self.form(x, seen, kind, scope), *(f"steht in keiner Quelle: {y}" for y in self.sourceless(x, seen)), *([y] if also and (y := also(x)) else [])]
-        return self.mend(messages, text, bad, check, slot, **how) if text and (bad := check(text)) else text
+        if text:
+            self.saw(None, bad := check(text))
+        return self.mend(messages, text, bad, check, slot, **how) if text and bad else text
 
     def write(self, messages: list[dict], kind: str = "antwort", more: str = "", look: str = "", also=None, stop=None, scope: str = "owner", slot: int | None = None, max_tokens: int | None = None, **how) -> str:
         """Freien Text schreiben lassen, geprüft und berichtigt. look: was das ist; dann folgt der Blick am Schluss. stop(text): Das ist gar kein Ergebnis, nichts prüfen."""
         ask = self.app.llm.prose if how.get("priority") == "background" else self.app.llm.chat  # im Gespräch liest der Owner beim Schreiben mit
         how_raw = {**how, "checked": "fixed gleich danach"}
-        got = ask(messages, slot=slot, max_tokens=max_tokens, **how_raw)
+        got = ask(self.told(messages), slot=slot, max_tokens=max_tokens, **how_raw)
         text = (got.text or "").strip()
         if not text or stop and stop(text):
             return text
@@ -147,7 +159,7 @@ class Quality:
 
     def json(self, messages: list[dict], schema: dict, slot: int | None = None, own_numbers: bool = False, **how) -> dict:
         """Ein Datensatz mit Texten. Geprüft ist er wie jeder andere; own_numbers: Er darf eigene Zahlen haben, etwa im Rechenbeispiel einer Lektion."""
-        d = self.app.llm.json(messages, schema, slot=slot, checked="record gleich danach", **how)
+        d = self.app.llm.json(self.told(messages, schema), schema, slot=slot, checked="record gleich danach", **how)
         how.pop("max_tokens", None)
         return self.record(messages, schema, d, slot, own_numbers, **how)
 
@@ -165,9 +177,11 @@ class Quality:
                 out += bad
             return list(dict.fromkeys(out))
         talk = messages
+        self.saw(schema, first := check(d))
         for _ in range(2):
-            if not (bad := check(d)):
+            if not (bad := check(d) if first is None else first):
                 return d
+            first = None
             talk = [*talk, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": MEND.format(bad="\n".join(f"- {x}" for x in bad[:10]))}]
             try:
                 got = self.app.llm.json(talk, CHANGES, slot=slot, max_tokens=1600, checked="record rechnet das Ergebnis nach", **how).get("aenderungen") or []
