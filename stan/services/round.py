@@ -20,9 +20,9 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 from ..agent.broker import strip_log
-from ..agent.numbers import FORMAL_HINT, TOKEN, formal, unsupported
+from ..agent.numbers import FORMAL_HINT, TOKEN, formal
 from ..agent.steps import CHARS_PER_TOKEN, READS, checked, fit_messages, proves, result_of, said, size, too_long, variant
-from ..agent.turn import NUMBERS_HINT
+from ..agent.turn import LOOK_HINT, NUMBERS_HINT
 from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..util import BERLIN, addresses, canonical_json, clip, first_of, new_id, reason, sha256_bytes
@@ -82,6 +82,7 @@ class Kind:
     only: frozenset | None = None  # nur diese Werkzeuge
     without: frozenset = frozenset()  # diese nicht: Ein Listeneintrag beginnt keine neue Liste
     rounds: int = MAX_ROUNDS
+    look: bool = False             # Endkontrolle am Schluss über das ganze Ergebnis
     note: str = ""                 # zählt zum Fertigwerden, steht am Schluss der Eingabe
 
 
@@ -273,7 +274,7 @@ class Round:
                 break
             if d["action"] != self.finish:
                 self._called(d["action"], d["args"])
-            elif not (hint := self._gap(d)):
+            elif not (hint := self._gap(d) or self._last_look(d)):
                 return {**d, "text": strip_log(d["text"]).strip(), **({"forced": True} if self.last else {})}
             else:
                 self._tell(hint)
@@ -403,11 +404,37 @@ class Round:
         if formal(d["text"]) and not self.asked_formal:
             self.asked_formal = True
             return FORMAL_HINT
+        q, seen = self.app.quality, self._seen()
+        if not self.counted and (odd := q.sourceless(d["text"], seen)[:8]):
+            self.counted = True
+            return NUMBERS_HINT.format(", ".join(odd)).replace("wie_zuvor", "genauso noch einmal")
+        if bad := q.form(d["text"], seen):
+            d["text"] = self._mend(d["text"], bad, lambda x: q.form(x, seen))
         return ""
+
+    def _mend(self, text: str, bad: list[str], check) -> str:
+        return self.app.quality.mend(self.messages, text, bad, check, self.slot, priority="background", wait_s=900)
+
+    def _seen(self) -> str:
+        """Alles, was in diesem Auftrag je vorlag. Aus früheren Runden sind Zahlen, Adressen und Links gemerkt."""
+        return "\n".join([*(m["content"] for m in self.messages[1:] if m["role"] == "user"), " ".join(self.p.get("zahlen", [])), *self.p["adressen"], *sorted(self.urls)])
+
+    def _last_look(self, d: dict) -> str:
+        """Die Endkontrolle, einmal je Auftrag: das ganze Ergebnis gegen den Auftrag, solange alles noch im Zwischenspeicher steht. Kleine Aufträge, bei denen nichts entstanden ist, brauchen sie nicht."""
+        p, app = self.p, self.app
+        if not self.kind.look or p.get("gegengeprüft") or not (len(p["log"]) >= 3 or p["docs"] or p.get("did")):
+            return ""
+        p["gegengeprüft"] = p["gerügt"] = True
+        bad = [f"{x}: {y}" for x in p["docs"] for y in app.quality.file("owner", x)]
+        bad += app.quality.look(self.messages, ", ".join(["dein Bericht", *p["docs"]]), self.slot, priority="background", wait_s=900)
+        if self.last:  # zum Beheben ist kein Platz mehr: Dann ist er so nicht fertig
+            d["mängel"] = bad
+            return ""
+        return LOOK_HINT.format("\n".join(f"- {x}" for x in bad)).replace("wie_zuvor", f"„{self.finish}“ genauso noch einmal") if bad else ""
 
     def _called(self, name: str, args: dict) -> None:
         from ..agent.broker import signature
-        from ..agent.tools import TOOLS
+        from ..agent.tools import TOOLS, proofread, remarked
         if name == "tool_info":
             t = TOOLS[args["name"]]
             self._tell(f"{t.name}({signature(t.schema(self.ctx))}): {t.description}")
@@ -416,7 +443,12 @@ class Round:
         if why := self._allowed(name, args, key) or self._unfounded(name, args):
             self._tell(why)
             return
-        out = self._execute(name, args, key)
+        args, mended, odd = proofread(self.ctx, name, args, self._mend, self._seen())
+        if odd and not self.counted and name in ("mail_draft", "send_message"):  # einmal zurückweisen; danach darf derselbe Aufruf durch
+            self.counted = True
+            self._tell("Nicht ausgeführt. " + NUMBERS_HINT.format(", ".join(odd)))
+            return
+        out = remarked(self._execute(name, args, key), mended, odd)
         self._ran(name, args, key, out)
         self.messages.append(result_of(name, out))
 
@@ -426,11 +458,7 @@ class Round:
         self.ctx.seen, self.ctx.proof = "\n".join(m["content"] for m in self.messages[1:] if m["role"] == "user"), self._proof()
         if name == "skill_run" and (why := invented(self.ctx, args.get("input") or "")):
             return f"Nicht ausgeführt. {why}"
-        if self.counted or name not in ("create_file", "mail_draft"):
-            return ""
-        odd = unsupported(str(args.get("content") or args.get("body") or ""), self.ctx.seen + "\n" + " ".join(self.p.get("zahlen", [])))
-        self.counted = bool(odd)  # einmal zurückweisen; danach darf derselbe Aufruf durch
-        return "Nicht ausgeführt. " + NUMBERS_HINT.format(", ".join(odd[:8])) if odd else ""
+        return ""
 
     def _must_share(self) -> bool:
         return time.monotonic() > self.until and self.others()

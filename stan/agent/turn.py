@@ -21,18 +21,19 @@ from typing import Callable
 
 import jsonschema
 
+from ..documents.ops import unfit
 from ..llm.client import LLMBadOutput, LLMError, LLMUnavailable, cut_at_quote
 from ..ops.approvals import ALL_AT_ONCE, approval_text
 from ..ops.ledger import KINDS
 from ..schemas import fits
 from ..util import canonical_json, clip, truncate_tokens
 from . import broker, standing
-from .numbers import FORMAL_HINT, formal, unsupported
+from .numbers import FORMAL_HINT, formal
 from .program import ponder
 from .router import Route
 from .steps import (CHARS_PER_TOKEN, ONE_GO, READS, SHORTENED, checked, fit_messages, half_record, proof_text, result_of, said, seen_text, size, too_long, tool_call, unwrap_answer, variant,
                     went_well)
-from .tools import TOOLS, TurnContext, direct, run_tool, tools_for
+from .tools import TOOLS, TurnContext, direct, proofread, remarked, run_tool, tools_for
 
 log = logging.getLogger("stan.agent")
 QREF = re.compile(r"\b(ENT\d+|M\d+|K\d+|D\d+|R\d+|C\d+)\b")
@@ -49,9 +50,10 @@ HAND_OVER_SCHEMA = {"type": "object", "additionalProperties": False, "required":
 # mehrstufige Aufträge: genug Schritte, Zeit und Platz je Ergebnis, auch bei älteren Konfigurationen
 MIN_STEPS, MIN_TIMEOUT_S, MIN_RESULT_TOKENS = 14, 900, 3000
 MIN_OUT = 1200  # so viel Platz zum Schreiben bleibt immer frei
-NUMBERS_HINT = ("Diese Zahlen stehen in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
-                "nachrechnen und das Ergebnis übernehmen. Stammen sie sicher aus Allgemeinwissen, dann wie_zuvor; sonst berichtigen oder streichen. "
+NUMBERS_HINT = ("Das steht in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
+                "nachrechnen und das Ergebnis übernehmen, Adressen nachsehen. Stammen sie sicher aus Allgemeinwissen, dann wie_zuvor; sonst berichtigen oder streichen. "
                 "Danach die ganze Antwort noch einmal, alles Übrige vollständig behalten.")
+LOOK_HINT = "Vor dem Abschicken noch einmal angesehen, so geht es nicht raus:\n{}\nBehebe es jetzt, an Dateien mit edit_document (ersetzen), an Entwürfen mit mail_draft und draft. Stimmt der Einwand nicht: wie_zuvor."
 REPEAT_HINT = ("Fast genau das hast du ihm schon einmal geantwortet, und er schreibt wieder: Es hat ihm nicht geholfen. Lies seine letzten Nachrichten "
                "neu, ohne deine alten Antworten zu übernehmen. Was will er wirklich? Geh es mit deinen Werkzeugen an oder antworte anders. "
                "Hat er nur dasselbe noch einmal gefragt, ist die Antwort in Ordnung: dann wie_zuvor.")
@@ -291,6 +293,16 @@ class Turn:
             self.messages += [said(decision), _note(hint, self.r.text)]
             self._unshow()
             return False
+        if text and (new := self._mended(decision, text)) != text:
+            text, decision = new, {**decision, "text": new}
+            if self.on_token:
+                self.on_token(None)
+                self.on_token(text)
+        if hint := self._last_look(decision):
+            self.held = decision
+            self.messages += [said(decision), _note(hint, self.r.text)]
+            self._unshow()
+            return False
         self.open_end = stand == "noch_offen"
         if stand == "wartet":  # meldet auch nach der Nachfrage Erledigtes, das noch auf das „ja“ wartet: Die Freigabefrage darunter sagt alles
             text = " "
@@ -318,10 +330,32 @@ class Turn:
         return hint
 
     def _unproven(self, text: str, source: str) -> list[str]:
-        """Zahlen ohne Beleg, einmal je Nachricht: Beim zweiten Mal darf es durch."""
-        odd = [] if self.counted or not text else unsupported(text, source)[:8]
+        """Zahlen, Adressen und Links ohne Beleg, einmal je Nachricht: Beim zweiten Mal darf es durch."""
+        odd = [] if self.counted or not text else self.app.quality.sourceless(text, source)[:8]
         self.counted = self.counted or bool(odd)
         return odd
+
+    def _mended(self, decision: dict, text: str) -> str:
+        """Falscher Wochentag, falsche Summe, Platzhalter, Doppeltes: berichtigt, ohne die Antwort noch einmal zu schreiben."""
+        q, known, kind = self.app.quality, seen_text(self.messages), "antwort"
+        if "form" in self.asked or not (bad := q.form(text, known, kind, self.conv.scope)):
+            return text
+        self.asked.add("form")
+        self.steps.append({"form": bad})
+        self._unshow()
+        return q.mend([*self.messages, said(decision)], text, bad, lambda x: q.form(x, known, kind, self.conv.scope), self.slot)
+
+    def _last_look(self, decision: dict) -> str:
+        """Die Endkontrolle, einmal je Nachricht und nur, wenn etwas entstanden ist, das jemand bekommt: Datei, Entwurf oder Nachricht."""
+        ctx = self.ctx
+        if "blick" in self.asked or not (ctx.made or ctx.drafts):
+            return ""
+        self.asked.add("blick")
+        names = [f"{d} {(self.app.documents.manifest(ctx.scope, d) or {}).get('filename', '')}".strip() for d in ctx.made]
+        bad = [f"{n}: {x}" for d, n in zip(ctx.made, names) for x in self.app.quality.file(ctx.scope, d)]
+        bad += self.app.quality.look([*self.messages, said(decision)], ", ".join([*names, *(f"Entwurf {h} an {to or '(noch niemand)'}" for h, (to, *_) in (ctx.drafts or {}).items()), "deine Antwort"]), self.slot)
+        self.steps.append({"blick": bad})
+        return LOOK_HINT.format("\n".join(f"- {x}" for x in bad)) if bad else ""
 
     def _reads_well(self, text: str) -> tuple[str, str]:
         """Letzter Blick auf die fertige Antwort: Dreht sie sich im Kreis, zeigt sie Innereien, stimmt die Anrede? Je einmal."""
@@ -347,8 +381,10 @@ class Turn:
             self.repeated = True
             self._tell(decision, "Genau das hast du schon aufgerufen, das Ergebnis steht oben. Nimm einen anderen Schritt oder antworte.")
             return False
-        odd = self._unproven(str(args.get("content") or args.get("body") or ""), seen_text(self.messages)) if action in ("create_file", "mail_draft") else []
-        result = json.dumps({"status": "nicht ausgeführt", "grund": NUMBERS_HINT.format(", ".join(odd))}, ensure_ascii=False) if odd else self._execute(decision, action, args)
+        args, mended, odd = proofread(self.ctx, action, args, lambda text, bad, check: self.app.quality.mend([*self.messages, said(decision)], text, bad, check, self.slot), seen_text(self.messages))
+        refused = odd and not self.counted and action in ("mail_draft", "send_message")  # eine Datei entsteht trotzdem und wird danach an der Stelle berichtigt: nicht alles noch einmal schreiben
+        self.counted = self.counted or bool(odd)
+        result = json.dumps({"status": "nicht ausgeführt", "grund": NUMBERS_HINT.format(", ".join(odd))}, ensure_ascii=False) if refused else remarked(self._execute(decision, action, args), mended, odd)
         self.steps.append({"tool": action, "args": args, "result": result[:300]})
         if self.ctx.final:  # fertiger Text (Fragebogen, Abfrage) geht unverändert raus
             self.answer = self.ctx.final[0]
@@ -357,7 +393,7 @@ class Turn:
             self.answer = early
             return True
         self.messages += [said(decision), result_of(action, result)]
-        if not odd:
+        if not refused:
             if (self.ctx.actions or [{}])[-1].get("status") == "erledigt":  # etwas ist jetzt anders: Dieselbe Abfrage darf noch einmal laufen
                 self.calls.clear()
             self.calls[key] = self.messages[-1]
@@ -374,7 +410,7 @@ class Turn:
     def _early(self, decision: dict, result: str) -> str:
         """Die Antwort stand schon beim Auftrag. Stimmt sie, spart das einen ganzen Durchgang."""
         text = unwrap_answer(decision.get("antwort") or "")
-        fine = text and went_well(self.ctx, result) and not self._reads_well(text)[1] and not unsupported(text, f"{seen_text(self.messages)}\n{result}") and not self._heard()
+        fine = text and went_well(self.ctx, result) and not self._reads_well(text)[1] and not self.app.quality.faults(text, f"{seen_text(self.messages)}\n{result}", scope=self.conv.scope) and not self._heard()
         return text if fine else ""
 
     # ---------------- Abschluss ----------------
@@ -408,6 +444,16 @@ class Turn:
             if self.live.patient:
                 raise LLMBadOutput("keine brauchbare Antwort")
             text = NO_ANSWER
+        elif got.finish_reason != "length":  # hier rechnet kein Werkzeug mehr nach: Was nirgends steht, wird gestrichen oder als unsicher benannt
+            q, seen = self.app.quality, seen_text(messages)
+
+            def check(x: str) -> list[str]:
+                return [*q.form(x, seen, scope=self.conv.scope), *(f"steht in keiner Quelle: {y}" for y in ([] if self.counted else q.sourceless(x, seen)))]
+            if bad := check(text):
+                self._unshow()
+                text = q.mend([*messages, {"role": "assistant", "content": got.text}], text, bad, check, self.slot)
+                if self.on_token:
+                    self.on_token(text)
         return text + (UNFINISHED if got.finish_reason == "length" else ""), got.stats()
 
     def _finish(self, text: str, stats: str = "", open_end: bool = False) -> Reply:
@@ -417,7 +463,7 @@ class Turn:
         announce = open_end and self._idle()
         if announce:
             text += "\n\n(Hinweis: Ausgeführt ist damit noch nichts. Ein „mach“ genügt.)"
-        text = self._with_drafts(text)
+        text = self._with_drafts(self._sorted_out(text))
         if ctx.pending_approvals:
             text = self._with_approvals(text, open_end)
         for shown, _ in ctx.below:
@@ -443,6 +489,20 @@ class Turn:
         if self.ctx.pending_approvals or any(a["status"] in ("erledigt", "freigabe", "gestartet") for a in self.ctx.actions or []):
             return False
         return self.conv.role != "owner" or not any(t.kind in ("job", "work_list") and t.status in ("running", "ready", "retry_wait") for t in self.app.ledger.unfinished().values())
+
+    def _sorted_out(self, text: str) -> str:
+        """Was auch nach dem Ausbessern kaputt ist, geht nicht mit. Was nur auffällt, wird genannt."""
+        app, ctx = self.app, self.ctx
+        for d in ctx.made:
+            if not (bad := app.quality.file(ctx.scope, d)):
+                continue
+            name = (app.documents.manifest(ctx.scope, d) or {}).get("filename", d)
+            if unfit(app, ctx.scope, d):
+                ctx.files = [f for f in ctx.files or [] if f[0] != name]
+                text += f"\n\nNicht mitgeschickt, weil so nicht zu gebrauchen: {name} [{d}], {', '.join(bad[:3])}. Trotzdem haben: „schick mir {d}“."
+            else:
+                text += f"\n\nBitte in {name} prüfen: {', '.join(bad[:3])}."
+        return text
 
     def _with_drafts(self, text: str) -> str:
         """Neue Entwürfe sind immer zu sehen, egal ob das Modell ihren Text nennt."""

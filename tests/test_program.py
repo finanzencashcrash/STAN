@@ -195,10 +195,11 @@ def test_thinking_on_demand_uses_the_conversation_and_a_budget(e):
     assert "Umzug 2.000 Euro" in e.app.llm.calls[-1][1][-1]["content"]
 
 
-def test_the_budget_reaches_the_server(e, monkeypatch):
+def test_the_budget_reaches_the_server(e):
+    import httpx
     llm, seen = LLMClient(e.app.cfg.llm), []
     answer = {"choices": [{"message": {"content": "", "reasoning_content": "Erst so, dann so. Also ja."}, "finish_reason": "length"}]}
-    monkeypatch.setattr(llm, "_post", lambda body, background=False: seen.append(body) or type("R", (), {"json": lambda self: answer})())
+    llm._http = httpx.Client(base_url="http://llm", transport=httpx.MockTransport(lambda r: seen.append(json.loads(r.content)) or httpx.Response(200, json=answer)))
     assert llm.chat([{"role": "user", "content": "x"}], think=500).text.endswith("Also ja.")
     assert seen[0]["thinking_budget_tokens"] == 500 and seen[0]["chat_template_kwargs"] == {"enable_thinking": True}
     llm.chat([{"role": "user", "content": "x"}])

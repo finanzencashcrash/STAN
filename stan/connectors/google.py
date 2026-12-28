@@ -251,6 +251,9 @@ class Google:
             raise GoogleError(f"Unbekannte Kennung {handle}")
         return r["ext_id"], json.loads(r["data"])
 
+    def there(self, handle: str) -> bool:
+        return bool(self.app.db.one("SELECT 1 FROM ext_refs WHERE handle=?", (handle.upper(),)))
+
     def recent_handles(self, kind: str, limit: int = 5000) -> list[str]:
         rows = self.app.db.query("SELECT handle FROM ext_refs WHERE kind=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                                  (kind, limit))

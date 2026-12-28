@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 
+from ..flaws import proven
+
 TOKEN = re.compile(r"(?<![\w.,:/@-])\d+(?:[.,]\d+)*(?![\w:/@-]|[.,]\d)")
 NOT_A_VALUE = re.compile(r"\[[^\]]{1,80}\]|https?://\S+|\b\d{1,2}\.\d{1,2}\.(\d{2,4})?|\b\d{1,2}[.:]\d{2} ?Uhr")
 
@@ -26,11 +28,12 @@ def _values(tok: str) -> list[tuple[float, int]]:
 def unsupported(text: str, seen: str, long_ints: bool = False) -> list[str]:
     """Dezimalzahlen aus text, die sich in seen nicht finden (auch nicht gerundet oder als Prozentwert).
     long_ints: auch ganze Zahlen ab vier Stellen (Referenznummern, Beträge, Jahre)."""
-    known = [v for t in TOKEN.findall(seen or "") for v, _ in _values(t)]
-    out = []
-    for tok in dict.fromkeys(TOKEN.findall(NOT_A_VALUE.sub(" ", text or ""))):
+    known, toks, out = None, dict.fromkeys(TOKEN.findall(NOT_A_VALUE.sub(" ", text or ""))), []
+    for tok in toks:
         if not re.search(r"[.,]", tok) and not (long_ints and len(tok) >= 4):
             continue
+        if known is None:  # was der Text selbst nachweislich richtig ausrechnet, ist belegt
+            known = [v for t in TOKEN.findall(seen or "") for v, _ in _values(t)] + proven(text)
         if not any(abs(k * f - v) <= 0.5 * 10 ** -d + 1e-9 for v, d in _values(tok) for k in known for f in (1, 100)):
             out.append(tok)
     return out

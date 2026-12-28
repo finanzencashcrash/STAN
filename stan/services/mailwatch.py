@@ -110,13 +110,8 @@ def triage(app, handle: str, task_id: str | None = None, lease=None) -> dict:
             ident.get("status") in ("confirmed", "partial") else ""
         talk = [*talk, {"role": "user", "content": DRAFT_ASK.format(owner=owner, first=owner.split()[0], style=style) + (
             f"\n- What you know about {owner} is only for writing it right; never reveal private facts the sender did not ask for." if known else "")}]
-        body = app.llm.chat(talk, max_tokens=600, priority="background", wait_s=300).text.strip()
-        problem = draft_problem(body)
-        if problem and not body.startswith("KEIN_ENTWURF"):  # ein zweiter Versuch ohne Notizen
-            talk = [*talk, {"role": "assistant", "content": body},
-                     {"role": "user", "content": f"Nicht versendbar ({problem}). Nur die fertige Mail oder KEIN_ENTWURF: …"}]
-            body = app.llm.chat(talk, max_tokens=600, priority="background", wait_s=300).text.strip()
-            problem = draft_problem(body)
+        body = app.quality.write(talk, "mail", max_tokens=600, stop=lambda x: x.startswith("KEIN_ENTWURF"), also=draft_problem, priority="background", wait_s=300)
+        problem = None if body.startswith("KEIN_ENTWURF") else draft_problem(body)
         talk = [*talk, {"role": "assistant", "content": body}]
         if body.startswith("KEIN_ENTWURF"):
             lines.append("Kein Entwurf, erst brauche ich von dir: " + body.split(":", 1)[-1].strip()[:400])

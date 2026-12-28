@@ -73,12 +73,11 @@ def test_progress_clears_the_hint(e):
 
 def test_report_is_checked_against_the_order_once(e):
     tid = _job(e)
-    e.app.llm.verdicts = [{"erfuellt": False, "fehlt": ["die Preistabelle"]}, {"erfuellt": False, "fehlt": ["noch etwas"]}]
-    e.app.llm.steps = [_sum(1), _sum(2), _sum(3), done("Nur der Text.")]
-    t = rounds(e, tid, 1)
-    assert t.status == "ready" and "die Preistabelle" in t.payload["todo"] and not e.wa.texts
-    e.app.llm.steps = [_sum(4), done("Text und Preistabelle.")]
-    assert rounds(e, tid, 1).status == "done" and e.wa.texts[-1].startswith("Text und Preistabelle")
+    e.app.llm.faults = [[{"stelle": "", "was": "die Preistabelle fehlt", "schwer": True}, {"stelle": "Text", "was": "klingt steif", "schwer": False}], [{"stelle": "", "was": "noch etwas", "schwer": True}]]
+    told = []
+    e.app.llm.steps = [_sum(1), _sum(2), _sum(3), done("Nur der Text."), lambda m: told.append(m[-1]["content"]) or _sum(4), done("Text und Preistabelle.")]
+    assert rounds(e, tid, 1).status == "done" and e.wa.texts[-1].startswith("Text und Preistabelle")  # in derselben Runde behoben, ohne von vorn zu lesen
+    assert "die Preistabelle fehlt" in told[0] and "steif" not in told[0] and len(e.app.llm.faults) == 1
 
 
 def test_broken_order_tries_another_way_then_a_fresh_start_then_reports(e):

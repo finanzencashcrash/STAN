@@ -64,6 +64,8 @@ class TurnContext:
     proof: str = ""
     # Adressen, die das Modell nannte, ohne dass sie irgendwo stehen
     unproven: list[str] = field(default_factory=list)
+    # Dateien, die in diesem Turn entstanden sind, in der jeweils letzten Fassung: Vor dem Abschicken schaut die Endkontrolle sie noch einmal an
+    made: list[str] = field(default_factory=list)
     # Das Datum passte nicht zum genannten Wochentag und wurde berichtigt: Was das Modell vorher dazu schrieb, stimmt nicht mehr
     corrected: bool = False
     # Dasselbe aus Programmen: Was sie lesen, steht nicht im Gespräch
@@ -444,6 +446,10 @@ def t_create_file(ctx, a):
     if r.get("status") == "erledigt":
         _mine(ctx, r["ergebnis"]["document_id"])
         name = _attach(ctx, r["ergebnis"]["document_id"])
+        if (before := r["ergebnis"].get("ersetzt")) in ctx.made:  # in derselben Antwort neu geschrieben: nur den letzten Stand schicken
+            ctx.made.remove(before)
+            ctx.files = [f for f in ctx.files[:-1] if f[0] != name] + ctx.files[-1:]
+        ctx.made.append(r["ergebnis"]["document_id"])
         r["hinweis"] = f"{name} geht automatisch mit deiner Antwort an den Owner. Damit ist die Datei fertig zugestellt."
         if old := r["ergebnis"].get("ersetzt"):
             r["hinweis"] += f" Gleicher Name wie {old} und gilt deshalb als neue Fassung davon. Ist es etwas Eigenes: beide mit verschiedenen Namen anlegen." + _old_copies(ctx, r)
@@ -465,6 +471,7 @@ def t_edit_document(ctx, a):
     r = json.loads(out)
     if r.get("status") == "erledigt":
         new = r["ergebnis"]["document_id"]
+        ctx.made = [*(d for d in ctx.made if d != a["document_id"]), new]
         old = {f[0] for f in ctx.files or []}
         name = _attach(ctx, new)
         if name in old:  # in derselben Antwort mehrfach geändert: nur den letzten Stand schicken
@@ -560,13 +567,18 @@ def t_doc_meta(ctx, a):
 
 def t_send(ctx, a):
     from ..channels.ops import contact_of
+    from ..connectors.ops import draft_problem
+    from ..documents.ops import unfit
     to = phone(a["to"])
     if ctx.app.channels.is_owner(to):
         return _fmt({"status": "nicht ausgeführt", "grund": "Das ist der Owner selbst. Was er wissen soll, gehört in deine Antwort oder den Bericht, das kommt von allein bei ihm an."})
     if not (contact_of(ctx.app, to) or phone_in(ctx.proof or ctx.seen, to)):
         return _fmt({"status": "nicht ausgeführt", "grund": f"Die Nummer mit …{to[-4:]} steht nirgends. In den Kontakten nachsehen (memory contacts) oder den Owner fragen. "
                      "Geht die Nachricht an den Owner selbst: nicht senden, sie gehört in deine Antwort oder den Bericht."})
-    return _exec(ctx, "message.send", {"channel": "whatsapp", "to": to, "text": a["text"], **({"documents": docs} if (docs := [d for d in a.get("dateien") or [] if d != "D0"]) else {})})
+    docs = [d for d in a.get("dateien") or [] if d != "D0"]
+    if bad := [*filter(None, [draft_problem(a["text"])]), *(f"{d}: {', '.join(x[:3])}" for d in docs if (x := unfit(ctx.app, ctx.scope, d)))]:  # vor der Freigabe: Niemand soll etwas Kaputtes abnicken
+        return _fmt({"status": "nicht ausgeführt", "grund": f"So kann das nicht raus: {'; '.join(bad)}. Beheben und noch einmal."})
+    return _exec(ctx, "message.send", {"channel": "whatsapp", "to": to, "text": a["text"], **({"documents": docs} if docs else {})})
 
 
 def t_edit_table(ctx, a):
@@ -2004,6 +2016,40 @@ TOOLS["background_tasks"] = Tool(
                "properties": {"was": {"enum": ["zeigen", "nachholen", "verwerfen"]},
                               "aufgaben": {"type": "array", "maxItems": 40, "items": {"enum": list(c.app.ledger.unfinished()) or ["A0"]}}}},
     t_background, owner_only=True)
+
+
+# Was mit diesem Werkzeug aus der Hand gegeben wird
+OUTGOING = {"create_file": "datei", "edit_document": "datei", "mail_draft": "mail", "send_message": "nachricht"}
+LATER = ("Noch nicht belegt, steht in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes mit calc oder table_query nachrechnen, Adressen nachsehen, dann nur diese Stellen mit "
+         "edit_document (ersetzen) berichtigen. Stimmt es sicher, bleibt es stehen.")
+
+
+def proofread(ctx: TurnContext, name: str, args: dict, mend: Callable, known: str) -> tuple[dict, list[str], list[str]]:
+    """(Angaben, schon Berichtigtes, was nirgends steht), bevor etwas entsteht. mend(text, Mängel, Prüfung) lässt das Modell nur die Stellen berichtigen: Sekunden statt alles noch einmal zu schreiben."""
+    kind = OUTGOING.get(name)
+    key = next((k for k in ("content", "neuer_inhalt", "body", "text", "anhaengen") if isinstance(args.get(k), str) and args[k].strip()), None)
+    if not kind or not key or args.get("muster"):
+        return args, [], []
+    q = ctx.app.quality
+
+    def check(x: str) -> list[str]:
+        return q.form(x, known, kind, ctx.scope)
+    if bad := check(args[key]):
+        args = {**args, key: mend(args[key], bad, check)}
+    return args, bad, q.sourceless(args[key], known)[:8]
+
+
+def remarked(out: str, mended: list[str], odd: list[str]) -> str:
+    """Was die Prüfung davor ergab, kommt zum Ergebnis dazu."""
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return out
+    if mended:
+        d["schon_berichtigt"] = mended
+    if odd and d.get("status") == "erledigt":
+        d["prüfen"] = LATER.format(", ".join(odd))
+    return _fmt(d)
 
 
 def run_tool(ctx: TurnContext, name: str, args: dict) -> str:

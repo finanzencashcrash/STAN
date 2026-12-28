@@ -207,6 +207,11 @@ class App:
         return Contracts(self)
 
     @cached_property
+    def quality(self):
+        from .services.quality import Quality
+        return Quality(self)
+
+    @cached_property
     def selfcheck(self):
         from .services.selfcheck import SelfCheck
         return SelfCheck(self)

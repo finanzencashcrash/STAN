@@ -284,8 +284,8 @@ def _town(sender: list[str]) -> str:
 
 
 # ---------------- Prüfen: der Text ----------------
-LEFTOVER = re.compile(r"\[[^\]\n]{1,80}\](?!\()|<[a-zäöü/][^>\n]{0,60}>|\{[^}\n]{1,60}\}|\bX{3,}\b|_{4,}|\bschritt ?\d+\.\w+|\bENT\d+\b|\bTODO\b|\bFEHLT\b|\b(?:Skill|Humanizer|Qualitäts)-?Check\b|\*\*|^#+ |```", re.M)
-MACHINE = re.compile(r"\bals (?:ki|sprachmodell|künstliche intelligenz)\b|\bhier ist (?:dein|das|der|ihr) (?:fertige[sr]? )?(?:anschreiben|entwurf|brief)\b", re.I)
+LEFTOVER = re.compile(r"\[[^\]\n]{1,80}\](?!\()|<[A-Za-zÄÖÜäöü/][^>\n@]{0,60}>|\{[^}\n]{1,60}\}|\bX{3,}\b|_{4,}|\bschritt ?\d+\.\w+|\bENT\d+\b|\bTODO\b|\bFEHLT\b|\b(?:Skill|Humanizer|Qualitäts)-?Check\b|\bTT\.MM(?:\.JJ(?:JJ)?)?|\*\*|^#+ |```|(?:^|\s)-{3,}(?=\s|$)", re.M)
+MACHINE = re.compile(r"\bals (?:ki(?:-\w+)?|sprachmodell|künstliche intelligenz)\b|\bhier (?:ist|kommt) (?:dein|das|der|ihr|die|eine?)e? (?:\w+ )?(?:anschreiben|entwurf|brief|text|mail|e-mail|nachricht|antwort|fassung|version)\b", re.I)
 
 
 def leftovers(text: str) -> list[str]:

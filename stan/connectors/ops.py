@@ -51,15 +51,17 @@ def _call(fn, *a, **kw):
         raise OperationError(str(exc)) from exc
 
 
-_NOTES = re.compile(r"KEIN_ENTWURF|\[[^\]\n]{0,80}(prüf|einfüg|name|datum|ergänz|todo)[^\]\n]{0,80}\]|\bTODO\b|BITTE PRÜFEN|"
-                    r"\b(vorher|erst|noch)\b.{0,40}\b(mit \w+ )?(prüfen|abklären|klären)\b|^\s*(notiz|hinweis|gedanken?|"
-                    r"anmerkung)\s*:", re.I | re.M)
+_NOTES = re.compile(r"KEIN_ENTWURF|\[[^\]\n]{0,80}(?:prüf|einfüg|name|datum|ergänz|todo)[^\]\n]{0,80}\]|\bTODO\b|BITTE PRÜFEN|\b(?:vorher|erst|noch)\b[^.\n]{0,40}\bmit \w+ (?:prüfen|abklären|klären|abstimmen)\b|"
+                    r"\([^)\n]{0,60}\b(?:prüfen|abklären|klären)\b[^)\n]{0,40}\)|^\s*(?:notiz|interner hinweis|gedanken?|anmerkung)\s*:", re.I | re.M)
 
 
 def draft_problem(body: str) -> str | None:
     """Interne Notizen oder Platzhalter im Mailtext -> so darf kein Entwurf entstehen."""
     m = _NOTES.search(body or "")
-    return f"enthält eine interne Notiz oder einen Platzhalter: „{m.group(0).strip()[:60]}“" if m else None
+    if m:
+        return f"enthält eine interne Notiz oder einen Platzhalter: „{m.group(0).strip()[:60]}“"
+    from ..services.quality import hard
+    return f"ist so nicht zu verschicken: {', '.join(bad[:3])}" if (bad := hard(body or "")) else None
 
 
 # ---------------- Mail ----------------

@@ -68,10 +68,9 @@ def run_research(app, scope: str, topic: str) -> dict:
     if not sources:
         raise ResearchError("Keine lesbaren Quellen gefunden (SearXNG erreichbar? Thema zu speziell?).")
     blocks = "\n\n".join(f"<quelle nr=\"{s['n']}\" titel=\"{s['title'][:120]}\">\n{s['text']}\n</quelle>" for s in sources)
-    comp = app.llm.chat([{"role": "system", "content": REPORT_SYSTEM},
-                         {"role": "user", "content": f"Thema: {topic}\n\n{blocks}"}],
-                        max_tokens=1200, priority="background", wait_s=900)
-    report = (comp.text or "").strip()
+    urls = "\n".join(s["url"] for s in sources)
+    report = app.quality.write([{"role": "system", "content": REPORT_SYSTEM}, {"role": "user", "content": f"Thema: {topic}\n\n{blocks}"}], "datei", more=urls, look="der Bericht zum Thema, jede Angabe mit der Quelle, in der sie wirklich steht",
+                               max_tokens=1200, priority="background", wait_s=900)
     if not report:
         raise ResearchError("Modell lieferte keinen Bericht")
     day = datetime.now(BERLIN).strftime("%Y-%m-%d")

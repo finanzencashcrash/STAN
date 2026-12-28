@@ -12,18 +12,23 @@ Wichtig für CPU-Betrieb:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable
 
 import httpx
 
 from ..config import LLMConfig
+from ..flaws import garbled, looping, once, strings, without_marks
 
+log = logging.getLogger("stan.llm")
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
+WATCH_FROM = 300  # ab so vielen möglichen Token wird mitgelesen
 
 
 class LLMError(Exception):
@@ -98,6 +103,10 @@ def _cut_texts(d) -> list[str]:
     if isinstance(d, str):
         return [d] if cut_at_quote(d) else []
     return [x for v in (d.values() if isinstance(d, dict) else d if isinstance(d, list) else ()) for x in _cut_texts(v)]
+
+
+def _all(messages: list[dict]) -> str:
+    return "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
 
 
 CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein gerades Anführungszeichen beendet den Text. Gib alles noch einmal vollständig aus "
@@ -227,7 +236,7 @@ class LLMClient:
             "max_tokens": max_tokens or self.cfg.max_answer_tokens,
             "temperature": self.cfg.temperature if temperature is None else temperature,
             "cache_prompt": True,
-            "stream": on_token is not None,
+            "stream": on_token is not None or (max_tokens or self.cfg.max_answer_tokens) >= WATCH_FROM,  # mitlesen: Hängt das Modell oder dreht es sich im Kreis, fällt es sofort auf
         }
         if slot is not None:
             body["id_slot"] = slot
@@ -240,6 +249,23 @@ class LLMClient:
         if json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": grammar_schema(json_schema)}}
             body["temperature"] = min(body["temperature"], 0.2) if temperature is None else temperature
+        odd = None
+        for _ in range(3):  # Kauderwelsch ist ein Ausrutscher: noch einmal, mit anderem Zufall. Zweimal dasselbe ist so gemeint
+            comp = self._once(body, on_token, priority, wait_s, preempt)
+            again = "Schleife" if comp.finish_reason == "loop" else garbled(comp.text, _all(messages)) if json_schema is None and not think else ""
+            if not again or again == odd:
+                break
+            log.info("Antwort des Modells misslungen (%s), noch einmal", again.split("„")[0])
+            odd, body["temperature"] = again, 0.7
+            if on_token:
+                on_token(None)
+        if comp.finish_reason == "loop":
+            comp.text, comp.finish_reason = once(comp.text) if json_schema is None else comp.text, "length"
+        if json_schema is None and odd and not think:
+            comp.text = without_marks(comp.text) or comp.text
+        return comp
+
+    def _once(self, body: dict, on_token, priority: str, wait_s: float | None, preempt: bool) -> Completion:
         start = time.monotonic()
         if priority == "interactive":
             comp = self._steady(lambda: self._run_chat(body, on_token), on_token)
@@ -264,9 +290,11 @@ class LLMClient:
 
     def _generate(self, body: dict, on_token, background: bool = False) -> Completion:
         t0 = time.monotonic()
-        if on_token is not None:
-            return self._stream(body, on_token, t0)
-        data = self._post(body, background).json()
+        if body["stream"]:
+            return self._stream(body, on_token, t0, background)
+        return self._whole(self._post(body, background).json(), body, t0)
+
+    def _whole(self, data: dict, body: dict, t0: float) -> Completion:
         choice = (data.get("choices") or [{}])[0]
         said = choice.get("message") or {}
         text = said.get("content") or ""
@@ -385,24 +413,33 @@ class LLMClient:
     def busy(self) -> bool:
         return self._gen_lock.locked()
 
-    def _post(self, body: dict, background: bool = False) -> httpx.Response:
+    def _how(self, body: dict, background: bool) -> tuple[httpx.Client, dict]:
+        wait = self._patience(body)
+        return (self._bg_http, {"json": body, "timeout": wait, "extensions": {"trace": self._trace, "timeout": wait.as_dict()}}) if background else (self._http, {"json": body, "timeout": wait})
+
+    @contextmanager
+    def _line(self, background: bool):
+        """Was auf der Leitung schiefgehen kann, in den Fehlerarten von hier."""
         try:
-            wait = self._patience(body)
-            r = self._bg_http.post("/v1/chat/completions", json=body, timeout=wait, extensions={"trace": self._trace, "timeout": wait.as_dict()}) if background \
-                else self._http.post("/v1/chat/completions", json=body, timeout=wait)
-        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
-            if background and self._waiting:
-                raise _Interrupted from exc
-            raise LLMUnavailable(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
+            yield
         except httpx.ConnectError as exc:
             raise LLMUnavailable(f"llama-server unter {self.cfg.base_url} nicht erreichbar") from exc
         except httpx.TimeoutException as exc:
             self.stalled += 1
             raise LLMHiccup("Zeitüberschreitung beim Sprachmodell") from exc
+        except httpx.TransportError as exc:
+            if background and self._waiting:
+                raise _Interrupted from exc
+            raise LLMUnavailable(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
         finally:
             if background:
                 with self._count_lock:
                     self._bg_stream = None
+
+    def _post(self, body: dict, background: bool = False) -> httpx.Response:
+        with self._line(background):
+            http, how = self._how(body, background)
+            r = http.post("/v1/chat/completions", **how)
         self._check(r.status_code, r.text)
         return r
 
@@ -424,14 +461,17 @@ class LLMClient:
             prompt_ms=timings.get("prompt_ms", 0.0), gen_ms=timings.get("predicted_ms", 0.0),
             total_ms=(time.monotonic() - t0) * 1000, finish_reason=finish, raw={"timings": timings})
 
-    def _stream(self, body: dict, on_token: Callable[[str], None], t0: float) -> Completion:
+    def _stream(self, body: dict, on_token: Callable[[str], None] | None, t0: float, background: bool = False) -> Completion:
+        """Mitlesen, während es schreibt. Dreht es sich im Kreis, wird sofort aufgelegt: Bis zur Obergrenze wären es Minuten."""
         parts: list[str] = []
-        last: dict = {}
-        finish = None
-        try:
-            with self._http.stream("POST", "/v1/chat/completions", json=body, timeout=self._patience(body)) as r:
+        thought, last, finish, size, looked = [], {}, None, 0, 0
+        with self._line(background):
+            http, how = self._how(body, background)
+            with http.stream("POST", "/v1/chat/completions", **how) as r:
                 if r.status_code >= 400:
                     self._check(r.status_code, r.read().decode(errors="replace"))
+                if "event-stream" not in r.headers.get("content-type", "") and not r.read().lstrip().startswith(b"data:"):  # dieser Server schickt alles auf einmal
+                    return self._whole(r.json(), body, t0)
                 for line in r.iter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -442,24 +482,33 @@ class LLMClient:
                         data = json.loads(payload)
                     except json.JSONDecodeError:
                         continue
+                    if data.get("error"):
+                        raise LLMHiccup(f"llama-server Fehler: {str(data['error'])[:300]}")
                     last = data
                     ch = (data.get("choices") or [{}])[0]
                     delta = (ch.get("delta") or {}).get("content") or ""
                     if ch.get("finish_reason"):
                         finish = ch["finish_reason"]
+                    if "thinking_budget_tokens" in body:
+                        thought.append((ch.get("delta") or {}).get("reasoning_content") or "")
                     if delta:
                         parts.append(delta)
-                        on_token(delta)
-        except httpx.ConnectError as exc:
-            raise LLMUnavailable(f"llama-server unter {self.cfg.base_url} nicht erreichbar") from exc
-        except httpx.TimeoutException as exc:
-            self.stalled += 1
-            raise LLMHiccup("Zeitüberschreitung beim Sprachmodell") from exc
-        except httpx.TransportError as exc:
-            raise LLMUnavailable(f"Verbindung zum Sprachmodell abgerissen: {exc}") from exc
+                        size += len(delta)
+                        if on_token:
+                            on_token(delta)
+                        if size - looked >= 400:
+                            looked = size
+                            if looping("".join(parts)[-6000:].replace("\\n", "\n"), 5):
+                                finish = "loop"
+                                break
         if not finish and not last.get("timings"):  # mitten im Text zu Ende: Der Server ist weg, nicht fertig
+            if background and self._waiting:  # eine gekappte Leitung endet manchmal einfach, ohne Fehler
+                raise _Interrupted
             raise LLMUnavailable("Verbindung zum Sprachmodell abgerissen")
-        return self._completion("".join(parts), last, finish, t0)
+        text = "".join(parts)
+        if thought and not THINK_RE.sub("", text).strip():
+            text = "".join(thought).replace("<think>", "")[-2000:]
+        return self._completion(text, last, finish, t0)
 
     def json(self, messages: list[dict], schema: dict, *, slot: int | None = None, max_tokens: int = 512,
              priority: str = "interactive", wait_s: float | None = None, on_text: Callable[[str | None], None] | None = None) -> dict:
@@ -467,16 +516,20 @@ class LLMClient:
         Endet ein Text an einem geraden Anführungszeichen, wird bis zu zweimal neu geschrieben, sonst ginge der Rest still verloren."""
         before = None
         for n in range(3):
-            ask = messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}]
+            ask, odd = messages if not before else [*messages, {"role": "user", "content": CUT.format(before[0][-80:])}], None
             for fresh in range(3):
                 try:
                     d = self._json(ask, schema, slot=slot, max_tokens=max_tokens, priority=priority, wait_s=wait_s, on_text=on_text, fresh=bool(fresh))
-                    break
+                    again = garbled("\n\n".join(strings(d)), _all(ask))
+                    if not again or again == odd or fresh == 2:
+                        break
+                    log.info("Antwort des Modells misslungen (%s), noch einmal", again.split("„")[0])
+                    odd = again
                 except LLMBadOutput as exc:
                     if exc.partial or fresh == 2:  # zu lang hilft nur kürzer. Leeres oder Kauderwelsch ist ein Ausrutscher: einfach noch einmal, mit anderem Zufall
                         raise
-                    if on_text:
-                        on_text(None)
+                if on_text:
+                    on_text(None)
             cut = _cut_texts(d)
             if not cut or cut == before:  # zweimal genau so geschrieben: dann ist es so gemeint
                 break

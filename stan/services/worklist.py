@@ -382,7 +382,7 @@ class Batch:
             entry["mail"] = {**entry.get("mail", {}), **{k: v for k, v in (d.get("mail") or {}).items() if isinstance(v, str) and v.strip()}}  # wer nur den Brief berichtigt, nennt die Mail nicht noch einmal
             if (d.get("fehlt") or "").strip():
                 raise NotNow(d["fehlt"].strip(), deeper=True)
-            bad = self._apply(entry, d, docs, seen, turn > 0) if plan["art"] == "datei" else self._worded(entry, d)
+            bad = self._apply(entry, d, docs, seen, messages, turn > 0) if plan["art"] == "datei" else self._worded(entry, d, seen, messages)
             soft = []
             if not bad and (entry.get("neu") or plan["art"] == "text"):  # Unverändertes hat das Modell gerade erst gelesen
                 bad, soft = self._judged(messages, entry)
@@ -411,14 +411,29 @@ class Batch:
                         **({"aenderungen": {"type": "array", "maxItems": 20, "items": CHANGE}} if docs else {}), "inhalt": {"type": "string", "maxLength": 12_000}, "name": {"type": "string", "maxLength": 80},
                         **({"mail": mail} if plan["entwurf"] or drafts else {})}, None if docs else {"aenderungen": {"type": "array", "maxItems": 20, "items": CHANGE}})
 
-    def _worded(self, entry: dict, d: dict) -> list[str]:
+    def _worded(self, entry: dict, d: dict, seen: str, messages: list[dict]) -> list[str]:
         entry["antwort"] = (d.get("text") or "").strip()
+        entry["antwort"] = self._proofed(entry, messages, entry["antwort"], seen, "antwort")
         return [] if entry["antwort"] else ["text ist leer"]
 
-    def _apply(self, entry: dict, d: dict, docs: list[str], seen: str, again: bool = False) -> list[str]:
+    def _proofed(self, entry: dict, messages: list[dict], text: str, seen: str, kind: str) -> str:
+        """Nachweislich Falsches und Unbelegtes berichtigen lassen, nur an der Stelle. Was dann noch steht, hat das Modell bewusst stehen lassen, und der Owner erfährt es."""
+        q = self.app.quality
+
+        def check(x: str) -> list[str]:
+            return [y for y in [*q.form(x, seen, kind), *(f"das steht in keinen Daten: {z}" for z in q.sourceless(x, seen, long_ints=True))] if y not in entry.get("zahlen", [])]
+        if not text or not (bad := check(text)):
+            return text
+        self.beat()
+        text = q.mend(messages, text, bad, check, self.slot, priority="background", wait_s=WAIT_S)
+        if left := check(text):
+            entry["zahlen"] = [*entry.get("zahlen", []), *left]
+            entry["auffällig"] = left[:4]
+        return text
+
+    def _apply(self, entry: dict, d: dict, docs: list[str], seen: str, messages: list[dict], again: bool = False) -> list[str]:
         """Aus der Antwort wird die Datei. Ergebnis: was daran nicht stimmt."""
-        from ..agent.numbers import unsupported
-        from .flow import _changed
+        from .quality import changed
         entry["befund"] = (d.get("befund") or "").strip()
         ref, text, changes = d.get("dokument") or (docs[0] if len(docs) == 1 else ""), (d.get("inhalt") or "").strip(), d.get("aenderungen") or []
         at = entry.get("doc") or (ref if ref in docs else None)
@@ -426,10 +441,11 @@ class Batch:
         if not at and not text:
             return ["inhalt ist leer, der Text fehlt"]
         if at and not text:
-            text, lost = _changed(old, changes) if changes else (old, [])
-        if fresh := [x for x in unsupported(text, seen + old, long_ints=True) if x not in entry.get("zahlen", [])]:
-            entry["zahlen"] = [*entry.get("zahlen", []), *fresh]  # einmal zurückweisen, was dann noch steht, hat das Modell bewusst stehen lassen
-            return [f"diese Zahlen stehen in keinen Daten: {', '.join(fresh[:8])}"]
+            text, lost = changed(old, changes) if changes else (old, [])
+        if text.strip() != old.strip():
+            text = self._proofed(entry, messages, text, seen + old, "datei")
+        if mail := str((entry.get("mail") or {}).get("text") or "").strip():
+            entry["mail"]["text"] = self._proofed(entry, messages, mail, f"{seen}{old}\n{text}", "mail")
         r = self._built(entry, at, old, text, changes, d.get("name") or "", again)
         entry.pop("bau", None)
         if "fehler" in r:
@@ -439,7 +455,7 @@ class Batch:
         entry["gesetzt"] = entry.get("gesetzt", True) and bool(at) and text.strip() == old.strip()  # am Text war nichts, nur am Aussehen
         entry["doc"] = r["document_id"]
         self._saved()  # sofort: Fällt jetzt der Strom aus, entsteht die Datei nicht ein zweites Mal
-        return [*self._not_found(lost), *(r.get("prüfen") or [])]
+        return [*self._not_found(lost), *(x for x in r.get("prüfen") or [] if x not in entry.get("zahlen", []))]
 
     @staticmethod
     def _not_found(lost: list[str]) -> list[str]:
@@ -696,7 +712,7 @@ class Batch:
             raise NotNow(bad)
         if res.get("hinweis"):
             p["hinweis"] = res["hinweis"]
-        doubt = f"Bitte prüfen, nicht belegt: {', '.join(res['doubt'][:6])}" if res.get("doubt") else ""
+        doubt = f"Bitte prüfen: {'; '.join(res['doubt'][:6])}" if res.get("doubt") else ""
         entry.update(state="erledigt", neu=True, docs=[r["document_id"] for r in made if r.get("document_id")], entwuerfe=[r["entwurf"] for r in made if r.get("entwurf")],
                      approvals=[a.approval_id for a in res["approvals"]], text="\n".join(x for x in ("" if made else clip(res["final"], 1500), entry["woanders"], doubt) if x))
         entry["run"] = {}
@@ -731,7 +747,7 @@ class Batch:
         p, n = self.p, self.counts()
         rows = [(i, item, e) for i, (item, e) in enumerate(zip(p["items"], p["stand"]), 1)]
         good, held, rest = ([r for r in rows if r[2].get("state", "") in s] for s in (("erledigt",), ("zurück",), ("", "läuft", "nochmal")))
-        quiet = {id(e): "neu" if e.get("neu") else "gleich" for _, _, e in good if e.get("doc") and not e.get("hinweis") and not e.get("woanders") and (not e.get("neu") or e.get("gesetzt"))}
+        quiet = {id(e): "neu" if e.get("neu") else "gleich" for _, _, e in good if e.get("doc") and not e.get("hinweis") and not e.get("auffällig") and not e.get("woanders") and (not e.get("neu") or e.get("gesetzt"))}
         brief = lambda kind: [f"{i}. {self._name(item, e)}" for i, item, e in good if quiet.get(id(e)) == kind]  # noqa: E731
         return "\n\n".join(x for x in (
             f"{p['title']}: {'angehalten' if rest else 'fertig'}, {n['erledigt']} von {len(rows)} erledigt.",
@@ -750,7 +766,7 @@ class Batch:
         return self._label(item, e) + (f" [{refs}]" if refs else "")
 
     def _line(self, item: str, e: dict) -> str:
-        return self._name(item, e) + "".join(f"\n   {x}" for x in (*(e.get("text") or "").split("\n"), e.get("hinweis")) if x)
+        return self._name(item, e) + "".join(f"\n   {x}" for x in (*(e.get("text") or "").split("\n"), e.get("hinweis"), f"Bitte prüfen: {'; '.join(e['auffällig'])}" if e.get("auffällig") else "") if x)
 
     def files(self) -> list[tuple[str, bytes, str]]:
         """Nur Bestandenes."""

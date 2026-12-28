@@ -104,14 +104,14 @@ def step(app, task, lease) -> str:
     def save() -> None:
         app.ledger.save_payload(lease, p)
 
-    d = round_(app, p, Kind(), heartbeat, save, remarks, news, lambda: app.ledger.waiting(task.task_id))
+    d = round_(app, p, Kind(look=True), heartbeat, save, remarks, news, lambda: app.ledger.waiting(task.task_id))
     if d is None:
         heartbeat()
         app.selfcheck.review(p)
         save()
         return "weiter"
-    gap = [] if d.get("unfinished") else app.selfcheck.missing(p, d["text"])
-    if not d.get("unfinished") and not p.get("gerügt") and (bad := _faulty(app, p)):  # einmal zurück zum Ausbessern, was dann noch kaputt ist, bleibt hier
+    gap = d.get("mängel") or []
+    if not d.get("unfinished") and not p.get("gerügt") and (bad := _faulty(app, p, hard=False)):  # einmal zurück zum Ausbessern, was dann noch kaputt ist, bleibt hier
         p["gerügt"] = True
         gap += [f"{k} geht so nicht raus: {', '.join(x[:4])}. Mit edit_document beheben" for k, x in bad.items()]
     if gap and not d.get("forced"):
@@ -225,12 +225,12 @@ def _bound(files: list[tuple[str, bytes, str]]) -> bytes:
     return whole.tobytes(garbage=3, deflate=True)
 
 
-def _faulty(app, p: dict) -> dict[str, list[str]]:
-    """Dateien dieses Auftrags, die so nicht rausgehen dürfen, egal womit sie gebaut wurden."""
+def _faulty(app, p: dict, hard: bool = True) -> dict[str, list[str]]:
+    """Dateien dieses Auftrags, die so nicht rausgehen dürfen, egal womit sie gebaut wurden. hard=False: auch, was nur auffällt."""
     from ..documents.ops import unfit
     from .flow import latest
     now = dict.fromkeys(m["document_id"] for d in p["docs"] if (m := latest(app, "owner", d)))
-    return {d: bad for d in now if (bad := unfit(app, "owner", d))}
+    return {d: bad for d in now if (bad := unfit(app, "owner", d) if hard else app.quality.file("owner", d))}
 
 
 def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> None:
@@ -242,6 +242,8 @@ def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> 
     elif bad := _faulty(app, p):
         files, seen = files_of(app, {**p, "docs": [d for d in seen if d not in bad]})
         text += "\n\nNicht mitgeschickt, weil so nicht zu gebrauchen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in bad.items())
+    if whole and (odd := {d: x for d, x in _faulty(app, p, hard=False).items() if d in seen}):
+        text += "\n\nBitte prüfen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in odd.items())
     if not done:
         text += "\n\nDer Stand ist gespeichert. „Mach weiter“, und ich setze genau dort fort."
     files, note = bundled(files, title(p))

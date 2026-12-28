@@ -524,7 +524,7 @@ class Advisor:
                 msgs += [{"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": f"Ungültig: {last}"}]
                 continue
             if d["action"] == "answer":
-                return d["text"].strip()
+                return app.quality.fixed([*msgs, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}], d["text"].strip(), scope=self.conv.scope, slot=self.conv.slot(app.cfg.llm.slots))
             key = json.dumps(d, sort_keys=True)
             if key in used:
                 break
@@ -544,5 +544,4 @@ class Advisor:
         else:
             log.warning("Lebensplan: keine Rechnung zustande gekommen (%s)", last)
             ende = f"Es kam keine Rechnung zustande ({last[:200]}). Nenn keine Zahlen. Sag kurz, woran es hängt, und stell eine konkrete Rückfrage, was gerechnet werden soll."
-        comp = app.llm.chat(msgs + [{"role": "user", "content": ende}], slot=self.conv.slot(app.cfg.llm.slots), max_tokens=600)
-        return comp.text.strip() or DISCLAIMER
+        return app.quality.write(msgs + [{"role": "user", "content": ende}], scope=self.conv.scope, slot=self.conv.slot(app.cfg.llm.slots), max_tokens=600) or DISCLAIMER

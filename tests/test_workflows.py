@@ -655,7 +655,7 @@ def test_numbers_must_come_from_a_source_or_a_calculation(e):
                        {"action": "create_file", "args": {**doc, "content": "# Noten\n\nSchnitt: 1,79"}},
                        {"action": "answer", "text": "Der Schnitt ist 1,79."}]
     assert e.say("Mach mir eine PDF mit meinem Schnitt") == "Der Schnitt ist 1,79."
-    assert len(e.last.files) == 1 and "nicht ausgeführt" in e.last.steps[0]["result"]
+    assert len(e.last.files) == 1 and "Noch nicht belegt" in str(e.app.llm.calls[-1][1])
 
 
 # ---------------- Selbst lernen ----------------

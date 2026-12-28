@@ -41,8 +41,10 @@ class Script:
 
     def json(self, messages, schema, **kw):
         props = schema.get("properties", {})
-        if "erfuellt" in props:
-            return {"erfuellt": True, "fehlt": []}
+        if "maengel" in props:
+            return {"maengel": []}
+        if "aenderungen" in props:
+            return {"aenderungen": []}
         if "voran" in props:
             return {"voran": True, "grund": "", "anderer_weg": ""}
         if "karten" in props:

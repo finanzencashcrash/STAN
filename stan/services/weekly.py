@@ -72,9 +72,8 @@ def build_week(app, with_priorities: bool = True) -> str:
     prio = ""
     if with_priorities:
         try:
-            comp = app.llm.chat([{"role": "system", "content": PRIO_SYSTEM}, {"role": "user", "content": body[:5000]}],
-                                max_tokens=150, priority="background", wait_s=900)
-            lines = [ln.strip() for ln in (comp.text or "").splitlines() if ln.strip()[:2] in ("1.", "2.", "3.")]
+            text = app.quality.write([{"role": "system", "content": PRIO_SYSTEM}, {"role": "user", "content": body[:5000]}], max_tokens=150, priority="background", wait_s=900)
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()[:2] in ("1.", "2.", "3.")]
             if lines:
                 prio = "\nPrioritäten\n" + "\n".join(lines[:3]) + "\n"
         except Exception as exc:

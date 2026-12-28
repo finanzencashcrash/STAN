@@ -254,8 +254,8 @@ class Courses:
             ask += "\nSchon durchgenommen: " + "; ".join(done)
         if src:
             ask += "\n\n<quelle>\n" + "\n\n".join(f"[{s['locator']}]\n{s['text']}" for s in src) + "\n</quelle>"
-        d = self.app.llm.json([{"role": "system", "content": SYSTEM.format(owner=self.app.cfg.owner_name, n=n, source=FROM_BOOK if src else FROM_HEAD)}, {"role": "user", "content": ask}],
-                              schema, max_tokens=5500, priority="background", wait_s=900)
+        d = self.app.quality.json([{"role": "system", "content": SYSTEM.format(owner=self.app.cfg.owner_name, n=n, source=FROM_BOOK if src else FROM_HEAD)}, {"role": "user", "content": ask}],
+                                  schema, max_tokens=5500, priority="background", wait_s=900)
         cards = d["karten"]
         if src:  # Zahlen, die nicht im Buch stehen, sind erfunden. Nur das Beispiel darf eigene haben
             known = _numbers("\n".join(s["text"] for s in src))
@@ -427,10 +427,9 @@ class Courses:
             src = "\n\n".join(s["text"] for s in self.source(c, u)) or u["explanation"]
         else:
             src = "\n\n".join(s["text"] for s in self.app.documents.segments(card["scope"], card["document_id"]) if s["locator"] == card["locator"])
-        r = self.app.llm.chat([{"role": "system", "content": EXPLAIN.format(owner=self.app.cfg.owner_name)},
-                               {"role": "user", "content": f"<quelle>\n{src[:9000]}\n</quelle>\n\nKarte: {card['question']}\nMusterlösung: {card['answer']}\n\n<nachricht>\n{question[:1000]}\n</nachricht>"}],
-                              max_tokens=600)
-        return r.text.strip()
+        return self.app.quality.write([{"role": "system", "content": EXPLAIN.format(owner=self.app.cfg.owner_name)},
+                                       {"role": "user", "content": f"<quelle>\n{src[:9000]}\n</quelle>\n\nKarte: {card['question']}\nMusterlösung: {card['answer']}\n\n<nachricht>\n{question[:1000]}\n</nachricht>"}],
+                                      max_tokens=600)
 
     def exam(self, conv, c: dict, n: int = 15) -> str:
         """Probeklausur über alles Durchgenommene, gleichmäßig über die Einheiten, Bewertung erst am Schluss."""

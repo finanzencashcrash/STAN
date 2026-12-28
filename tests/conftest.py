@@ -24,6 +24,8 @@ class FakeLLM:
         self.last = None
         self.plans: list = []  # wie die Listenabarbeitung vorgehen soll; ohne Vorgabe läuft jeder Eintrag frei mit Werkzeugen
         self.faults: list = []  # was die Endkontrolle bemängelt, je Prüfung eine Liste
+        self.changes: list = []  # was es auf eine Beanstandung der Qualitätsinstanz hin ändert, je Nachfrage eine Liste
+        self.mended: list = []
         self.verdicts: list = []  # was die Selbstkontrolle sagt; ohne Vorgabe ist alles in Ordnung
 
     # Was das (gespielte) Modell auf eine offene Frage hin versteht; alles nicht Genannte ist eine Antwort
@@ -36,15 +38,18 @@ class FakeLLM:
             got = self.means.get(text) or self.MEANS.get(text, "antwort")
             return {"art": got, "wert": ""} if isinstance(got, str) else {"art": got[0], "wert": got[1]}
         props = schema.get("properties", {})
-        if "voran" in props or "erfuellt" in props or "lehren" in props:
-            ask = next(k for k in ("voran", "erfuellt", "lehren") if k in props)
+        if "voran" in props or "lehren" in props:
+            ask = next(k for k in ("voran", "lehren") if k in props)
             i = next((i for i, v in enumerate(self.verdicts) if ask in v), None)
-            return self.verdicts.pop(i) if i is not None else {"voran": {"voran": True, "grund": "", "anderer_weg": ""}, "erfuellt": {"erfuellt": True, "fehlt": []}, "lehren": {"lehren": []}}[ask]
+            return self.verdicts.pop(i) if i is not None else {"voran": {"voran": True, "grund": "", "anderer_weg": ""}, "lehren": {"lehren": []}}[ask]
         if "vorgehen" in props and "pruefpunkte" in props:
             plan = {"ziel": "", "art": "werkzeuge", "unterlagen": [], "vorgehen": "", "pruefpunkte": [], "format": "", "gestaltung": "", "entwurf": False, "anhaenge": []}
             return {**plan, **(self.plans.pop(0) if self.plans else {})}
         if "maengel" in props:  # Endkontrolle eines Listeneintrags: ohne Vorgabe nichts zu beanstanden
             return {"maengel": self.faults.pop(0) if self.faults else []}
+        if "[Interner Hinweis: die Endkontrolle] So kann" in messages[-1]["content"]:  # Berichtigung an der Stelle: ohne Vorgabe besteht das Modell auf seinem Text
+            self.mended.append(messages)
+            return {"aenderungen": self.changes.pop(0) if self.changes else []}
         self.calls.append(("json", messages, schema))
         self.json_max_tokens.append(max_tokens)
         if not self.steps:

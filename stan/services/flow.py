@@ -18,6 +18,7 @@ import jsonschema
 from ..agent.numbers import unsupported
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..util import BERLIN, clip, new_id, printable
+from .quality import changed as _changed
 from .skills import SLOT_RE, SkillError
 
 log = logging.getLogger("stan.skills")
@@ -139,6 +140,7 @@ class Flow:
         return self._result(error)
 
     def _step(self, i: int, step: dict) -> str:
+        from ..agent.tools import proofread
         again = self.st.get("schritt") if self.st["laeuft"] == i else None  # Neustart mitten im Werkzeug: denselben Schritt zu Ende bringen, er wirkt nur einmal
         if self.st["laeuft"] == i and not again:
             raise SkillError("durch einen Neustart unterbrochen. Sieh nach, ob das Ergebnis schon da ist")
@@ -147,7 +149,11 @@ class Flow:
         if not step.get("tool"):
             return self._written(i, step)
         if not again:
-            again = {"args": self._posted(i, step, self._arguments(i, step)), "call": new_id("schritt")}
+            args = self._looked(step, self._posted(i, step, self._arguments(i, step)))
+            args, _, odd = proofread(self.ctx, step["tool"], args, lambda text, bad, check: self._corrected(self.talk or [{"role": "system", "content": self.system}, {"role": "user", "content": text}], text, bad, check),
+                                     "\n".join([self.system, *self.values.values()]))
+            self._doubts([f"nicht belegt: {x}" for x in odd])
+            again = {"args": args, "call": new_id("schritt")}
         for _ in range(REPAIRS):
             try:
                 return self._called(i, step["tool"], again)
@@ -295,16 +301,38 @@ class Flow:
         out = self._apart(got.text)
         if got.finish_reason == "length":  # lieber anhalten als ein halbes Anschreiben weiterreichen
             raise SkillError(f"der Text wurde nach {len(out)} Zeichen nicht fertig. Den Schritt in zwei teilen oder kürzer verlangen")
-        if odd := unsupported(out, seen, long_ints=True):  # erfundene Referenznummern, geschätzte Werte: einmal neu, was dann noch bleibt, wird gemeldet
-            redo = [*messages, {"role": "assistant", "content": out}, {"role": "user", "content": f"{_unproven(odd)} Gib das Ergebnis noch einmal vollständig aus, ohne sie."}]
-            out = self._apart(self.app.llm.chat(redo, max_tokens=room, priority="background", wait_s=WAIT_S, json_schema=RESULT_SCHEMA).text) or out
-            self._doubts(unsupported(out, seen, long_ints=True))
         if not out:
             raise SkillError("leere Antwort des Modells")
         if may_miss and out.startswith("FEHLT:"):
             raise Missing(f"Es fehlt {out[6:].strip()[:300]}")
+        q = self.app.quality
+
+        def check(x: str) -> list[str]:  # erfundene Referenznummern, geschätzte Werte, falsche Summen: berichtigen, was dann noch bleibt, wird gemeldet
+            return [*q.form(x, seen, "datei"), *(f"nicht belegt: {y}" for y in q.sourceless(x, seen, long_ints=True))]
+        if bad := check(out):
+            out = self._corrected([*messages, {"role": "assistant", "content": got.text}], out, bad, check)
+            self._doubts(check(out))
         self._said(messages, out, i)
         return out
+
+    def _corrected(self, messages: list[dict], text: str, bad: list[str], check=None) -> str:
+        return self.app.quality.mend(messages, text, bad, check, priority="background", wait_s=WAIT_S)
+
+    def _looked(self, step: dict, args: dict) -> dict:
+        """Die Endkontrolle, einmal je Ablauf, bevor die erste Datei oder Mail entsteht: der ganze Text gegen Auftrag und Unterlagen. Ein Ablauf mit eigenem Prüfschritt braucht sie nicht."""
+        key = {"create_file": "content", "mail_draft": "body", "send_message": "text"}.get(step["tool"])
+        text = args.get(key) if key else None
+        if not text or self.st.get("blick") or any(s.get("revise") for s in self.sk["steps"]):
+            return args
+        self.st["blick"] = True
+        ref = (step.get("bind") or {}).get(key, "")
+        there = self.talk if self.talk and (ref in self.shown or not ref) else [
+            {"role": "system", "content": self.system}, {"role": "user", "content": f"{self._blocks(['eingabe'], 12_000)}\n\n<daten name=\"text\">\n{clip(text, 20_000, 'gekürzt')}\n</daten>"}]
+        if bad := self.app.quality.look(there, "der Text für " + {"content": "die Datei", "body": "die Mail", "text": "die Nachricht"}[key], priority="background", wait_s=WAIT_S):
+            if (new := self._corrected(there, text, bad)) != text:
+                self._replaced(step, new)
+                return {**args, key: new}
+        return args
 
     def _apart(self, text: str | None) -> str:
         """Das Ergebnis ohne das, was nur für den Owner gedacht war: Der Vermerk kommt ins Protokoll, nie in den Brief."""
@@ -361,7 +389,7 @@ class Flow:
             raise Missing(f"Es fehlt {got['fehlt'].strip()[:300]}")
         if odd := unsupported("\n".join(got.values()), seen, long_ints=True):
             got = self._json([*messages, {"role": "assistant", "content": json.dumps(got, ensure_ascii=False)}, {"role": "user", "content": f"{_unproven(odd)} Gib alles noch einmal, ohne sie."}], schema)
-            self._doubts(unsupported("\n".join(got.values()), seen, long_ints=True))
+            self._doubts([f"nicht belegt: {x}" for x in unsupported("\n".join(got.values()), seen, long_ints=True)])
         self.st["felder"] = {k: got.get(k, "").strip() for k in fields}
         out = "\n".join(f"{k}: {v}" for k, v in self.st["felder"].items())
         self._said(messages, out, i)
@@ -378,7 +406,7 @@ class Flow:
             d = self._json([*messages, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)},
                             {"role": "user", "content": f"{why} Alles andere ist eingesetzt. Gib nur noch die Änderungen, die das beheben."}], CHANGES_SCHEMA)
             out, still = _changed(out, d["aenderungen"])
-            self._doubts([*unsupported(out, seen, long_ints=True), *(f"Änderung nicht eingesetzt, Stelle nicht eindeutig: „{clip(x, 80)}“" for x in still)])
+            self._doubts([*(f"nicht belegt: {x}" for x in unsupported(out, seen, long_ints=True)), *(f"Änderung nicht eingesetzt, Stelle nicht eindeutig: „{clip(x, 80)}“" for x in still)])
         if not out:
             raise SkillError("nach der Überarbeitung ist kein Text übrig")
         self._said(messages, json.dumps(d, ensure_ascii=False))
@@ -450,28 +478,6 @@ def _seen(messages: list[dict]) -> str:
 
 def _unproven(odd: list[str]) -> str:
     return f"Diese Zahlen stehen in keinen Daten: {', '.join(odd[:8])}."
-
-
-def _changed(text: str, changes: list[dict]) -> tuple[str, list[str]]:
-    """Text mit den Änderungen und die Stellen, die es so nicht oder mehrfach gibt. Zeilenumbrüche und mehrere Leerzeichen dürfen anders abgeschrieben sein."""
-    lost = []
-    for c in changes:
-        alt, neu = c["alt"].strip(), c["neu"].strip(" ")
-        # nur ganze Wörter: „Projektleitung“ für „Projektmanage“ ergäbe sonst „Projektleitungment“
-        spot = re.compile((r"(?<!\w)" if alt[:1].isalnum() else "") + r"\s+".join(map(re.escape, alt.split())) + (r"(?!\w)" if alt[-1:].isalnum() else ""))
-        if not alt or len(hits := list(spot.finditer(text))) != 1:
-            lost.append(c["alt"])
-            continue
-        before, after = text[:hits[0].start()], text[hits[0].end():]
-        if neu:  # fällt mit der Stelle ein Komma oder Leerzeichen weg, dürfen die Wörter daneben nicht zusammenkleben
-            before += " " if re.search(r"[\w.,;:!?)]$", before) and neu[0].isalnum() else ""
-            after = (" " if re.search(r"[\w.,;:!?)]$", neu) and re.match(r"\w", after) else "") + after
-        elif re.search(r"[\w.,;:!?)]$", before) and re.match(r"\w", after):
-            after = " " + after
-        text = before + neu + after
-        if not c["neu"].strip():  # eine gestrichene Stelle hinterlässt keine Lücke
-            text = re.sub(r"\n{3,}", "\n\n", re.sub(r"(?<=\S) +(?=[.,;:!?](?:\s|$))", "", re.sub(r"(?<=\S) {2,}(?=\S)", " ", text)))
-    return text.strip(), lost
 
 
 def latest(app, scope: str, doc_id: str) -> dict | None:
@@ -579,7 +585,7 @@ def report(res: dict) -> str:
         clip(res["final"], 9000, f"gekürzt, ganz in {doc}" if doc else "gekürzt"),
         "Erledigt\n" + "\n".join(done) if done else "",
         "Aktionen: " + action_line(writes) if writes else "",
-        "Bitte prüfen, nicht belegt: " + ", ".join(res["doubt"][:8]) if res.get("doubt") else "",
+        "Bitte prüfen: " + "; ".join(res["doubt"][:8]) if res.get("doubt") else "",
         f"Fehler in {res['error']}. Erledigt bis dahin: {len(res['outputs'])} von {res['steps_total']} Schritten. „verbessere den Skill“ oder Eingabe prüfen." if res["error"] else "",
         res.get("hinweis") or "",
         "Zu lang für einen Schritt, nur der Anfang wurde berücksichtigt: " + ", ".join(res["short"]) if res.get("short") else "",
@@ -593,7 +599,7 @@ def told(res: dict) -> str:
     if res["error"]:
         return f"Die Bewerbung ist nicht fertig geworden: {res['error']}"
     return "\n\n".join(x for x in ("Die Bewerbung ist fertig, das Anschreiben hängt als PDF an. Bitte vor dem Abschicken einmal ganz lesen.", clip(res["final"], 9000, "gekürzt"),
-                                   "Bitte prüfen, nicht belegt: " + ", ".join(res["doubt"][:8]) if res.get("doubt") else "") if x)
+                                   "Bitte prüfen: " + "; ".join(res["doubt"][:8]) if res.get("doubt") else "") if x)
 
 
 def _delivered(o: dict) -> str:

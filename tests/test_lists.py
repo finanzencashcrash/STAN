@@ -100,8 +100,8 @@ class Clerk(FakeLLM):
         if "vorgehen" in props:
             self.planned += 1
             return dict(self.plan)
-        if "maengel" in props:
-            return {"maengel": self.judge(re.search(r"<ergebnis>\n(.*?)\n</ergebnis>", messages[-1]["content"], re.S)[1], messages)}
+        if "maengel" in props and (m := re.search(r"<ergebnis>\n(.*?)\n</ergebnis>", messages[-1]["content"], re.S)):
+            return {"maengel": self.judge(m[1], messages)}
         if "befund" in props:
             self.asked.append(messages)
             got = self.work(messages, props)
@@ -302,7 +302,7 @@ def test_nothing_broken_leaves_on_any_way(e):
     seen = []
     e.app.llm.steps = [*({"action": "send_file", "args": {"document_id": d}} for d in (bad, good, raw)), fertig, lambda m: seen.append(m[-1]["content"]) or fertig]
     drain(e)
-    assert "geht so nicht raus" in seen[0] and [f[0] for f in e.wa.files] == ["Bewerbung gut.pdf"]
+    assert "geht es nicht raus" in seen[0] and [f[0] for f in e.wa.files] == ["Bewerbung gut.pdf"]
     assert "Nicht mitgeschickt" in e.wa.texts[-1] and "Bewerbung kaputt" in e.wa.texts[-1] and "eigenem Programm" in e.wa.texts[-1]
     # Der Ablauf bessert nach, statt abzubrechen
     assert e.app.executor.run("skill.save", {"skill": {"name": "brief", "title": "Brief", "goal": "Brief als PDF", "input": "Stelle", "documents": [], "steps": [

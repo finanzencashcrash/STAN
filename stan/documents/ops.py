@@ -94,14 +94,21 @@ def text_of(app, doc_id: str, scope: str = "owner") -> str:
     return "\n\n".join(s["text"] for s in docs.segments(scope, doc_id))
 
 
+def written_here(m: dict | None) -> bool:
+    """Von STAN geschrieben, und nicht ausdrücklich ein Muster mit Lücken."""
+    return bool(m) and made_here(m) and m.get("source_kind") in ("pdf", "docx", "xlsx", "pptx", "csv", "md", "txt") and not any((p.get("source") or {}).get("muster") for p in m.get("provenance") or [])
+
+
 def unfit(app, scope: str, doc_id: str) -> list[str]:
-    """Das letzte Tor, bevor etwas rausgeht, egal auf welchem Weg es entstanden ist: Woran ein hier gebauter Brief sicher scheitert. Gewollte Muster und eigene Dateien des Owners bleiben unberührt."""
+    """Das letzte Tor, bevor etwas rausgeht, egal auf welchem Weg es entstanden ist: Woran eine hier gebaute Datei sicher scheitert. Gewollte Muster und eigene Dateien des Owners bleiben unberührt."""
+    from ..services.quality import hard
     from .brief import split, wrong
     m = app.documents.manifest(scope, doc_id)
-    if not m or not made_here(m) or m.get("source_kind") not in ("pdf", "docx") or any((p.get("source") or {}).get("muster") for p in m.get("provenance") or []):
+    if not written_here(m):
         return []
-    b = split(text_of(app, doc_id, scope))
-    return wrong(b) if b else []
+    text = text_of(app, doc_id, scope)
+    b = split(text) if m["source_kind"] in ("pdf", "docx") else None
+    return wrong(b) if b else hard(text)
 
 
 def own_letter(app, scope: str) -> str | None:
@@ -316,6 +323,8 @@ def _create(app, args, scope):
             log.info("Formeln nicht vorgerechnet: %s", exc)
     if args.get("gleicht") and fmt == "pdf" and _same_sheet(args["gleicht"], data):  # nur neu gesetzt, und es kam dasselbe heraus: keine neue Fassung
         return OpResult({"document_id": args["ersetzt"], "datei": f"{stem}.{fmt}", "unverändert": True, **{k: v for k, v in told.items() if k == "prüfen"}}, target_ref=f"documents/manifests/{args['ersetzt']}.yaml")
+    if not args.get("muster") and (odd := app.quality.form(content, kind="datei")):
+        told["prüfen"] = list(dict.fromkeys([*told.get("prüfen", []), *odd]))
     q = app.documents.receive(scope, f"{stem}.{fmt}", data, {"channel": "erstellt", **({"muster": True} if args.get("muster") else {})})
     try:
         r = app.documents.process(scope, q, title=stem.replace("_", " "), replaces=args.get("ersetzt", "" if args.get("eigenes") else None))
