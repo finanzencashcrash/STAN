@@ -24,8 +24,9 @@ from typing import Callable
 import httpx
 
 from ..config import LLMConfig
-from ..flaws import fits, garbled, looping, not_text, once, strings, without_marks
+from ..flaws import fits, garbled, looping, not_text, once, strays, strings, without_marks
 from ..ops.work import WORK, gone
+from .room import refit
 
 log = logging.getLogger("stan.llm")
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
@@ -128,6 +129,7 @@ def _all(messages: list[dict]) -> str:
     return "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
 
 
+RESPELL = ("An diesen Stellen stehen Schriftzeichen, die da nicht hingehören:\n{}\n\nSchreib jede Stelle noch einmal richtig, in derselben Reihenfolge, ohne Nummer. Alles andere daran bleibt Wort für Wort.")
 PROSE = {"type": "object", "additionalProperties": False, "required": ["text"], "properties": {"text": {"type": "string", "minLength": 1}}}
 CUT = ("Dein letzter Versuch brach mitten im Satz ab, bei: …{}\nGrund: Ein gerades Anführungszeichen beendet den Text. Gib alles noch einmal vollständig aus "
        "und schließ jedes „ mit “.")
@@ -179,6 +181,14 @@ class LLMUnavailable(LLMError):
 
 class LLMHiccup(LLMError):
     """Ausrutscher des Servers (Fehler 5xx, Zeitüberschreitung): Ein zweiter Versuch hilft oft."""
+
+
+class LLMTooLong(LLMError):
+    """Die Anfrage passt nicht in den Arbeitsspeicher. needed: wie viele Token es wirklich waren, there: wie viele hineinpassen."""
+
+    def __init__(self, message: str, needed: int, there: int):
+        super().__init__(message)
+        self.needed, self.there = needed, there
 
 
 class LLMBusy(LLMError):
@@ -283,7 +293,13 @@ class LLMClient:
         if work and (had := work.answered(key := work.key(body))):  # der unterbrochene Anlauf hat das schon gefragt
             return Completion(**had)
         try:
-            comp = self._sound(messages, body, json_schema, on_token, priority, wait_s, preempt, think)
+            try:
+                comp = self._sound(messages, body, json_schema, on_token, priority, wait_s, preempt, think)
+            except LLMTooLong as exc:  # die Schätzung lag daneben: nach der echten Zahl kürzen, statt dieselbe zu lange Anfrage noch einmal zu schicken
+                if not refit(messages, exc.needed, exc.there, body["max_tokens"]):
+                    raise
+                log.info("Anfrage war zu lang (%d von %d Token), ältere Ergebnisse gekürzt", exc.needed, exc.there)
+                comp = self._sound(messages, body, json_schema, on_token, priority, wait_s, preempt, think)
         except LLMBusy as exc:
             gone(exc, 180)
             raise
@@ -496,6 +512,8 @@ class LLMClient:
     def _check(status: int, text: str) -> None:
         if status == 503:
             raise LLMUnavailable("Das Modell lädt noch")
+        if status >= 400 and (m := re.search(r'"n_prompt_tokens":\s*(\d+),\s*"n_ctx":\s*(\d+)', text) or re.search(r"\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)", text)):
+            raise LLMTooLong(f"llama-server Fehler {status}: {text[:300]}", int(m.group(1)), int(m.group(2)))
         if status >= 400:
             raise (LLMHiccup if status >= 500 else LLMError)(f"llama-server Fehler {status}: {text[:300]}")
 
@@ -580,6 +598,9 @@ class LLMClient:
                     again = garbled("\n\n".join(strings(d)), _all(ask))
                     if not again or again == odd or fresh == 2:
                         break
+                    if better := self._respelled(ask, d, schema, slot=slot, priority=priority, wait_s=wait_s):
+                        d = better
+                        break
                     log.info("Antwort des Modells misslungen (%s), noch einmal", again.split("„")[0])
                     odd = again
                 except LLMBadOutput as exc:
@@ -594,6 +615,34 @@ class LLMClient:
             if on_text:
                 on_text(None)
         return d
+
+    def _respelled(self, messages: list[dict], d: dict, schema: dict, **how) -> dict | None:
+        """Ein paar fremde Schriftzeichen in einem sonst guten Text: Nur diese Sätze kommen neu. Alles noch einmal zu schreiben, kostet bei einem Brief über eine Minute, und oft passiert es dann wieder.
+        None: So geht es nicht, dann eben doch von vorn."""
+        seen, whole = _all(messages), "\n\n".join(strings(d))
+        bad = list(dict.fromkeys(x for s in strings(d) for x in strays(s, seen)))
+        if not 0 < len(bad) <= 6 or len(whole) < 600 or sum(map(len, bad)) > len(whole) // 2:
+            return None
+        ask = [*messages, {"role": "assistant", "content": json.dumps(d, ensure_ascii=False)}, {"role": "user", "content": RESPELL.format("\n".join(f"{n}. {x}" for n, x in enumerate(bad, 1)))}]
+        form = {"type": "object", "additionalProperties": False, "required": ["stellen"], "properties": {"stellen": {"type": "array", "minItems": len(bad), "maxItems": len(bad), "items": {"type": "string", "minLength": 1}}}}
+        try:
+            new = [str(x).strip() for x in self._json(ask, form, max_tokens=200 + sum(map(len, bad)), **how)["stellen"]]
+        except LLMBadOutput:
+            return None
+        if any(not x or strays(x, seen) or not len(old) // 2 <= len(x) <= 2 * len(old) + 20 for old, x in zip(bad, new)):
+            return None
+
+        def put(v):
+            if isinstance(v, str):
+                for old, x in zip(bad, new):
+                    v = v.replace(old, x)
+                return v
+            return {k: put(x) for k, x in v.items()} if isinstance(v, dict) else [put(x) for x in v] if isinstance(v, list) else v
+        fixed = put(d)
+        if fits(fixed, schema) or garbled("\n\n".join(strings(fixed)), seen):
+            return None
+        log.info("Falsche Schriftzeichen an %d Stellen berichtigt", len(bad))
+        return fixed
 
     def _json(self, messages: list[dict], schema: dict, *, slot: int | None, max_tokens: int, priority: str, wait_s: float | None, on_text=None, fresh: bool = False) -> dict:
         comp = self.chat(messages, slot=slot, max_tokens=max_tokens, json_schema=schema, priority=priority, temperature=0.7 if fresh else None,

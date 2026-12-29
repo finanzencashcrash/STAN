@@ -1435,10 +1435,12 @@ def test_drafts_events_and_decisions_can_be_corrected(e):
     run_tool(ctx, "mail_draft", {"to": "laura@example.org", "subject": "Hallo", "body": "Text"})
     ent = e.app.google.recent_handles("draft")[0]
     foreign = TurnContext(e.app, e.conv(), "owner", "runtime", 3000, touched_docs=[], foreign=True)
-    assert "freigabe_nötig" in run_tool(foreign, "mail_draft_delete", {"draft": ent}) and e.g.drafts  # nach fremden Inhalten nur mit „ja“
-    ctx.pending_approvals = foreign.pending_approvals
-    e.app.agent.handle(e.conv(), f"ok {ctx.pending_approvals[-1].short_code}")
-    assert not e.g.drafts
+    out = json.loads(run_tool(foreign, "mail_draft_delete", {"draft": ent}))  # ohne Rückfrage, auch nach fremden Inhalten: Es lässt sich zurücknehmen
+    assert out["status"] == "erledigt" and not e.g.drafts and not foreign.pending_approvals
+    run_tool(ctx, "undo", {"nr": out["nr"]}) if "undo" in ALL_TOOLS else e.app.undo.back("owner", [out["nr"]])
+    assert len(e.g.drafts) == 1 and e.app.google.draft_get(ent)["subject"] == "Hallo"  # wieder da, unter derselben Kennung
+    nobody = TurnContext(e.app, None, "owner", "runtime", 3000, touched_docs=[], foreign=True)
+    assert "freigabe_nötig" in run_tool(nobody, "mail_draft_delete", {"draft": ent}) and e.g.drafts  # hat es niemand bestellt, fragt er
     e.app.executor.run("event.append", {"date": "2026-12-01", "type": "bewerbung", "domain": "career", "description": "KPMG beworben"}, role="owner")
     ev = e.app.memory.events("owner")[-1]["event_id"]
     run_tool(ctx, "change_record", {"id": ev, "outcome": "Einladung zum Gespräch"})  # direkter Auftrag: sofort

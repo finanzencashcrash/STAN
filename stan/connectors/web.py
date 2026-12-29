@@ -24,7 +24,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from ..util import cell, iso, utcnow
+from ..util import BERLIN, cell, iso, parse_iso, utcnow
 
 NEWS_SCHEMA = """CREATE TABLE IF NOT EXISTS news_items (
   item_id TEXT PRIMARY KEY, feed TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, published TEXT,
@@ -113,6 +113,10 @@ JOB_ART = {"arbeit": 1, "selbststaendig": 2, "ausbildung": 4, "praktikum": 34}
 JOB_ZEIT = {"vollzeit": "vz", "teilzeit": "tz", "minijob": "mj", "homeoffice": "ho", "schicht": "snw"}
 
 
+PAGES_SCHEMA = "CREATE TABLE IF NOT EXISTS seiten (url TEXT PRIMARY KEY, titel TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL)"
+PAGES, PAGE_CHARS = 600, 40_000  # so viele gelesene Seiten bleiben, je höchstens so lang
+
+
 class Web:
     def __init__(self, app):
         self.app = app
@@ -120,6 +124,7 @@ class Web:
         self.resolve_host = socket.getaddrinfo  # in Tests ersetzbar
         with app.db.tx() as c:
             c.execute(NEWS_SCHEMA)
+            c.execute(PAGES_SCHEMA)
 
     # ---------------- Datenschutz ----------------
     def personal_terms(self, query: str) -> list[str]:
@@ -311,9 +316,31 @@ class Web:
                     return bytes(buf), r.headers.get("content-type", ""), url
         raise WebError("Zu viele Weiterleitungen")
 
-    def page_text(self, url: str, max_chars: int = 12000) -> dict:
+    def page_text(self, url: str, max_chars: int = 12000, before: bool = False) -> dict:
+        """before: Ist die Seite nicht mehr zu lesen, gilt, was beim letzten Mal dort stand (stand = von wann). Für alles, was wissen will, ob es sie noch gibt, ist das nichts."""
+        try:
+            p = self._page(url)
+            if len(p["text"].strip()) >= 200:
+                self._remember(url, p)
+            elif before and (old := self._remembered(url)):
+                p = old
+        except (WebError, httpx.HTTPError):
+            if not before or not (p := self._remembered(url)):
+                raise
+        return {**p, "text": p["text"][:max_chars], "gekürzt": len(p["text"]) > max_chars}
+
+    def _remember(self, url: str, p: dict) -> None:
+        with self.app.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO seiten(url, titel, text, at) VALUES (?, ?, ?, ?)", (url, str(p.get("titel") or ""), p["text"][:PAGE_CHARS], iso()))
+            c.execute("DELETE FROM seiten WHERE url NOT IN (SELECT url FROM seiten ORDER BY at DESC LIMIT ?)", (PAGES,))
+
+    def _remembered(self, url: str) -> dict | None:
+        r = self.app.db.one("SELECT * FROM seiten WHERE url=?", (url,))
+        return {"url": url, "titel": r["titel"], "text": r["text"], "links": [], "stand": f"{parse_iso(r['at']).astimezone(BERLIN):%d.%m.%Y %H:%M}"} if r else None
+
+    def _page(self, url: str) -> dict:
         if p := self._job_site(url):
-            return {**p, "text": p["text"][:max_chars], "gekürzt": len(p["text"]) > max_chars}
+            return p
         links: list[dict] = []
         data, ctype, final = self.fetch(url)
         if "pdf" in ctype or data[:5] == b"%PDF-":
@@ -332,7 +359,7 @@ class Web:
                 if full and len(better := self._visible(full)) > len(text):
                     raw, text = full, better
             links = page_links(raw, final)
-        return {"url": final, "titel": title[:200], "text": text[:max_chars], "gekürzt": len(text) > max_chars, "links": links}
+        return {"url": final, "titel": title[:200], "text": text, "links": links}
 
     # ---------------- News ----------------
     @staticmethod

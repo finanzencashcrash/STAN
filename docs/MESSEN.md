@@ -34,6 +34,24 @@ Bewerbungen in Aufträgen zu 5, 10, 15 und 20 Stück, je 300 neu geschrieben und
 | gerechnete Zeit für 5 / 10 / 15 / 20 neue Briefe in echter Länge | | 6 / 13 / 21 / 26 Minuten |
 | gerechnete Zeit für 5 / 10 / 15 / 20 Reparaturen | | 2 / 4 / 5 / 7 Minuten |
 
+**Die Nacht vom 28. auf den 29. Dezember 2026.** Bei dir hat STAN 21 Bewerbungen richtig erstellt, aber 5,5 Stunden gebraucht. Die Zeiten oben galten für die Liste. Gelaufen ist ein Auftrag, der denselben Ablauf
+Stelle für Stelle startete, und den hatte ich nicht gemessen. Das Protokoll der Nacht nennt die Ursachen, `bench/nacht.py` stellt sie nach, je vier Durchläufe mit 21 Stellen:
+
+| | vorher | nachher |
+|---|---|---|
+| gerechnete Zeit, alle zusammen als Liste (so arbeitet STAN jetzt) | | 34 bis 36 Minuten |
+| gerechnete Zeit, wenn das Modell trotzdem jede einzeln startet | 277 bis 290 Minuten (echt waren es 322) | 72 Minuten |
+| Anfragen an das Modell | 377 bis 388 | 90 bis 95, einzeln 113 bis 117 |
+| Brieftexte, die es dafür schreibt | 165 bis 170 | 21, je Stelle einer |
+| richtige Entwürfe mit Brief und Lebenslauf | 17 bis 18 von 21 (tote Links) | 21 von 21 |
+
+| Ursache | in jener Nacht (überschneidet sich zum Teil) | jetzt |
+|---|---|---|
+| STAN hatte Schritt 1 des Ablaufs umgebaut: Er schrieb schon den ganzen Brief, je Bewerbung etwa sechs statt einem | 147 lange Texte statt 21, zusammen 207 von 322 Minuten | erprobte Abläufe sind fest, der beschädigte wird beim Update gerichtet |
+| Bemerkungen in voller Länge neben jedem Zwischenschritt | darin enthalten, fast die Hälfte jedes Textes | nur noch dort, wo der Text hinausgeht, höchstens 200 Zeichen |
+| ein einzelnes falsches Schriftzeichen, und der ganze Brief wurde neu geschrieben | 24 Minuten | nur der eine Satz kommt neu |
+| Ergebnis im falschen Feld, der Lauf brach ab und begann neu | 50 Minuten | „geht nicht“ hat ein eigenes Feld, bei leerer Antwort wird einmal nachgefragt |
+
 „Vorher“ ist jeweils die Fassung vor dem Umbau des Teils (`c7e9b8ce5`, bei Wissen `4ee715d59` und `334cca114`). „0“ heißt: in so vielen Versuchen keiner, nicht „unmöglich“. Die Klammer nennt, wie hoch die Rate
 nach diesen Versuchen mit 95 % Sicherheit höchstens noch ist.
 
@@ -41,7 +59,7 @@ nach diesen Versuchen mit 95 % Sicherheit höchstens noch ist.
 
 - **Wie gut dein Qwen schreibt.** Gemessen ist, was STAN aus einem Fehler des Modells macht: erkennen, berichtigen lassen, zurückhalten. Nachweisen lassen sich Rechenfehler, falsche Firmen und Namen, erfundene
   Adressen und Zahlen, Reste von Vorlagen, Abgebrochenes, Doppeltes, kaputte Formatierung. Ein schwacher, aber fehlerfreier Satz fällt nicht auf.
-- **Die Zeiten** sind gerechnet, mit den Geschwindigkeiten deines PCs (`bench/sim.py`), nicht dort gestoppt.
+- **Die Zeiten** sind gerechnet, mit den Geschwindigkeiten deines PCs (`bench/sim.py`), nicht dort gestoppt. In jener Nacht lag die echte Zeit rund ein Zehntel über der nachgestellten.
 - **Strom weg mitten in einem PC-Befehl** bleibt offen: Ob ein fremdes Programm schon fertig war, kann STAN nicht wissen. Er sieht nach und fragt, statt es doppelt zu tun.
 - **Reparatur am eigenen Programm:** Belegt ist, dass kein falscher Vorschlag durchkommt und der Fehler sonst bleibt, wo er ist. Wie oft Qwen den richtigen findet, zeigt sich erst bei dir.
 
@@ -56,6 +74,7 @@ nach diesen Versuchen mit 95 % Sicherheit höchstens noch ist.
 | Fehlerhafte Ergebnisse auf jedem Weg | `python bench/qualitaet.py --teil 0/4` |
 | Unsinn an Werkzeugen, Dateien und Eingängen | `python bench/beschuss.py` |
 | Wissen finden, Wissen anwenden | `python bench/verknuepft.py`, `python bench/anwenden.py` |
+| 21 Bewerbungen als Auftrag, wie in der Nacht zum 29.12. | `python bench/nacht.py --modell liste`, `--modell einzeln` |
 | Erwarten, erkennen, abstellen | `python bench/kreislauf.py --teil 0/4` |
 
 ## Neun Ziele, je eine Messung

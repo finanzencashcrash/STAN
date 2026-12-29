@@ -377,7 +377,8 @@ ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab dem nächsten Schritt.
 - Es gibt keine Zeitgrenze. Kommt er mehrmals hintereinander nicht voran, hält er an, behält alles bisher Erreichte und sagt, woran es liegt. „Mach weiter“ setzt genau dort fort, nichts beginnt von vorn.
 - Geht es um viele gleichartige Dinge, übergibt er sie an die Listenabarbeitung (oben) und macht mit deren Ergebnis weiter.
-- Gespeicherte Abläufe und Anleitungen nutzt er auch dabei: Für jede Stelle läuft zum Beispiel der Bewerbungsablauf mit, so wie du ihn eingerichtet hast.
+- Gespeicherte Abläufe und Anleitungen nutzt er auch dabei: Für jede Stelle läuft zum Beispiel der Bewerbungsablauf mit, so wie du ihn eingerichtet hast. Bei mehreren Stellen gehen alle zusammen in die Liste.
+- Am Ende kommen die fertigen Dateien. Rohtexte (md, txt), die nur auf dem Weg dahin entstanden, bleiben in den Dokumenten. Fehlt einem Entwurf der Anhang, den die anderen haben, fällt das vor dem Bericht auf.
   Wird er mittendrin unterbrochen, geht es im selben Schritt weiter.
 - Er hat dabei dieselben Werkzeuge wie im Chat. Was deine Freigabe braucht, fragt er mit dem Bericht an und macht nach dem „ja“ weiter (siehe „Freigaben und Sicherheit“). Sobald Mails, Dokumente oder Kalender gelesen wurden, öffnet STAN nur noch
   Links aus Ergebnissen und Seiten von Portalen, die du im Auftrag nennst.
@@ -537,6 +538,10 @@ sagt er, welche.
 **Umbauen kann nichts kaputt machen.** Beim Speichern prüft STAN jeden Schritt: Gibt es das Werkzeug, passen die Angaben, fehlt eine nötige? Sonst wird die Änderung abgelehnt. Bleibt eine geänderte Fassung im Einsatz trotzdem
 stecken, bevor sie etwas bewirkt hat, läuft sofort die letzte, die nachweislich durchlief, und du liest es im Ergebnis. Ist die Datei eines Ablaufs beschädigt, gilt die letzte lesbare Fassung.
 
+**Ein erprobter Ablauf bleibt, wie er ist.** Lief er einmal ganz durch, ändert STAN ihn nicht mehr von sich aus. Ein Arbeitsauftrag („mach die 21 komplett neu“) oder eine Beschwerde über ein Ergebnis ist kein Umbau.
+Geändert wird er nur, wenn du genau das sagst („der Ablauf soll ab jetzt immer …“), belegt mit deinen eigenen Worten. Ein Textschritt, der nur davon redet, eine Datei anzulegen, wird gar nicht erst gespeichert.
+Steckt so einer noch in einem alten Ablauf, holt STAN beim Update den heilen Schritt aus der letzten guten Fassung zurück. Die beschädigte bleibt im Verlauf liegen.
+
 So geht es im Chat:
 
 ```
@@ -545,6 +550,7 @@ D5 (Humanizer) und D3 (Lebenslauf) die Bewerbung und legst den Mailentwurf an. A
 ```
 
 - Danach genügt eine Nachricht mit „Stellenanzeige: …“ (Text, Link oder PDF), oder `/skill bewerbung …`.
+  Mehrere auf einmal gehen als Liste: „Schreib für alle Stellen aus D87 eine Bewerbung“. Ist ein Link inzwischen tot, nimmt STAN den Text, den er dort zuletzt gelesen hat, und sagt es dazu.
   Der Ablauf läuft im Hintergrund als ein Gespräch: Jedes Dokument wird nur einmal gelesen, bei mehreren Läufen
   hintereinander auch über den Lauf hinaus. Wird es zu lang, beginnt es neu mit den Daten des Schritts. Das Ergebnis kommt per WhatsApp, alle Zwischenschritte liegen als Dokument ab.
 - „optimiere/ergänze die fehlenden Schritte“, „nimm den Humanizer auch in Schritt 2“: STAN ändert den Skill direkt.
@@ -675,10 +681,10 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
 ## Freigaben und Sicherheit
 
 - **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und alles von ganzen Absendern auf einmal wegräumen (das können hunderte Mails sein). Aus dem Hintergrund verschickt STAN nie etwas von allein.
-- **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe, Dokumente, Tabellen,
+- **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe (auch löschen), Dokumente, Tabellen,
   Projekte, Kontakte, Mails markieren oder in den Papierkorb legen. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich [zurückdrehen](#zurückdrehen-rueckgaengig).
 - **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
-  vergessen, Anleitungen speichern oder löschen, Entwürfe und Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
+  vergessen, Anleitungen speichern oder löschen, Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
   Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
   Termine immer bestätigen: `google: {confirm_events: true}`.
 - **Ein Auftrag, eine Frage:** Braucht ein Auftrag vollen Zugriff auf den PC, fragt STAN einmal. Dein „ja“ gilt dann für alle weiteren Schritte dieses Auftrags auf dem PC, das steht so in der

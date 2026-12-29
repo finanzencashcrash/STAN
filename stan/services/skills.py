@@ -112,6 +112,9 @@ def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
     docs = [d.upper() for d in skill.get("documents") or []]
     for st in skill["steps"]:  # in einem Schritt genannte Dokumente gehören dazu, ohne sie noch einmal aufzuzählen
         docs += [x.upper() for v in [*(st.get("uses") or []), *(st.get("bind") or {}).values()] if not v.startswith("=") for x in v.split(",") if re.fullmatch(r"D\d+", x) and x.upper() not in docs]
+        if app is not None:  # Kennungen in der Anweisung liest das Modell auch: Gibt es sie nicht, fiele das erst beim Lauf auf
+            if gone := [d for d in re.findall(r"\bD\d{1,6}\b", st.get("instruction") or "") if int(d[1:]) > 9 and not app.documents.manifest("owner", d)]:
+                raise SkillError(f"In der Anweisung „{st['title']}“ steht {gone[0]}, dieses Dokument gibt es nicht")
     if app is not None:
         missing = [d for d in docs if not app.documents.manifest("owner", d)]
         if missing:
@@ -137,7 +140,17 @@ def check(skill: dict, app=None, max_steps: int = MAX_STEPS) -> dict:
     return skill
 
 
+def pretends(st: dict, called: bool = False) -> str:
+    """Das Werkzeug, von dem ein Textschritt nur redet: Er schreibt dann „PDF erstellt“ oder den ganzen Brief noch einmal, entstehen kann dabei nichts. Leer = in Ordnung. called: nur ein ausgeschriebener Aufruf zählt."""
+    if st.get("tool") or st.get("text"):
+        return ""
+    said = " ".join([st.get("instruction") or "", *(st.get("fields") or {}).values()])
+    return next((t for t in SKILL_TOOLS if re.search(rf"\b{t}" + (r"\b" if "_" in t and not called else r"\s*\("), said)), "")
+
+
 def _check_kind(i: int, st: dict) -> None:
+    if t := pretends(st):
+        raise SkillError(f"Schritt {i} spricht von {t}, hat es aber nicht als tool. In einem Textschritt kann nichts angelegt oder verschickt werden: instruction nur für den Text, und {t} in einem eigenen Schritt mit tool={t} und bind")
     kinds = [k for k in ("tool", "fields", "revise", "text") if st.get(k)]
     if len(kinds) > 1:
         raise SkillError(f"Schritt {i}: {' und '.join(kinds)} gehen nicht zusammen, daraus zwei Schritte machen")
@@ -252,7 +265,12 @@ class SkillStore:
         if not now or not n or n == now.get("version") or n not in (was := self.versions(name)):
             return None
         sk = read_skill(was[n])
-        return sk if sk and not sk.get("kind") else None
+        return sk if sk and not sk.get("kind") and not any(pretends(s) for s in sk["steps"]) else None
+
+    def settled(self, name: str) -> bool:
+        """Ein Ablauf, der schon einmal ganz durchlief oder fertig mitkam. An ihm ändert STAN nichts mehr von sich aus."""
+        sk = self.get(name) if re.match(NAME_RE, name or "") else None
+        return bool(sk and not sk.get("kind") and (self._fate(name).get("gut") or self._fate(name).get("fest")))
 
     def usable(self, name: str) -> dict | None:
         """Womit gearbeitet wird: die heutige Fassung, es sei denn, sie blieb schon hängen und eine frühere lief durch."""
@@ -320,6 +338,26 @@ class SkillStore:
             if m := re.fullmatch(rf"{re.escape(name)}-v(\d+)(-gelöscht)?\.json", p.name):
                 out[int(m[1])] = p
         return out
+
+    def restored(self, sk: dict) -> dict | None:
+        """Ein Ablauf, der sich früher so umbauen ließ, dass ein Schritt sein Werkzeug nur noch erwähnt: Dieser Schritt kommt aus der letzten Fassung zurück, in der er arbeiten konnte. None: nichts zu tun."""
+        steps, was = [dict(s) for s in sk.get("steps") or []], None
+        for i, st in enumerate(steps):
+            if not pretends(st, called=True):
+                continue
+            was = was if was is not None else [old for _, p in sorted(self.versions(sk["name"]).items(), reverse=True) if (old := read_skill(p)) and not old.get("kind")]
+            rest = [s["title"] for n, s in enumerate(steps) if n != i]
+            if good := next((old["steps"][i] for old in was if len(old["steps"]) == len(steps) and [s["title"] for n, s in enumerate(old["steps"]) if n != i] == rest and not pretends(old["steps"][i])), None):
+                steps[i] = dict(good)
+        return {**sk, "steps": steps} if steps != sk.get("steps") else None
+
+    def heal(self) -> list[str]:
+        """Beim Start: jeden so beschädigten Ablauf richten. Die beschädigte Fassung bleibt im Archiv."""
+        done = []
+        for sk in self.list():
+            if not sk.get("kind") and (new := self.restored(sk)) and self.app.executor.run("skill.save", {"skill": {k: v for k, v in new.items() if k not in ("version", "updated_at", "created_at")}}, role="owner").ok:
+                done.append(sk["name"])
+        return done
 
     def edit(self, name: str, a: dict) -> dict:
         """Einen Skill beider Arten ändern, ohne ihn neu zu schreiben: umbenennen, Texte, Eckdaten, frühere Fassung zurückholen."""

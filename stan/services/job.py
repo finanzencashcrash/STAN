@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+from collections import Counter
 
 from ..llm.client import LLMUnavailable
 from ..ops.work import Later
@@ -63,7 +65,7 @@ def _remarks(app, task_id: str) -> list[str]:
 
 
 def title(p: dict) -> str:
-    return clip(" ".join(p["goal"].split()), 90)
+    return clip(" ".join(p["goal"].split()), 90, "")
 
 
 FIRST_WORD_S = 600  # so lange darf es still sein, danach verdoppelt sich der Abstand (10, 20, 40 … Minuten)
@@ -74,11 +76,26 @@ def _still_here(app, p: dict) -> None:
     said, n = p.get("said") or p.get("started") or time.time(), p.get("said_n", 0)
     if time.time() - said < FIRST_WORD_S * 2 ** n:
         return
+    if sum(e.get("state") in ("erledigt", "zurück") for e in ((p.get("unterlauf") or {}).get("run") or {}).get("stand") or []) >= 2:
+        return  # mittendrin läuft eine Liste, die meldet sich selbst, mit „x von y“ und echter Restzeit
     p["said"], p["said_n"] = time.time(), n + 1
-    text = f"Zwischenstand zu „{title(p)}“: Ich arbeite noch daran, bisher {len(p['log'])} Schritte."
-    if p["todo"]:
-        text += f"\nNoch offen: {clip(p['todo'], 500)}"
-    app.channels.notify_owner(text, remember=False)
+    made = [f"{k} {one if k == 1 else many}" for k, one, many in ((len(p["docs"]), "Datei", "Dateien"), (len(drafts_of(p)), "Mailentwurf", "Mailentwürfe")) if k]
+    app.channels.notify_owner(f"Zwischenstand zu „{title(p)}“: Ich arbeite noch daran, " + (f"bisher {' und '.join(made)} angelegt oder geändert." if made else f"bisher {len(p['log'])} Schritte." + (f"\nNoch offen: {clip(p['todo'], 300, '')}" if p["todo"] else "")), remember=False)
+
+
+def drafts_of(p: dict) -> list[str]:
+    """Mailentwürfe, die in diesem Auftrag entstanden oder geändert sind."""
+    return list(dict.fromkeys(h for x in p.get("did") or [] if x["op"] in ("mail_draft", "skill_run") for h in re.findall(r"\bENT\d+\b", x.get("text") or "")))
+
+
+def odd_drafts(app, p: dict) -> list[str]:
+    """Fehlt einem Entwurf der Anhang, den fast alle anderen aus demselben Auftrag haben, ist er dort vergessen worden."""
+    from .flow import latest
+    rows = {h: r for h in drafts_of(p) if (r := app.db.one("SELECT data FROM ext_refs WHERE handle=? AND kind='draft'", (h,)))}
+    has = {h: {(latest(app, "owner", d) or {}).get("document_id") or d for d in cell(r["data"], {}).get("files") or []} for h, r in rows.items()}
+    often = Counter(d for x in has.values() for d in x)
+    return [f"{h}: Anhang {d} „{(app.documents.manifest('owner', d) or {}).get('title', d)}“ fehlt, bei den anderen ist er dabei"
+            for h, x in has.items() for d, n in often.items() if len(has) >= 4 and n >= 0.75 * len(has) and d not in x]
 
 
 def step(app, task, lease) -> str:
@@ -176,7 +193,7 @@ def files_of(app, p: dict) -> tuple[list[tuple[str, bytes, str]], list[str]]:
     from .flow import latest
     out: dict[str, tuple[str, bytes, str]] = {}
     for d in p["docs"]:
-        if (m := latest(app, "owner", d)) and m["document_id"] not in out:
+        if (m := latest(app, "owner", d)) and not m.get("hidden") and m["document_id"] not in out:
             name, data = app.documents.original("owner", m["document_id"])
             out[m["document_id"]] = (name, data, mime_of(name))
     for path in dict.fromkeys(p.get("sent") or []):
@@ -230,8 +247,16 @@ def _faulty(app, p: dict, hard: bool = True) -> dict[str, list[str]]:
     """Dateien dieses Auftrags, die so nicht rausgehen dürfen, egal womit sie gebaut wurden. hard=False: auch, was nur auffällt."""
     from ..documents.ops import unfit
     from .flow import latest
-    now = dict.fromkeys(m["document_id"] for d in p["docs"] if (m := latest(app, "owner", d)))
+    now = dict.fromkeys(m["document_id"] for d in p["docs"] if (m := latest(app, "owner", d)) and not m.get("hidden"))  # Gelöschtes ist kein Mangel mehr
     return {d: bad for d in now if (bad := unfit(app, "owner", d) if hard else app.quality.file("owner", d))}
+
+
+def _working_files(app, docs: list[str], report: str) -> list[str]:
+    """Rohtexte (md, txt), die nur auf dem Weg zu den fertigen Dateien entstanden sind: Sie bleiben in den Dokumenten, geschickt werden sie nicht. Was der Bericht nennt, ist gemeint."""
+    kinds = {d: (app.documents.manifest("owner", d) or {}) for d in docs}
+    raw = [d for d, m in kinds.items() if str(m.get("filename") or "").lower().endswith((".md", ".txt"))]
+    done = len(docs) > len(raw)
+    return [d for d in raw if done and not re.search(rf"\b{d}\b", report) and str(kinds[d].get("title") or d) not in report]
 
 
 def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> None:
@@ -243,6 +268,10 @@ def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> 
     elif bad := _faulty(app, p):
         files, seen = files_of(app, {**p, "docs": [d for d in seen if d not in bad]})
         text += "\n\nNicht mitgeschickt, weil so nicht zu gebrauchen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in bad.items())
+    if whole and (rough := _working_files(app, seen, text)):
+        files, seen = files_of(app, {**p, "docs": [d for d in seen if d not in rough]})
+    if whole and (missing := odd_drafts(app, p)):
+        text += "\n\nBitte prüfen:\n" + "\n".join(f"• {x}" for x in missing)
     if whole and (odd := {d: x for d, x in _faulty(app, p, hard=False).items() if d in seen}):
         text += "\n\nBitte prüfen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in odd.items())
     if not done:

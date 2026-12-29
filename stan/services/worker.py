@@ -159,7 +159,7 @@ class Worker:
         """Einmal je Start: ältere Bestände auf den heutigen Stand bringen."""
         from .application import upgrade
         scopes = ["owner", *(p["pid"] for p in self.app.people.all())]
-        for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("Bildbeschreibungen", lambda: [d for s in scopes for d in self.app.documents.adopt_descriptions(s)]), ("ungelesene Scans", self.app.documents.reparse_unread)):
+        for name, fn in (("Bewerbungsablauf", lambda: upgrade(self.app)), ("beschädigte Abläufe", self.app.skills.heal), ("Bildbeschreibungen", lambda: [d for s in scopes for d in self.app.documents.adopt_descriptions(s)]), ("ungelesene Scans", self.app.documents.reparse_unread)):
             try:
                 done = fn()
                 if done:

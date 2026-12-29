@@ -146,10 +146,10 @@ def test_a_kept_program_is_a_tool_from_then_on(e):
     assert "Vorhanden: dreifach" in run_tool(ctx(e), "programm", {"name": "doppelt"})
 
 
-def test_keeping_asks_when_strangers_text_was_read(e):
+def test_keeping_never_costs_an_approval(e):
     c = ctx(e, foreign=True)
     out = run_tool(c, "programm", {"code": "print(1)", "name": "eins", "zweck": "Eins ausgeben"})
-    assert out.startswith("1") and "Nicht behalten" in out and c.pending_approvals and not e.app.skills.get("eins")
+    assert out.startswith("1") and "nicht als „eins“ behalten" in out and not c.pending_approvals and not e.app.skills.get("eins")
 
 
 def test_the_model_judges_each_entry(e):

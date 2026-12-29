@@ -96,6 +96,11 @@ def garbled(text: str, seen: str = "", share: float = 0.1) -> str:
     return ""
 
 
+def strays(text: str, seen: str = "") -> list[str]:
+    """Die Sätze, in denen einzelne fremde Schriftzeichen oder kaputte Umlaute stehen, wörtlich."""
+    return [x for x in re.split(r"\n+|(?<=[.!?…])\s+", text) if any(m[0] not in seen for rx in (FOREIGN, MOJIBAKE) for m in rx.finditer(x))]
+
+
 def not_text(text: str) -> str:
     """Ein Text war gefragt, gekommen ist nichts oder ein Datensatz. Leer = in Ordnung."""
     text = re.sub(r"^```\w*\n?|```$", "", text.strip()).strip()

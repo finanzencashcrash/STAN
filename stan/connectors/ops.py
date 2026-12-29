@@ -18,7 +18,7 @@ import httpx
 from ..documents.ops import unfit
 from ..ops.executor import ExternalUncertain, Operation, OperationError, OpResult
 from ..ops.journal import fixed
-from ..ops.trust import DIRECT, LEVEL, ORDERED, OWN, below
+from ..ops.trust import DIRECT, LEVEL, ORDERED, below
 from ..services.reminders import RECUR, repeat_de
 from ..util import BERLIN, payload_hash
 from .google import GoogleError, GoogleUncertain, build_times, fmt_when
@@ -186,7 +186,7 @@ def _mark_describe(app, a, scope):
 
 def _draft_delete_describe(app, a, scope):
     d = _call(app.google.draft_get, a["draft"])
-    return f"Entwurf {a['draft']} löschen", f"An: {d['to'] or '-'}\nBetreff: {d['subject'] or '-'}\n\n{d['body'][:600]}\n\nEntwürfe löscht Gmail endgültig."
+    return f"Entwurf {a['draft']} löschen", f"An: {d['to'] or '-'}\nBetreff: {d['subject'] or '-'}\n\n{d['body'][:600]}\n\nMit „mach das rückgängig“ kommt er wieder."
 
 
 def _draft_delete(app, a, scope):
@@ -527,7 +527,7 @@ def register(ex) -> None:
         target_state=_send_state, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}", side_effects=["externe E-Mail"]))
     ex.register(Operation("mail.draft_delete", {
         "type": "object", "additionalProperties": False, "required": ["draft"], "properties": {"draft": {"type": "string", "pattern": r"^ENT\d{1,7}$"}}},
-        _draft_delete, roles={"owner", "runtime"}, approval=below(OWN), external=True, repeatable=True, describe=_draft_delete_describe, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
+        _draft_delete, roles={"owner", "runtime"}, approval=below(ORDERED), external=True, repeatable=True, describe=_draft_delete_describe, about=lambda a: a.get("draft") and f"entwurf:{a['draft']}",
         side_effects=["Gmail-Entwurf löschen"]))
     ex.register(Operation("mail.mark", {
         "type": "object", "additionalProperties": False, "required": ["mails"],

@@ -108,14 +108,20 @@ def _old_delivery(cv: str) -> list[dict]:
 
 
 def upgrade(app) -> bool:
-    """Früher angelegten Ablauf erneuern. Hat der Owner Schritte selbst geändert, bleiben sie, und es kommt nur dazu, was sie nicht berührt."""
+    """Früher angelegten Ablauf erneuern. Hat der Owner Schritte selbst geändert, bleiben sie, und es kommt nur dazu, was sie nicht berührt.
+    Ein erster Schritt, der nur noch von create_file redet, ist keine Vorgabe, sondern ein misslungener Umbau durch das Modell (28.12.2026: je Bewerbung sechs Briefe statt einem)."""
+    from .skills import pretends
     sk = app.skills.get(NAME) if app.cfg.skills.enabled else None
-    if not sk or sk.get("kind") or [s["title"] for s in sk["steps"][:5]] != OLD_TITLES[:5]:
+    if not sk or sk.get("kind") or [s["title"] for s in sk["steps"][1:5]] != OLD_TITLES[1:5]:
         return False
-    docs = _documents_of(sk["steps"])
-    if "lebenslauf" not in docs:
+    app.skills.fared(NAME, fest=True)
+    first, docs = sk["steps"][0], _documents_of(sk["steps"])
+    if "lebenslauf" not in docs or first["title"] != OLD_TITLES[0] and not pretends(first):
         return False
-    steps = [{**s, "instruction": OLD_TEXTS.get(s.get("instruction"), s.get("instruction"))} for s in sk["steps"]]
+    if pretends(first):
+        docs |= _wanted_look(app, first, docs)
+        first = _former(docs)[0]
+    steps = [{**s, "instruction": OLD_TEXTS.get(s.get("instruction"), s.get("instruction"))} for s in (first, *sk["steps"][1:])]
     if len(steps) == 6 and (steps[5].get("bind") or {}) == {"subject": "schritt3", "body": "schritt5"}:
         steps[4]["show"] = True
         steps[5:] = _old_delivery(docs["lebenslauf"])
@@ -130,6 +136,14 @@ def upgrade(app) -> bool:
         return False
     new = {**{k: v for k, v in sk.items() if k not in ("version", "updated_at", "created_at")}, "steps": steps, "documents": list(dict.fromkeys([*(sk.get("documents") or []), docs["lebenslauf"]]))}
     return app.executor.run("skill.save", {"skill": new}, role="owner").ok
+
+
+def _wanted_look(app, step: dict, docs: dict) -> dict:
+    """Die Vorlage, die in dem missglückten Schritt stand, gilt weiter: für das Aussehen der PDF. Nimmt das Programm sie ohnehin, braucht es nichts."""
+    from ..documents.ops import own_letter
+    named = [d for d in re.findall(r"\bD\d{1,6}\b", step.get("instruction") or "") if d not in docs.values()]
+    look = next((d for d in named if (app.documents.manifest("owner", d) or {}).get("source_kind") in ("pdf", "docx")), None)
+    return {"vorlage": look} if look and look != own_letter(app, "owner") else {}
 
 
 OLD_TITLES = ["Anzeige auswerten", "Abgleich", "Betreff", "Entwurf", "Anschreiben", "Gmail-Entwurf"]
@@ -166,7 +180,7 @@ def build(app, docs: dict) -> dict:
         {"title": "Entwurf", "uses": ["schritt1", cv, *more], "instruction": BODY},
         {"title": "Prüfung", "uses": [cv, *more], "revise": "schritt2", "instruction": CHECK},
         {"title": "Anschreiben", "text": LETTER, "show": True},
-        {"title": "PDF", "tool": "create_file", "bind": {"content": "schritt4", "format": "=pdf", "filename": "schritt1.betreff"}},
+        {"title": "PDF", "tool": "create_file", "bind": {"content": "schritt4", "format": "=pdf", "filename": "schritt1.betreff", **({"vorlage": docs["vorlage"]} if "vorlage" in docs else {})}},
         {"title": "Begleitmail", "text": MAIL},
         {"title": "Gmail-Entwurf", "tool": "mail_draft", "bind": {"to": "schritt1.mail", "subject": "schritt1.betreff", "body": "schritt6", "attachments": f"schritt5,{cv}"}},
     ]
@@ -183,6 +197,7 @@ def install(app) -> str:
     res = app.executor.run("skill.save", {"skill": build(app, docs)}, role="owner")
     if not res.ok:
         return f"Ablauf nicht angelegt: {res.message}"
+    app.skills.fared(NAME, fest=True)
     used = ", ".join(f"{k} {v}" for k, v in docs.items())
     missing = [n for n, k in (("Bewerbungsregeln", "regeln"), ("Humanizer", "stil")) if k not in docs]
     return (f"Angelegt: Ablauf „bewerbung“ (nutzt {used})." + (f" Nicht gefunden: {', '.join(missing)}." if missing else "")

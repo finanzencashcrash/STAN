@@ -152,7 +152,7 @@ def model(props, schema, messages, body):
     if "queries" in props:
         return {"queries": ["Schifffahrtsmuseum Kiel Öffnungszeiten"]}
     if "ergebnis" in props:
-        return {"ergebnis": TEXT, "vermerk": ""}
+        return {"fehlt": "", "ergebnis": TEXT, "vermerk": ""}
     if "report" in can:
         p = can["report"]["properties"]
         if "belege" in p:

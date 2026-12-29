@@ -26,7 +26,7 @@ class Push:
         if not self.enabled:
             return False
         topic = self.app.cfg.secrets["STAN_NTFY_TOPIC"]
-        headers = {"Title": title.encode("utf-8").decode("latin-1", "replace"), "Priority": str(priority)}
+        headers: dict[str, str | bytes] = {"Title": " ".join(title.split()).encode("utf-8"), "Priority": str(priority)}  # als Bytes: Einen Titel mit Umlaut oder „ lehnt httpx sonst ab, und der Hinweis kommt nie an
         if tags:
             headers["Tags"] = tags
         if click and not re.match(r"https?://(127\.|localhost)", click):  # am Handy führte das ins Leere

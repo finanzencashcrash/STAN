@@ -305,7 +305,7 @@ class Flow(Way):
     """Gespeicherter Ablauf mit Text als Ergebnis."""
     def act(self, props, schema, messages, body):
         text = self.t(*PROSE, messages=messages)
-        return {"ergebnis": text, "vermerk": ""} if "ergebnis" in props else text
+        return {**dict.fromkeys(props, ""), "ergebnis": text} if "ergebnis" in props else text
 
     def go(self):
         self.app.skills.save({"name": "umzug", "title": "Umzug zusammenfassen", "goal": "Zusammenfassung", "input": "Angaben", "trigger": ["umzug"], "documents": [],

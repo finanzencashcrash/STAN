@@ -177,7 +177,7 @@ def test_failed_step_reports_and_does_not_retry(app, docs):
     sent = wa(app)
     app.skills.save(bewerbung(docs))
     app.ledger.add("skill_run", {"name": "bewerbung", "input": ANZEIGE, "conv_id": None}, max_attempts=1)
-    app.llm.answers = ["Analyse", ""]  # Schritt 2 liefert nichts
+    app.llm.answers = ["Analyse", "", ""]  # Schritt 2 liefert nichts, auch auf Nachfrage nicht
     Worker(app).run_task(*app.ledger.acquire("t", kinds=["skill_run"]))
     assert "abgebrochen" in sent[-1][1] and "Schritt 2" in sent[-1][1] and "1 von 4" in sent[-1][1]
     assert app.ledger.acquire("t", kinds=["skill_run"]) is None   # kein zweiter Lauf, keine doppelten Entwürfe

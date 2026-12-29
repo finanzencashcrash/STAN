@@ -14,8 +14,18 @@ log = logging.getLogger("stan.whatsapp")
 CHUNK = 3500
 
 
+TABLE = re.compile(r"(?m)^[ \t]*\|.+\|[ \t]*\n[ \t]*\|(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*(?:\n[ \t]*\|.*\|[ \t]*)*$")
+
+
+def _rows(m: re.Match) -> str:
+    """Eine Markdown-Tabelle als Zeilen: Auf dem Handy wären es sonst nur Striche und Balken."""
+    head, _, *rows = [[c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))] for line in m.group(0).splitlines()]
+    return "\n".join(["*" + " · ".join(c.replace("*", "") for c in head if c) + "*", *("• " + " · ".join(c for c in r if c) for r in rows)])
+
+
 def to_whatsapp(text: str) -> str:
     """Markdown des Modells in WhatsApp-Schreibweise: fett ist hier *so*, Überschriften und benannte Links gibt es nicht."""
+    text = TABLE.sub(_rows, text)
     text = re.sub(r"(?m)^#{1,6}\s+(.+?)\s*#*$", lambda m: "*" + m.group(1).replace("*", "") + "*", text)
     text = re.sub(r"\*{2,3}(?=\S)([^*\n]+?)(?<=\S)\*{2,3}", r"*\1*", text)
     return re.sub(r"(?<!!)\[([^\]\n]+)\]\((https?://[^\s)]+)\)", lambda m: m.group(2) if m.group(1) == m.group(2) else f"{m.group(1)}: {m.group(2)}", text)

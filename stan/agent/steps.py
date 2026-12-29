@@ -9,13 +9,11 @@ import re
 import jsonschema
 
 from ..llm.client import open_choice
+from ..llm.room import CHARS_PER_TOKEN, RESULT_PREFIX, SHORTENED, fit_messages, size  # noqa: F401  (gehört zu jedem Schritt, wird von hier geholt)
 from ..schemas import fits
 from ..util import first
 from .tools import TOOLS
 
-CHARS_PER_TOKEN = 3.0  # vorsichtig (JSON, Zahlen, Umlaute); approx_tokens rechnet für Fließtext mit 3,5
-RESULT_PREFIX = "Ergebnis von "
-SHORTENED = "\n…[hier von dir selbst gekürzt, um Platz zu schaffen. Das Original ist länger; wird der Rest gebraucht, noch einmal lesen]"
 PLACEHOLDERS = ("keiner", "-", "D0", "M0", "ENT0", "K0", "T0", "N0", "L0", "A0", "R0", 0)  # stehen nur da, wenn es nichts gibt
 TOO_LONG = ("Dieser Schritt kam nicht an, er war zu lang. Noch einmal, kürzer. Lange Texte in Teilen schreiben: erst create_file mit dem Anfang, "
             "dann edit_document mit anhaengen.")
@@ -160,29 +158,6 @@ def went_well(ctx, result: str) -> bool:
         return False
     inner = d.get("ergebnis") if isinstance(d.get("ergebnis"), dict) else {}
     return d.get("status") == "erledigt" and not ctx.pending_approvals and not ctx.corrected and not any("hinweis" in k or "warn" in k for k in [*d, *inner])
-
-
-def fit_messages(messages: list[dict], budget_tokens: int) -> bool:
-    """Werkzeugergebnisse wachsen pro Schritt. Passt der Verlauf nicht mehr in den Slot, werden ältere
-    Ergebnisse gekürzt (das jüngste bleibt). False, wenn es auch danach nicht passt."""
-    if size(messages) <= budget_tokens:
-        return True
-    results = [m for m in messages if m["role"] == "user" and m["content"].startswith(RESULT_PREFIX)]
-    for m in results[:-1]:
-        if size(messages) <= budget_tokens:
-            break
-        if len(m["content"]) > 900:
-            m["content"] = m["content"][:800] + SHORTENED
-    if size(messages) > budget_tokens and results:  # das jüngste nur so weit kürzen, wie nötig
-        last = results[-1]
-        keep = int(len(last["content"]) - (size(messages) - budget_tokens) * CHARS_PER_TOKEN) - 60
-        if keep >= 800:
-            last["content"] = last["content"][:keep] + SHORTENED
-    return size(messages) <= budget_tokens
-
-def size(messages: list[dict]) -> float:
-    """Geschätzter Platzbedarf in Token, eher zu hoch."""
-    return sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN
 
 
 def said(decision: dict) -> dict:

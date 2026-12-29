@@ -23,7 +23,7 @@ from ..agent.broker import strip_log
 from ..agent.numbers import FORMAL_HINT, TOKEN, formal
 from ..agent.steps import CHARS_PER_TOKEN, READS, checked, fit_messages, proves, result_of, said, size, too_long, variant
 from ..agent.turn import LOOK_HINT, NUMBERS_HINT
-from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMUnavailable
+from ..llm.client import LLMBadOutput, LLMBusy, LLMError, LLMTooLong, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..retrieval.apply import related
 from ..util import BERLIN, addresses, canonical_json, clip, first_of, new_id, reason, sha256_bytes
@@ -42,6 +42,8 @@ NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "check_run": "der Lauf erl
 OWN_RUNS = {"skill_run", "research", "work_list"}  # starten im Gespräch einen eigenen Lauf; hier laufen sie mit, und der Auftrag arbeitet mit dem Ergebnis weiter
 CORE = ("read_more", "web_search", "web_open", "job_search", "mail_search", "mail_read", "mail_draft", "mail_drafts", "calendar_list", "search", "read_document", "list_documents",
         "create_file", "edit_document", "pc_shell", "pc_read", "pc_write", "calc", "programm", "nachdenken", "chat_search", "skill_run", "skill_show", "work_list")
+ALL_AT_ONCE = ("Sind noch mehrere Einträge dran, gib alle übrigen zusammen an work_list (ablauf „{0}“, eintraege: je Eintrag ein Link oder Text), nicht einzeln an skill_run. "
+               "Das prüft jedes Ergebnis, holt Misslungenes nach und ist viel schneller.")
 UNFINISHED = "Damit bin ich nicht fertig geworden"
 URL = re.compile(r"https?://[^\s\"'<>\\)\]}]+")
 
@@ -49,7 +51,7 @@ RULES = """- Arbeite mit den Werkzeugen. Nichts ankündigen, nicht fragen, ob du
 - Nichts erfinden: Jede Angabe stammt aus einem Werkzeugergebnis, den Notizen oder von {owner}. Links nur aus Ergebnissen, nie selbst zusammensetzen
   (Ausnahme: Suchseiten eines Portals).
 - Gibt es für einen Teil des Auftrags einen gespeicherten Ablauf (skill_run) oder eine Anleitung (skill_show), nimm sie, statt es frei nachzubauen:
-  Darin steht, wie {owner} es haben will. Bei mehreren Einträgen je Eintrag einmal.
+  Darin steht, wie {owner} es haben will. Für mehrere Einträge: work_list mit diesem ablauf und allen Einträgen auf einmal, nicht skill_run für jeden einzeln.
 - Dasselbe für mehrere Einträge (Dokumente prüfen oder überarbeiten, je Eintrag etwas schreiben): work_list. Das plant einmal, arbeitet alle ab, prüft jedes Ergebnis und ist viel schneller als einzeln.
 - Viele Einträge (Bewertungen, Listen) gleich nach dem Lesen ins Dokument schreiben (create_file, danach edit_document mit anhaengen oder ersetzen), nicht im Kopf sammeln.
 - Klappt ein Weg nicht, nimm einen anderen: andere Quelle, anderes Suchwort, Seite des Anbieters. Eine gesperrte Seite heißt nicht, dass es die Angabe nirgends gibt.
@@ -173,6 +175,7 @@ def _workflow(app, p: dict, ctx, args: dict, heartbeat, save) -> dict:
             drafts.append(r)
     p["docs"] += [m["document_id"] for m in made if m["document_id"] not in p["docs"]]
     p["approvals"] = list(dict.fromkeys([*p.get("approvals", []), *(a.approval_id for a in res["approvals"])]))
+    p["lief"] = {**p.get("lief", {}), args["name"]: p.get("lief", {}).get(args["name"], 0) + 1}
     p["private"] = True  # Abläufe lesen eigene Dokumente, deren Inhalt steht jetzt im Ergebnis
     ctx.foreign = ctx.foreign or "<seite " in p["unterlauf"]["run"].get("eingabe", "") or "<ergebnis " in text
     return {**({"fehler": f"abgebrochen bei {res['error']}"} if res["error"] else {"status": "erledigt"}), "dateien": made, "entwürfe": drafts,
@@ -233,7 +236,7 @@ class Round:
         self.app, self.p, self.remarks, self.last, self.heartbeat, self.save, self.kind, self.news, self.others = app, p, remarks, last, heartbeat, save, kind, news, others or (lambda: False)
         self.until = time.monotonic() + SHARE_S
         self.n_ctx, self.slot = app.cfg.llm.context_tokens, max(0, app.cfg.llm.slots - 1)
-        self.ctx = TurnContext(app, None, "owner", "runtime", min(RESULT_TOKENS, self.n_ctx // 6), touched_docs=[], message=p["goal"], kept=set(p["kept"]),
+        self.ctx = TurnContext(app, None, "owner", "runtime", min(RESULT_TOKENS, self.n_ctx // 6), touched_docs=[], message=p["goal"], said="\n".join([p.get("words") or p["goal"], *remarks, *re.findall(r"^Owner: (.*?)(?=^STAN: |\Z)", p["talk"], re.S | re.M)]), kept=set(p["kept"]),
                                foreign=p.get("foreign", True), own=p.get("own", False), pc_free=p.get("pc_free", False), asked=list(p.get("approvals", [])), ordered=True, guard=self._guard, think=self._think, separate=p.get("separate", False),
                                mine=[*p.get("mine", []), *p["docs"], *(m[0] for x in p.get("did") or [] if x["op"] == "mail_draft" and (m := re.match(r"ENT\d+", x.get("text") or "")))] if p.get("separate") else None)
         self.names = [t.name for t in tools_for(app, "owner") if t.name not in NOT_HERE and t.name not in kind.without and (kind.only is None or t.name in kind.only)]
@@ -382,6 +385,12 @@ class Round:
             else:
                 self._tell(too_long(exc))
             return None
+        except LLMTooLong:  # auch gekürzt passt es nicht mehr: Was da ist, steht im Verzeichnis der Ergebnisse, die nächste Runde fängt mit leerem Speicher an
+            if not self.fresh:
+                raise
+            log.info("Arbeitsspeicher voll, die Runde endet hier")
+            self.cuts = 3
+            return None
         except LLMError as exc:  # ein misslungener Schritt kostet nicht die ganze Runde
             self.invalid += 1
             log.info("Schritt misslungen: %s", exc)
@@ -427,11 +436,13 @@ class Round:
 
     def _last_look(self, d: dict) -> str:
         """Die Endkontrolle, einmal je Auftrag: das ganze Ergebnis gegen den Auftrag, solange alles noch im Zwischenspeicher steht. Kleine Aufträge, bei denen nichts entstanden ist, brauchen sie nicht."""
+        from .job import odd_drafts
         p, app = self.p, self.app
         if not self.kind.look or p.get("gegengeprüft") or not (len(p["log"]) >= 3 or p["docs"] or p.get("did")):
             return ""
         p["gegengeprüft"] = p["gerügt"] = True
         bad = [f"{x}: {y}" for x in p["docs"] for y in app.quality.file("owner", x)]
+        bad += odd_drafts(app, p)
         bad += app.quality.look(self.messages, ", ".join(["dein Bericht", *p["docs"]]), self.slot, priority="background", wait_s=900)
         if self.last:  # zum Beheben ist kein Platz mehr: Dann ist er so nicht fertig
             d["mängel"] = bad
@@ -446,7 +457,7 @@ class Round:
             self._tell(f"{t.name}({signature(t.schema(self.ctx))}): {t.description}")
             return
         key = sha256_bytes(canonical_json([name, args]).encode())[:16]
-        if why := self._allowed(name, args, key) or self._unfounded(name, args):
+        if why := self._allowed(name, args, key) or self._unfounded(name, args) or self._one_by_one(name, args):
             self._tell(why)
             return
         args, mended, odd = proofread(self.ctx, name, args, self._mend, self._seen())
@@ -466,6 +477,14 @@ class Round:
             return f"Nicht ausgeführt. {why}"
         return ""
 
+    def _one_by_one(self, name: str, args: dict) -> str:
+        """Derselbe Ablauf zum dritten Mal, obwohl beim ersten schon dastand, dass es für alle zusammen geht: einmal nachfragen, danach entscheidet das Modell.
+        Einzeln liest es nach jedem Eintrag den ganzen Auftrag neu."""
+        if name != "skill_run" or "work_list" not in self.names or self.p.get("lief", {}).get(args["name"], 0) != 2 or args["name"] in self.p.get("gefragt", []):
+            return ""
+        self.p["gefragt"] = [*self.p.get("gefragt", []), args["name"]]
+        return "Noch nicht ausgeführt. " + ALL_AT_ONCE.format(args["name"]) + " Ist es wirklich der letzte: denselben Aufruf noch einmal."
+
     def _must_share(self) -> bool:
         return time.monotonic() > self.until and self.others()
 
@@ -475,7 +494,10 @@ class Round:
         if name in OWN_RUNS and not _is_guide(self.app, name, args):
             p["unterlauf"] = {"name": name, "args": args, "key": key, "run": {}}
             self.save()
-            return own_run(self.app, p, ctx, name, args, self.heartbeat, self.save, self._must_share)
+            out = own_run(self.app, p, ctx, name, args, self.heartbeat, self.save, self._must_share)
+            if name == "skill_run" and "work_list" in self.names and p.get("lief", {}).get(args["name"]) == 1:
+                out += "\n[" + ALL_AT_ONCE.format(args["name"]) + "]"
+            return out
         if name not in READS:
             ctx.call = new_id("schritt")
             p["mitten"] = {"name": name, "args": args, "key": key, "call": ctx.call, "seen": ctx.seen}

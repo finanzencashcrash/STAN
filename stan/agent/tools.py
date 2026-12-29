@@ -39,6 +39,8 @@ class TurnContext:
     pending_approvals: list | None = None
     # Nachricht des Turns (für Werkzeuge, die lange Texte übernehmen) und fertige Antwort, die 1:1 rausgeht
     message: str = ""
+    # Im Auftrag: was der Owner dazu wörtlich geschrieben hat (message ist dort die Fassung des Modells)
+    said: str = ""
     final: tuple[str, list] | None = None
     # Was in diesem Turn tatsächlich passiert ist (für den gespeicherten Verlauf und die Zusammenfassung)
     actions: list | None = None
@@ -867,13 +869,15 @@ def t_web_open(ctx, a):
         # sonst könnte eine präparierte Mail oder Datei STAN dazu bringen, Gelesenes in einer Adresse nach draußen zu tragen
         return _fmt({"fehler": "Diese Adresse stand nirgends. Nachdem Privates gelesen wurde, sind nur Links aus Ergebnissen erlaubt: erst mit web_search suchen."})
     try:
-        p = ctx.app.web.page_text(a["url"], max_chars=200_000)
+        p = ctx.app.web.page_text(a["url"], max_chars=200_000, before=True)
     except (WebError, httpx.HTTPError) as exc:
         ctx.record("web_open", "fehler", text=f"{a['url']}: {exc}")
         guessed = ctx.seen and a["url"].rstrip("/") not in ctx.seen
         return _fmt({"url": a["url"], "fehler": str(exc), "hinweis": (
             "Diese Adresse stand in keinem Ergebnis, sie ist wohl geraten. Links nur aus Ergebnissen nehmen (Trefferliste mit links=true öffnen). " if guessed else "")
             + ("Gesperrt ist sie nicht. Dieselbe Sache kann woanders noch stehen: danach suchen." if isinstance(exc, WebGone) else BLOCKED)})
+    if when := p.pop("stand", None):
+        p["achtung"] = f"Die Seite ist heute nicht mehr zu lesen (weg oder gesperrt). Das ist ihr Text vom {when}, er kann überholt sein"
     if not p.pop("gekürzt", False):
         p["umfang"] = "ganze Seite"
     links = p.pop("links", [])
@@ -1141,8 +1145,28 @@ def t_skill_write(ctx, a):
 
 
 def t_skill_edit(ctx, a):
-    a = {("goal" if k == "purpose" else k): v for k, v in a.items() if v not in (None, "", [])}
+    if why := _not_meant(ctx, a):
+        return _fmt({"fehler": why})
+    a = {("goal" if k == "purpose" else k): v for k, v in a.items() if v not in (None, "", []) and k != "gewollt"}
     return _exec(ctx, "skill.edit", a)
+
+
+def _not_meant(ctx, a: dict) -> str:
+    """Ein erprobter Ablauf ist fest. Wer mit ihm arbeiten lässt oder an Ergebnissen etwas auszusetzen hat, will ihn nicht umgebaut haben. Geändert wird er nur, wenn der Owner genau das gesagt hat; Beleg sind
+    seine eigenen Worte. Leer = er hat es gesagt, sonst der Grund."""
+    if not ctx.app.skills.settled(name := str(a.get("name") or "")):
+        return ""
+    quote, said = (set(re.findall(r"\w{3,}", x.lower())) for x in (str(a.get("gewollt") or ""), _owner_said(ctx)))
+    if len(quote) >= 3 and len(quote & said) >= 0.8 * len(quote):
+        return ""
+    return (f"Der Ablauf „{name}“ ist erprobt und bleibt, wie er ist. Mit ihm arbeiten: skill_run oder work_list mit ablauf. Eine Vorgabe für diese eine Arbeit gehört dort in die Eingabe, eine für immer in remember. "
+            f"Hat {ctx.app.cfg.owner_name} ausdrücklich verlangt, dass der Ablauf selbst dauerhaft anders wird: noch einmal, mit diesen Worten wörtlich in gewollt.")
+
+
+def _owner_said(ctx) -> str:
+    """Was der Owner zuletzt selbst geschrieben hat, im Gespräch oder beim Erteilen des Auftrags."""
+    past = [h["content"] for h in ctx.app.sessions.history(ctx.conv.conv_id, limit=16) if h["role"] == "user"] if ctx.conv else []
+    return "\n".join([*past, ctx.said or ctx.message or ""])
 
 
 def t_skill_delete(ctx, a):
@@ -1180,11 +1204,11 @@ def _invented_in_skill(ctx, a: dict) -> str:
 
 
 def t_skill_save(ctx, a):
-    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.save", {"skill": a})
+    return _fmt({"fehler": why}) if (why := _not_meant(ctx, a) or _invented_in_skill(ctx, a)) else _exec(ctx, "skill.save", {"skill": {k: v for k, v in a.items() if k != "gewollt"}})
 
 
 def t_skill_edit_step(ctx, a):
-    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.edit_step", a)
+    return _fmt({"fehler": why}) if (why := _not_meant(ctx, a) or _invented_in_skill(ctx, a)) else _exec(ctx, "skill.edit_step", {k: v for k, v in a.items() if k != "gewollt"})
 
 
 def t_skill_run(ctx, a):
@@ -1275,7 +1299,11 @@ def _skill_def_schema(c) -> dict:
     from ..services.skills import skill_schema
     sch = skill_schema(max(MAX_STEPS, c.app.cfg.skills.max_steps))
     sch["properties"]["documents"]["items"] = {"enum": _doc_ids(c)}
+    sch["properties"]["gewollt"] = MEANT
     return sch
+
+
+MEANT = {"type": "string", "maxLength": 300}  # die Worte, mit denen der Owner eine dauerhafte Änderung an einem erprobten Ablauf verlangt hat
 
 
 TOOLS: dict[str, Tool] = {t.name: t for t in [
@@ -1561,14 +1589,14 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "purpose": {"type": "string", "minLength": 5, "maxLength": 1200},
              "text": {"type": "string", "minLength": 20, "maxLength": 9000}}}, t_skill_write, owner_only=True, arg_tokens=2600),
     Tool("skill_edit", "Skill ändern: Textstellen (ersetzen, anhaengen), Name, Titel, Zweck, Eingabe, Dokumente. version=N holt eine frühere Fassung zurück, "
-         "auch von gelöschten. Einzelne Schritte eines Ablaufs: skill_edit_step.",
+         "auch gelöschte. Einzelne Schritte: skill_edit_step.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,39}$"}, "neuer_name": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{1,39}$"},
              "title": {"type": "string", "minLength": 3, "maxLength": 120}, "purpose": {"type": "string", "minLength": 5, "maxLength": 1200}, "input": {"type": "string", "minLength": 3, "maxLength": 300},
              "documents": {"type": "array", "maxItems": 8, "items": {"enum": _doc_ids(c)}},
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 4000}, "neu": {"type": "string", "maxLength": 9000}}}},
-             "anhaengen": {"type": "string", "maxLength": 9000}, "version": {"type": "integer", "minimum": 1}}}, t_skill_edit, owner_only=True, arg_tokens=2600),
+             "anhaengen": {"type": "string", "maxLength": 9000}, "version": {"type": "integer", "minimum": 1}, "gewollt": MEANT}}, t_skill_edit, owner_only=True, arg_tokens=2600),
     Tool("skill_delete", "Skill löschen (alte Fassung bleibt im Archiv).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": _have(_skill_names(c))}}, t_skill_delete, owner_only=True),
@@ -1587,7 +1615,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "tool": _have(SKILL_TOOLS + [""]),
              "uses": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": REF_RE}},
              "show": {"type": "boolean"}, "bind": {"type": "object", "additionalProperties": {"type": "string", "pattern": BIND_RE}},
-             "fields": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 300}}, "revise": {"type": "string", "maxLength": 9}, "text": {"type": "string", "maxLength": 6000}}},
+             "fields": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 300}}, "revise": {"type": "string", "maxLength": 9}, "text": {"type": "string", "maxLength": 6000}, "gewollt": MEANT}},
          t_skill_edit_step, owner_only=True, arg_tokens=1200),
     Tool("skill_run", "Ablauf im Hintergrund ausführen, wenn der Owner genau dessen Ergebnis will (nicht bei Fragen dazu). input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
          "documents = mitgeschickte Dateien.",
@@ -1676,6 +1704,8 @@ def _saved_program(app, name: str) -> str | None:
 def _keep_program(ctx, a: dict) -> str:
     """Als eigenes Werkzeug behalten. Ergebnis ist die Zeile dazu für das Modell."""
     name = a["name"]
+    if trusted(ctx) < trust.OWN:  # im Hintergrund oder nach dem Lesen fremder Inhalte: Das Programm ist gelaufen, dafür extra eine Freigabe zu verlangen, lohnt nie
+        return f"\n[Gelaufen, aber nicht als „{name}“ behalten: Das geht nur, wenn der Owner selbst danach fragt]"
     r = json.loads(_exec(ctx, "skill.save_program", {"program": {"name": name, "title": name, "goal": a["zweck"], "input": a.get("angaben") or "keine", "text": a["code"]}}))
     return f"\n[Als „{name}“ behalten]" if r.get("status") == "erledigt" else f"\n[Nicht behalten: {r.get('fehler') or r.get('zusammenfassung')}]"
 
