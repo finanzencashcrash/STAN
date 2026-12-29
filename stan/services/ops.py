@@ -6,7 +6,7 @@ import json
 from datetime import date
 
 from ..ops.executor import Operation, OperationError, OpResult
-from ..ops.trust import DIRECT, ORDERED, below
+from ..ops.trust import DIRECT, ORDERED, below, reviewed
 from .applications import STATES
 from .contracts import CATEGORIES
 
@@ -187,6 +187,10 @@ def _reminder_cancel(app, a, scope):
 
 def register_reminders(ex) -> None:
     from .reminders import RECUR
+
+    def recurring(app, a, scope) -> bool:
+        return a.get("recur") not in (None, "once") or any(r["id"] == a["id"].upper() and r.get("recur") for r in app.reminders.list(scope, 500))
+
     ex.register(Operation("reminder.create", {
         "type": "object", "additionalProperties": False, "required": ["text"],
         "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 500},
@@ -194,15 +198,15 @@ def register_reminders(ex) -> None:
                        "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
                        "recur": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
-        _reminder_create, roles={"owner", "runtime", "shared"}, side_effects=["Erinnerung planen"],
+        _reminder_create, roles={"owner", "runtime", "shared"}, approval=reviewed(lambda app, a, scope: a.get("recur")), side_effects=["Erinnerung planen"],
         applied=lambda app, a, s, since: app.reminders.since(s, a["text"], since)))
     ex.register(Operation("reminder.change", {
         "type": "object", "additionalProperties": False, "required": ["id"], "minProperties": 2,
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", *RECUR]}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
-        _reminder_change, roles={"owner", "runtime", "shared"}, side_effects=["Erinnerung ändern"]))
+        _reminder_change, roles={"owner", "runtime", "shared"}, approval=reviewed(recurring), side_effects=["Erinnerung ändern"]))
     ex.register(Operation("reminder.cancel", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}}},
-        _reminder_cancel, roles={"owner", "runtime", "shared"}, side_effects=["Erinnerung löschen"]))
+        _reminder_cancel, roles={"owner", "runtime", "shared"}, approval=reviewed(recurring), side_effects=["Erinnerung löschen"]))

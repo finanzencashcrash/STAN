@@ -91,6 +91,7 @@ def run(folder: Path) -> None:
     say("Als Word bitte", {"action": "create_file", "args": {"filename": "Brief", "format": "docx", "content": LETTER}})
     done(2, "Word-Datei erstellen")
     say("Bring mir Projektmanagement bei", {"action": "lernkurs", "args": {"was": "anlegen", "titel": "Projektmanagement"}})
+    app.agent.handle(e.conv(), "ja")  # Neues, das von selbst läuft, gibt der Owner erst frei
     done(3, "Lernkurs anlegen")
     asked = say("Schreib an 0170 1234567: Bin gleich da", {"action": "send_message", "args": {"to": "491701234567", "text": "Bin gleich da"}})
     assert app.approvals.pending() and "Freigabe" in asked, "vor dem Senden kam keine Frage"

@@ -21,6 +21,7 @@ import time
 from datetime import date, datetime, timedelta
 
 
+from ..ops.trust import reviewed
 from ..llm.client import LLMBusy, LLMUnavailable
 from ..ops.ledger import LeaseLost
 from ..ops.work import step as in_one
@@ -552,8 +553,8 @@ def register(ex) -> None:
     ex.register(Operation("check.create", {
         "type": "object", "additionalProperties": False, "required": ["title", "instruction", "kind"],
         "properties": {**PROPS, "conv_id": {"type": "string"}}},
-        _create, roles={"owner", "runtime"}, side_effects=["Prüfaufgabe anlegen"]))
+        _create, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Prüfaufgabe anlegen"]))
     ex.register(Operation("check.update", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {**PROPS, "id": {"type": "integer"}, "action": {"enum": ["change", "pause", "resume", "delete"]}}},
-        _update, roles={"owner", "runtime"}, side_effects=["Prüfaufgabe ändern"]))
+        _update, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Prüfaufgabe ändern"]))

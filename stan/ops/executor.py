@@ -156,7 +156,7 @@ class Executor:
         self.ops[op.name] = op
 
     def needs_approval(self, op: Operation, args: dict, scope: str, role: str) -> bool:
-        if role == "owner" and op.approval != "always":
+        if role == "owner" and op.approval != "always" and not getattr(op.approval, "reviewed", False):
             return False
         if op.approval == "never":
             return False

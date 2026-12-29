@@ -539,7 +539,7 @@ sagt er, welche.
 stecken, bevor sie etwas bewirkt hat, läuft sofort die letzte, die nachweislich durchlief, und du liest es im Ergebnis. Ist die Datei eines Ablaufs beschädigt, gilt die letzte lesbare Fassung.
 
 **Ein erprobter Ablauf bleibt, wie er ist.** Lief er einmal ganz durch, ändert STAN ihn nicht mehr von sich aus. Ein Arbeitsauftrag („mach die 21 komplett neu“) oder eine Beschwerde über ein Ergebnis ist kein Umbau.
-Geändert wird er nur, wenn du genau das sagst („der Ablauf soll ab jetzt immer …“), belegt mit deinen eigenen Worten. Ein Textschritt, der nur davon redet, eine Datei anzulegen, wird gar nicht erst gespeichert.
+Geändert wird er nur, wenn du genau das sagst („der Ablauf soll ab jetzt immer …“), belegt mit deinen eigenen Worten. Und auch dann fragt er erst: Ohne dein „ja“ bleibt der Ablauf, wie er war. Ein Textschritt, der nur davon redet, eine Datei anzulegen, wird gar nicht erst gespeichert.
 Steckt so einer noch in einem alten Ablauf, holt STAN beim Update den heilen Schritt aus der letzten guten Fassung zurück. Die beschädigte bleibt im Verlauf liegen.
 
 So geht es im Chat:
@@ -680,11 +680,11 @@ gespeichert ist es in `~/.config/stan/erweiterungen.json`, im selben Format wie 
 
 ## Freigaben und Sicherheit
 
-- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme und alles von ganzen Absendern auf einmal wegräumen (das können hunderte Mails sein). Aus dem Hintergrund verschickt STAN nie etwas von allein.
+- **Immer eine Freigabe** brauchen Mails und Nachrichten an andere, ausgefüllte Formulare im Netz, neue fremde Programme, **jedes Anlegen und jede Änderung von Abläufen und wiederkehrenden Aufgaben** (Skill, Prüfaufgabe, wiederkehrende Erinnerung, Lernkurs; auch Löschen und Pausieren; du prüfst, bevor es gilt) und alles von ganzen Absendern auf einmal wegräumen (das können hunderte Mails sein). Aus dem Hintergrund verschickt STAN nie etwas von allein.
 - **Ohne Freigabe** geht alles andere, was du beauftragst, auch nachdem STAN dafür eine Mail oder Webseite gelesen hat: Termine, Entwürfe (auch löschen), Dokumente, Tabellen,
   Projekte, Kontakte, Mails markieren oder in den Papierkorb legen. Das gilt auch in Aufträgen, Prüfungen und Abläufen. Alles davon lässt sich [zurückdrehen](#zurückdrehen-rueckgaengig).
 - **Einmal nachfragen** muss er nach fremdem Text (Mail, Webseite, Dokument von anderen) nur bei dem, was dauerhaft wirkt oder viel darf: sich etwas merken oder
-  vergessen, Anleitungen speichern oder löschen, Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
+  vergessen, Lernkarten löschen, ändernde Befehle auf dem PC, Websuche mit persönlichen Angaben.
   Nur so kann eine Anweisung, die jemand in eine Mail schreibt, nicht zu deiner werden. Eigene Dokumente zählen nicht als fremd.
   Termine immer bestätigen: `google: {confirm_events: true}`.
 - **Ein Auftrag, eine Frage:** Braucht ein Auftrag vollen Zugriff auf den PC, fragt STAN einmal. Dein „ja“ gilt dann für alle weiteren Schritte dieses Auftrags auf dem PC, das steht so in der

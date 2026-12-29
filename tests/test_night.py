@@ -171,11 +171,12 @@ def test_a_step_that_only_talks_about_a_tool_is_refused(e):
         e.app.skills.save(ghost)
 
 
+@pytest.mark.fragt
 def test_an_order_for_work_never_rebuilds_a_proven_workflow(e):
     e.app.skills.save(letter())
     change = {"name": "brief", "step": 2, "instruction": "Den Brief in drei Sätzen schreiben."}
     order = "mach die 21 Bewerbungen komplett neu, einmal durch deinen Workflow, und achte auf die Vorlage"
-    assert '"erledigt"' in run_tool(chat(e, order), "skill_edit_step", change)  # noch nie durchgelaufen: Daran darf er noch bauen
+    assert "freigabe_nötig" in run_tool(chat(e, order), "skill_edit_step", change)  # auch an einem unerprobten nur mit Ja
     e.app.skills.fared("brief", gut=e.app.skills.get("brief")["version"])
     v = e.app.skills.get("brief")["version"]
     again = {**change, "instruction": "Den Brief in zwei Sätzen schreiben."}
@@ -185,7 +186,12 @@ def test_an_order_for_work_never_rebuilds_a_proven_workflow(e):
     assert "erprobt" in run_tool(chat(e, order), "skill_edit", {"name": "brief", "ersetzen": [{"alt": "sammeln", "neu": "erfinden"}]})
     assert "erprobt" in run_tool(chat(e, order), "skill_save", letter())
     wish = "Der Ablauf soll ab jetzt immer nur zwei Sätze schreiben"
-    assert '"erledigt"' in run_tool(chat(e, wish), "skill_edit_step", {**again, "gewollt": "soll ab jetzt immer nur zwei Sätze schreiben"})
+    out = run_tool(chat(e, wish), "skill_edit_step", {**again, "gewollt": "soll ab jetzt immer nur zwei Sätze schreiben"})
+    assert "freigabe_nötig" in out and e.app.skills.get("brief")["version"] == v  # auch dann erst nach dem Ja
+    ask = e.app.approvals.pending()[-1]
+    assert "brief" in ask.summary and "zwei Sätzen" in ask.preview
+    e.app.approvals.decide(ask.approval_id, approve=True, actor_id="owner", channel="cli_local")
+    assert e.app.executor.run("skill.edit_step", {"name": "brief", "step": 2, "instruction": again["instruction"]}, scope=ask.scope, role="owner", approval_id=ask.approval_id).ok
     assert e.app.skills.get("brief")["version"] == v + 1
 
 
@@ -302,3 +308,13 @@ def test_a_push_with_umlauts_and_quotes_arrives(e, monkeypatch):
     monkeypatch.setattr(e.app, "http", lambda **kw: httpx.Client(transport=httpx.MockTransport(lambda r: got.append(r) or httpx.Response(200))))
     assert e.app.push.send("STAN: „Übersicht“\nfertig – prüfen", "Text")
     assert dict(got[0].headers.raw)[b"Title"].decode() == "STAN: „Übersicht“ fertig – prüfen"
+
+
+@pytest.mark.fragt
+def test_nothing_that_runs_by_itself_is_created_or_changed_without_a_yes(e):
+    for tool, args in (("skill_save", letter()), ("set_reminder", {"text": "Müll", "time": "18:00", "date": "2099-01-01", "recur": "weekly"}),
+                       ("check_create", {"title": "Stellen", "instruction": "Neue Stellen suchen und melden.", "kind": "daily", "time": "09:00"})):
+        out = run_tool(chat(e, "leg das bitte an"), tool, args)
+        assert "freigabe_nötig" in out, (tool, out)
+    assert not e.app.skills.get("brief") and not e.app.reminders.list("owner", 10)
+    assert "freigabe_nötig" not in run_tool(chat(e, "erinner mich morgen"), "set_reminder", {"text": "Einmal", "time": "18:00", "date": "2099-01-01"})

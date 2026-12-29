@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from ..ops.executor import Operation, OperationError, OpResult
-from ..ops.trust import OWN, below
+from ..ops.trust import OWN, below, reviewed
 
 CARD = {"type": "string", "pattern": r"^C\d{1,8}$"}
 
@@ -192,10 +192,10 @@ def register(ex) -> None:
     ex.register(Operation("learning.course", {
         "type": "object", "additionalProperties": False, "required": ["was"],
         "properties": {"was": {"enum": ["anlegen", "aendern", "nur", "alle", "takt", "war_richtig"]}, "kurs": KU, **COURSE_ARGS}},
-        _course_change, roles={"owner", "runtime"}, side_effects=["Lernkurs"]))
+        _course_change, roles={"owner", "runtime"}, approval=reviewed(lambda app, a, scope: a["was"] != "war_richtig"), side_effects=["Lernkurs"]))
     ex.register(Operation("learning.course_remove", {
         "type": "object", "additionalProperties": False, "required": ["kurs"], "properties": {"kurs": KU}},
-        _course_remove, roles={"owner", "runtime"}, approval=below(OWN), describe=_course_gone, side_effects=["Lernkurs löschen"]))
+        _course_remove, roles={"owner", "runtime"}, approval=reviewed(), describe=_course_gone, side_effects=["Lernkurs löschen"]))
     allr = {"owner", "runtime", "shared", "system"}
     ex.register(Operation("learning.make_cards", {
         "type": "object", "additionalProperties": False, "required": ["document_id"],

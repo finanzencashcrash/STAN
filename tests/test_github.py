@@ -51,6 +51,7 @@ def test_search_report_choose_learn_use(e):
     assert "Design beautiful PDF" in e.app.llm.calls[-1][1][0]["content"] and [f[0] for f in r.files] == ["Angebot.pdf"], r.text
 
 
+@pytest.mark.fragt
 def test_unseen_or_changed_guides_still_ask(e):
     def learn_it():
         e.app.llm.steps = [{"action": "skill_learn", "args": {"repo": "anthropics/skills", "path": "pdf-design"}}, {"action": "answer", "text": "ok", "stand": "ausgefuehrt"}]

@@ -164,7 +164,7 @@ def _pc_question(ctx, new):
 
 
 def _exec(ctx, op: str, args: dict) -> str:
-    with trust.level(trusted(ctx), ctx.pc_free):
+    with trust.level(trusted(ctx), ctx.pc_free), trust.by_model():
         ex = ctx.app.executor
         kw = {"scope": ctx.scope, "role": ctx.role}
         r = ex.once(op, args, task_id=ctx.call, nth=ctx.ran.get((ctx.call, op), 0), **kw) if ctx.call else \

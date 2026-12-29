@@ -168,3 +168,20 @@ def read_here(monkeypatch):
     """Dateien im Testprozess lesen statt im Helfer: Was der Test ersetzt, gilt nur hier."""
     from stan.documents import apart
     monkeypatch.setattr(apart, "HERE", True)
+
+
+@pytest.fixture(autouse=True)
+def _says_yes(request, monkeypatch):
+    """Anlegen und Ändern von Abläufen und wiederkehrenden Aufgaben fragt immer. Tests, denen es um anderes geht, antworten sofort „ja“; wer die Frage selbst prüft, nimmt @pytest.mark.fragt."""
+    if request.node.get_closest_marker("fragt"):
+        return
+    from stan.ops import executor, trust
+    real = executor.Executor._run
+
+    def run(self, name, args, **kw):
+        r = real(self, name, args, **kw)
+        if r.status == "approval_required" and getattr(self.ops[name].approval, "reviewed", False) and trust.LEVEL.get() >= trust.OWN:
+            self.app.approvals.decide(r.approval.approval_id, approve=True, actor_id="owner", channel="cli_local")
+            r = real(self, name, args, **{**kw, "role": "owner", "approval_id": r.approval.approval_id})
+        return r
+    monkeypatch.setattr(executor.Executor, "_run", run)

@@ -24,7 +24,7 @@ import jsonschema
 
 from ..schemas import fits
 from ..ops import undo
-from ..ops.trust import DIRECT, OWN, below
+from ..ops.trust import DIRECT, OWN, below, reviewed
 from ..util import atomic_write_text, cell, changing, damaged, iso, read_json, shaped
 
 log = logging.getLogger("stan.skills")
@@ -471,7 +471,7 @@ def register(ex) -> None:
     _save_program = told(lambda skills, a: skills.save_program(a["program"]))
 
     ex.register(Operation("skill.save_program", {"type": "object", "additionalProperties": False, "required": ["program"], "properties": {"program": {"type": "object"}}},
-                          _save_program, roles={"owner", "runtime"}, approval=below(OWN), about=lambda a: f"skill:{a['program'].get('name')}",
+                          _save_program, roles={"owner", "runtime"}, approval=reviewed(), about=lambda a: f"skill:{a['program'].get('name')}",
                           describe=lambda app, a, scope: (f"Programm „{a['program']['name']}“ behalten", f"Zweck: {a['program']['goal']}\n\n{a['program']['text'][:1500]}"),
                           side_effects=["Skill-Datei (versioniert)"]))
 
@@ -505,14 +505,19 @@ def register(ex) -> None:
 
     ex.register(Operation("skill.save_guide", {"type": "object", "additionalProperties": False, "required": ["guide"],
                                                "properties": {"guide": {"type": "object"}}},
-                          _save_guide, roles={"owner", "runtime"}, approval=_guide_approval, describe=_guide_describe, about=lambda a: f"skill:{a['guide'].get('name')}",
+                          _save_guide, roles={"owner", "runtime"}, approval=reviewed(), describe=_guide_describe, about=lambda a: f"skill:{a['guide'].get('name')}",
                           side_effects=["Skill-Datei (versioniert)"]))
     ex.register(Operation("skill.delete", {"type": "object", "additionalProperties": False, "required": ["name"],
                                            "properties": {"name": {"type": "string", "pattern": NAME_RE}}},
-                          _delete, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["Skill-Datei ins Archiv"]))
+                          _delete, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Skill-Datei ins Archiv"]))
+    def asked(app, a, scope):
+        new = a.get("skill") or a
+        where = f", Schritt {a['step']}" if a.get("step") else ""
+        return f"Ablauf „{new.get('name')}“{where} speichern", json.dumps({k: v for k, v in new.items() if k != "name"}, ensure_ascii=False, indent=1)[:1500]
+
     ex.register(Operation("skill.save", {"type": "object", "additionalProperties": False, "required": ["skill"],
                                          "properties": {"skill": {"type": "object"}}},
-                          _save, roles={"owner", "runtime"}, about=lambda a: f"skill:{a['skill'].get('name')}", side_effects=["Skill-Datei (versioniert)"]))
+                          _save, roles={"owner", "runtime"}, approval=reviewed(), describe=asked, about=lambda a: f"skill:{a['skill'].get('name')}", side_effects=["Skill-Datei (versioniert)"]))
     ss = step_schema()["properties"]
     part = {"type": "string", "maxLength": 20000}
     ex.register(Operation("skill.edit", {
@@ -522,7 +527,7 @@ def register(ex) -> None:
                        "documents": skill_schema()["properties"]["documents"], "trigger": skill_schema()["properties"]["trigger"], "anhaengen": part, "version": {"type": "integer", "minimum": 1},
                        "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                            "alt": {**part, "minLength": 2}, "neu": part}}}}},
-        _change, roles={"owner", "runtime"}, approval=below(OWN), side_effects=["Skill-Datei (versioniert)"]))
+        _change, roles={"owner", "runtime"}, approval=reviewed(), describe=asked, side_effects=["Skill-Datei (versioniert)"]))
     ex.register(Operation("skill.edit_step", {
         "type": "object", "additionalProperties": False, "required": ["name", "step"],
         "properties": {"name": {"type": "string", "pattern": NAME_RE}, "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS},
@@ -530,4 +535,4 @@ def register(ex) -> None:
                        "title": {"type": "string", "maxLength": 80}, "instruction": {"type": "string", "maxLength": 2500},
                        "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"],
                        "fields": {k: v for k, v in ss["fields"].items() if k != "minProperties"}, "revise": {"type": "string", "pattern": r"^(schritt[1-9]\d?)?$"}, "text": {"type": "string", "maxLength": 6000}}},
-        _edit, roles={"owner", "runtime"}, side_effects=["Skill-Datei (versioniert)"]))
+        _edit, roles={"owner", "runtime"}, approval=reviewed(), describe=asked, side_effects=["Skill-Datei (versioniert)"]))

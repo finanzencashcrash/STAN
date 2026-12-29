@@ -41,3 +41,4 @@ stan = ["schemas/*.json", "templates/**/*", "web/static/*", "web/static/icons/*"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["fragt: die Rückfrage vor dem Anlegen und Ändern bleibt an"]

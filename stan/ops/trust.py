@@ -17,6 +17,8 @@ from contextvars import ContextVar
 
 NONE, ORDERED, OWN, DIRECT = range(4)
 LEVEL: ContextVar[int] = ContextVar("stan_trust", default=NONE)
+# Kommt der Aufruf vom Modell (über ein Werkzeug)? Befehle mit „/“ und STANs eigene Handgriffe laufen ohne
+MODEL: ContextVar[bool] = ContextVar("stan_by_model", default=False)
 # Der Owner hat den vollen Zugriff auf den PC für diesen einen Auftrag freigegeben. Senden und Nachrichten an andere fragen trotzdem
 PC_FREE: ContextVar[bool] = ContextVar("stan_pc_free", default=False)
 
@@ -29,6 +31,23 @@ def level(n: int, pc: bool = False):
     finally:
         LEVEL.reset(token)
         PC_FREE.reset(free)
+
+
+@contextmanager
+def by_model():
+    token = MODEL.set(True)
+    try:
+        yield
+    finally:
+        MODEL.reset(token)
+
+
+def reviewed(applies=None):
+    """Freigabe-Regel für alles, was von selbst läuft (Abläufe, wiederkehrende Aufgaben): Angelegt und geändert wird erst nach dem Ja des Owners, egal wie direkt der Auftrag war."""
+    def rule(app, args, scope, role) -> bool:
+        return MODEL.get() and (applies is None or bool(applies(app, args, scope)))
+    rule.reviewed = True
+    return rule
 
 
 def below(n: int):
