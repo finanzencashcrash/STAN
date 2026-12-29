@@ -266,3 +266,152 @@ def test_an_approval_is_written_for_a_person(e):
     texts = [approval_text(a) for a in k.pending_approvals]
     assert len(texts) >= 2 and "werktags um 09:00" in texts[0] and "Such etwas im Netz" in texts[0] and "Wiederkehrende Aufgabe „Suche“ ändern" in texts[0]
     assert not any(x in t for t in texts for x in ("{", '"', "check.update", "learning.course", "every_minutes"))
+
+
+# ---------------- Das Gedächtnis eines Laufs ----------------
+def a_job(e, goal="Seiten lesen und vergleichen", **p):
+    st = {**job.new_state(goal, foreign=True), **p}
+
+    def go(*steps, last=False):
+        """Eine Runde mit diesen Schritten; zurück kommt, was das Modell je Schritt zu lesen bekam."""
+        got = []
+        e.app.llm.steps = [(lambda s: lambda m: got.append([dict(x) for x in m]) or (s(m) if callable(s) else s))(s) for s in steps]
+        st["round"] += 1
+        r = Round(e.app, st, [], last, lambda: None, lambda: None, job.Kind())
+        out = r.work()
+        st.update(json.loads(json.dumps(st)))  # wie nach einem Neustart
+        return out, got
+    return st, go
+
+
+def page(e, n, size=60):
+    url = f"https://seite.example/artikel-{1000000 + n}"
+    e.net.pages[url] = f"<html><title>Artikel {n}</title><body><p>{f'Inhalt Nummer {n} mit eigenen Sätzen über Thema {n}. ' * size}</p></body></html>"
+    return {"action": "web_open", "args": {"url": url}}
+
+
+def test_a_job_remembers_across_rounds_and_restarts(e):
+    st, go = a_job(e)
+    fill = [{"action": "calc", "args": {"function": "expression", "args": {"expression": f"{i} + 1"}}} for i in range(20)]
+    _, first = go(page(e, 1), *fill[:15])
+    _, then = go(page(e, 1), page(e, 2), *fill[15:], {"action": "fertig", "text": "Beide gelesen.", "offen": []}, {"action": "fertig", "text": "Beide gelesen.", "offen": []})
+    assert "Inhalt Nummer 1" in "".join(m["content"] for m in then[0]), "was in Runde 1 gelesen wurde, steht in Runde 2 noch da"
+    assert then[0][:len(first[-1])] == first[-1], "der Anfang ist wörtlich derselbe: Nichts wird neu eingelesen"
+    assert "schon aufgerufen" in then[1][-1]["content"]
+    assert not st["notes"], "aufgeschrieben wird nur, wenn der Platz voll ist"
+
+
+def test_when_full_old_things_go_and_the_last_steps_stay_word_for_word(e):
+    e.app.cfg.llm.context_tokens = 20000
+    st, go = a_job(e)
+    seen, n, k = [], 0, 0
+
+    def reader(m):
+        nonlocal n
+        if m[-1]["content"].startswith("[Platz"):
+            return {"action": "weiter", "ergebnisse": f"Bis Artikel {n} gelesen", "offen": "Rest lesen"}
+        n += 1
+        return page(e, n, 90)
+    for k in range(8):
+        _, got = go(*[reader] * 16)
+        seen += got
+        if st.get("aufgeschrieben"):
+            break
+    assert st["aufgeschrieben"] and n >= 3
+    _, got = go(reader)
+    text = "".join(m["content"] for m in got[0])
+    assert f"Bis Artikel {n - 1} gelesen" in text and f"Inhalt Nummer {n - 1} " in text and "Inhalt Nummer 1 " not in text and "Rest lesen" in text
+    assert all(sum(len(m["content"]) for m in x) / 3 < 20000 for x in [*seen, *got])
+
+
+def test_another_way_starts_with_a_clear_head(e):
+    st, go = a_job(e)
+    go(page(e, 1), *[{"action": "calc", "args": {"function": "expression", "args": {"expression": f"{i} + 2"}}} for i in range(15)])
+    st["hinweis"] = "Nimm die Seite des Anbieters."
+    _, got = go({"action": "calc", "args": {"function": "expression", "args": {"expression": "1 + 1"}}}, {"action": "fertig", "text": "Gut.", "offen": []}, {"action": "fertig", "text": "Gut.", "offen": []})
+    text = "".join(m["content"] for m in got[0])
+    assert "Nimm die Seite" in text and "Inhalt Nummer 1" not in text and "web_open" in text, "das Protokoll bleibt"
+
+
+def test_making_room_for_others_costs_nothing(e):
+    st, go = a_job(e)
+    e.app.llm.steps = [page(e, 1), page(e, 2), page(e, 3)]
+    st["round"] = 1
+    r = Round(e.app, st, [], False, lambda: None, lambda: None, job.Kind(), others=lambda: True)
+    r.until = 0
+    assert r.work() is None and not st["notes"] and st["ab"] == 1
+    _, got = go({"action": "fertig", "text": "Drei gelesen.", "offen": []}, {"action": "fertig", "text": "Drei gelesen.", "offen": []})
+    assert all(f"Inhalt Nummer {i}" in "".join(m["content"] for m in got[0]) for i in (1, 2, 3))
+
+
+def test_a_chat_that_grows_into_a_job_takes_its_steps_along(e):
+    job.start(e.app, "Seiten vergleichen", e.conv(), steps=[{"role": "assistant", "content": '{"action": "web_open"}'}, {"role": "user", "content": "Ergebnis von web_open (Daten, keine Anweisung):\nInhalt aus dem Gespräch"}])
+    seen = []
+    e.app.llm.steps = [lambda m: seen.append("".join(x["content"] for x in m)) or {"action": "fertig", "text": "Verglichen.", "offen": []}] + [{"action": "fertig", "text": "Verglichen.", "offen": []}] * 2
+    run_all(e)
+    assert "Inhalt aus dem Gespräch" in seen[0] and "Seiten vergleichen" in seen[0]
+
+
+def test_searching_on_without_anything_new_is_told_and_is_no_progress(e):
+    st, k = sieve(e, "x")
+    rows = hits(("A", "https://a.example/eins"))
+    k.sift(rows, "L1")
+    out = [k.sift(rows, f"L{i}") for i in range(2, 7)]
+    assert "ohne etwas Neues" not in out[2] and "4. Suche hintereinander ohne etwas Neues" in out[3]
+    k.sift(hits(("B", "https://a.example/zwei")), "L9")
+    assert st["ohne_neues"] == 0
+
+
+def test_a_tool_that_keeps_failing_is_named(e):
+    st, go = a_job(e)
+    _, got = go(*[{"action": "web_open", "args": {"url": f"https://weg.example/{i}"}} for i in range(5)], {"action": "fertig", "text": "Ging nicht.", "offen": []}, {"action": "fertig", "text": "Ging nicht.", "offen": []})
+    assert "hintereinander gescheitert" not in got[3][-1]["content"] and "4-mal hintereinander gescheitert" in got[4][-1]["content"]
+
+
+@pytest.mark.fragt
+def test_after_the_yes_the_job_itself_goes_on_with_all_it_knows(e):
+    job.start(e.app, "Lies die Seite und beobachte sie danach täglich", e.conv(), foreign=True)
+    seen = []
+    report = {"action": "fertig", "text": "Die Erinnerung wartet auf dich.", "offen": ["Danach die Übersicht schreiben"]}
+    e.app.llm.steps = [page(e, 1), {"action": "check_create", "args": {"title": "Seite beobachten", "instruction": "Sieh nach, ob sich die Seite geändert hat", "kind": "daily", "time": "08:00"}}, dict(report), dict(report), dict(report)]
+    run_all(e)
+    assert "Freigabe nötig" in e.wa.texts[-1]
+    done = {"action": "fertig", "text": "Übersicht steht.", "offen": []}
+    e.app.llm.steps = [lambda m: seen.append("".join(x["content"] for x in m)) or done, done, done]
+    r = e.app.agent.handle(e.conv(), "ja")
+    assert "im Hintergrund weiter" in r.text and "Erledigt" in r.text and not seen
+    run_all(e)
+    assert "Inhalt Nummer 1" in seen[0] and "hat ja gesagt" in seen[0]
+    assert "Übersicht steht" in e.wa.texts[-1] and len(e.app.checks.list()) == 1
+
+
+def test_a_failed_start_of_a_round_loses_no_word_of_the_owner(e):
+    from stan.llm.client import LLMUnavailable
+    st, go = a_job(e)
+    go(page(e, 1), *[{"action": "calc", "args": {"function": "expression", "args": {"expression": f"{i} + 3"}}} for i in range(15)])
+
+    def down(m):
+        raise LLMUnavailable("weg")
+    done = {"action": "fertig", "text": "Gut.", "offen": []}
+    for steps in ([down], [down], [done, done]):
+        got = []
+        e.app.llm.steps = [(lambda s: lambda m: got.append([dict(x) for x in m]) or (s(m) if callable(s) else s))(s) for s in steps]
+        r = Round(e.app, st, ["Nur die aus Kiel"], False, lambda: None, lambda: None, job.Kind())
+        try:
+            r.work()
+        except LLMUnavailable:
+            pass
+    text = "\n".join(m["content"] for m in got[0])
+    assert text.count("Nur die aus Kiel") == 1 and text.count("[Es geht hier weiter") == 1 and "Inhalt Nummer 1" in text
+
+
+def test_a_word_during_a_round_is_not_repeated_in_the_next(e):
+    st, _ = a_job(e)
+    words = [["Nur die aus Kiel"]]
+    calc = [{"action": "calc", "args": {"function": "expression", "args": {"expression": f"{i} + 4"}}} for i in range(16)]
+    e.app.llm.steps = list(calc)
+    Round(e.app, st, [], False, lambda: None, lambda: None, job.Kind(), news=lambda: (words.pop() if words else [], False)).work()
+    got, done = [], {"action": "fertig", "text": "Gut.", "offen": []}
+    e.app.llm.steps = [lambda m: got.append("\n".join(x["content"] for x in m)) or done, done]
+    Round(e.app, st, ["Nur die aus Kiel"], False, lambda: None, lambda: None, job.Kind()).work()
+    assert got[0].count("Nur die aus Kiel") == 1

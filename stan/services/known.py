@@ -18,6 +18,7 @@ from ..util import sha256_bytes
 
 SEEN_SQL = "CREATE TABLE IF NOT EXISTS check_seen (check_id INTEGER NOT NULL, was TEXT NOT NULL, stand TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (check_id, was))"
 KEEP_S = 180 * 86400
+DRY = 4  # so viele Suchen ohne Neues, dann ist die Quelle erschöpft
 TRACKING = re.compile(r"^(utm_.*|ref|refid|trackingid|trk|gclid|fbclid|position|pagenum|from|src|source|cid|wt_.*)$", re.I)
 URL = re.compile(r"https?://[^\s\"'<>\\)\]}|]+")
 
@@ -117,11 +118,14 @@ class Known:
             else:
                 shown[what] = shown[same] = key
                 new.append({"nr": x.get("nr", n), **{k: v for k, v in x.items() if k != "nr"}})
+        self.p["ohne_neues"] = 0 if new else self.p.get("ohne_neues", 0) + 1
         if not old:
             return out
         holder[name] = new
         d["schon_bekannt"] = old
         d["dazu"] = "Verglichen hat das Programm: Bekanntes nicht noch einmal prüfen oder eintragen. Die Nummern gelten für das ganze Ergebnis."
+        if self.p["ohne_neues"] >= DRY:
+            d["dazu"] += f" Das war die {self.p['ohne_neues']}. Suche hintereinander ohne etwas Neues: Mehr gibt es dazu gerade nicht. Arbeite jetzt mit dem weiter, was du hast, oder schließ ab."
         return json.dumps(d, ensure_ascii=False)
 
 

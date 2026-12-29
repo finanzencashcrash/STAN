@@ -374,8 +374,9 @@ nach den Links fragen kannst, ohne dass STAN neu suchen muss.
 - Ist ein Link gesperrt, sucht STAN dieselbe Sache auf einer anderen Seite und nennt dir die Quelle. Gesendet oder gelöscht wird nichts. „Halt die Liste an“ stoppt nach dem aktuellen Schritt.
 
 **Aufträge zu Ende bringen** (`keep_working`): Was nicht in eine Antwort passt (viele Seiten sichten, alles bewerten, ein Dokument pflegen),
-läuft im Hintergrund in Runden weiter, bis es fertig ist. Jede Runde beginnt mit leerem Arbeitsspeicher und bekommt den Auftrag, die Notizen
-der bisherigen Runden und eine Liste der schon erledigten Aufrufe. Du bekommst eine Nachricht am Ende, mit Datei und Push, keine
+läuft im Hintergrund in Runden weiter, bis es fertig ist. Dabei behält er im Kopf, was er gelesen und getan hat: über alle
+Runden, über einen Neustart und vom Gespräch in den Hintergrund. Erst wenn der Arbeitsspeicher voll ist, schreibt er das Wichtige auf und räumt Älteres weg; die letzten
+Schritte bleiben im Wortlaut. Wartet er auf dein „ja“, macht danach derselbe Auftrag weiter. Du bekommst eine Nachricht am Ende, mit Datei und Push, keine
 Zwischenankündigungen. STAN startet das selbst, auch wenn eine Antwort an Zeit, Schritten oder Platz scheitert oder er nach echter Arbeit nur noch
 ankündigt. Abschalten: `agent.finish_jobs: false`.
 - „Wie weit bist du?“, „Bremen bitte nicht“ oder „Halt den Auftrag an“ gehen jederzeit; Ergänzungen gelten ab dem nächsten Schritt.
@@ -903,7 +904,7 @@ ein behaltenes Programm starten. Ein Programm läuft ganz ohne Modell, also in S
 - **Mit einem Ablauf dabei** (zum Beispiel „bewerbung“): Der Auftrag führt, der Ablauf ist sein Werkzeug. STAN sucht zuerst und gibt dann das Gefundene gesammelt an den Ablauf.
 - **Neu oder schon bekannt** entscheidet das Programm, nicht das Modell (`stan/services/known.py`): Jeder Suchtreffer wird mit den Dokumenten verglichen, die im Auftrag stehen, mit dem laufenden
   Lauf und mit früheren, zu Ende gebrachten Läufen. Bekanntes ist danach eine Zeile. Hat sich ein Treffer geändert oder änderst du den Auftrag, gilt er wieder als neu.
-- **Gelesen wird einmal.** Steht ein Text noch da, wird er nicht wieder geholt; aus einer früheren Runde noch genau einmal, danach nur gezielt nach Wörtern. Gelesenes legt das Programm im Wortlaut ab.
+- **Gelesen wird einmal.** Steht ein Text noch da, wird er nicht wieder geholt; ist es inzwischen weggeräumt, noch genau einmal, danach nur gezielt nach Wörtern. Gelesenes legt das Programm im Wortlaut ab.
 
 Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach
 in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich immer“ geht auch). Ein Lauf kann eine

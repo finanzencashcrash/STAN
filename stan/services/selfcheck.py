@@ -178,7 +178,7 @@ class SelfCheck:
             notes = "\n".join(p["notes"])
             p.update(notes=[f"(Neuanfang nach Abbrüchen, das Ende der bisherigen Notizen)\n…{notes[-2500:]}"] if notes else [], talk=p["talk"][-1200:], log=p["log"][-60:], kept=p["kept"][-40:], urls=p["urls"][-300:],
                      hinweis="Neuanfang mit schlankem Stand. Erst prüfen, was schon da ist, dann in kleinen Schritten weiter.", idle=0)
-            for k in ("unterlauf", "mitten"):
+            for k in ("unterlauf", "mitten", "verlauf"):
                 p.pop(k, None)
         self.app.ledger.save_payload(lease, p)
         self.app.ledger.finish(lease, "retry_wait", error=error, retry_after_s=60 if n == 1 else 600, progress=True)

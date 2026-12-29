@@ -20,6 +20,7 @@ from typing import Callable
 
 from ..documents.parsers import sniff_kind
 from ..ops.approvals import ALL_AT_ONCE, ApprovalError
+from ..services import job
 from ..util import clip, compact_ids, spared
 from . import broker, commands, standing
 from .router import Route, route
@@ -44,6 +45,9 @@ def approval_channel(conv) -> str | None:
 
 CARRY_ON = ("[Freigabe erteilt: {}. Das Ergebnis steht direkt darüber.] Mach mit dem Auftrag weiter, zu dem das gehört, bis er ganz erledigt ist. "
             "Ist er damit erledigt, sag nur kurz das Ergebnis.")
+
+
+WORKS_ON = "Damit mache ich jetzt im Hintergrund weiter, das Ergebnis kommt von selbst."
 
 
 @dataclass
@@ -237,11 +241,16 @@ class Agent:
             return None
         if len(shown) == 1:
             return self._decide_and_go(conv, shown[0], bool(yes), on_token)
-        later = [how for c in shown if (a := self.app.approvals.by_code(c)) and (how := self.app.approvals.resumes(a.approval_id))]
+        asked = [self.app.approvals.by_code(c) for c in shown]
+        later = {a.approval_id: how for a in asked if a and (how := self.app.approvals.resumes(a.approval_id))}
         text = "\n\n".join(self._decide_all(conv, shown, bool(yes)))
         if not (yes and later):
             return Reply(text)
-        reply = Turn(self, conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign=any("fremd" in x for x in later), pc_free=any("+pc" in x for x in later)).run()
+        if taken := job.go_on(self.app, list(later), text):
+            text, later = f"{text}\n\n{WORKS_ON}", {i: how for i, how in later.items() if i not in taken}
+            if not later:
+                return Reply(text)
+        reply = Turn(self, conv, Route(CARRY_ON.format(f"{len(shown)} Freigaben")), [], on_token, foreign=any("fremd" in x for x in later.values()), pc_free=any("+pc" in x for x in later.values())).run()
         reply.text = f"{text}\n\n{reply.text}"
         return reply
 
@@ -356,6 +365,8 @@ class Agent:
         how = self.app.approvals.resumes(appr.approval_id) if appr and approve and approval_channel(conv) else None
         if not how:
             return Reply(text)
+        if job.go_on(self.app, [appr.approval_id], text):
+            return Reply(f"{text}\n\n{WORKS_ON}")
         reply = Turn(self, conv, Route(CARRY_ON.format(appr.summary)), [], on_token, foreign="fremd" in how, pc_free="+pc" in how).run()
         shell = appr.payload.get("operation") == "pc.shell"
         reply.text = reply.text if shell and text.startswith("Erledigt") else f"{text}\n\n{reply.text}"

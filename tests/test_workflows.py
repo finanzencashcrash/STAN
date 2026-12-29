@@ -1353,7 +1353,7 @@ def test_order_is_worked_through_until_done_and_the_document_updated(e):
     rounds = []
 
     def second(m):
-        rounds.append(m[1]["content"])
+        rounds.append("\n".join(x["content"] for x in m))
         return step("job_search", was="Controlling", ort="Kiel")  # schon in Runde 1 gelaufen
     e.app.llm.steps = [step("job_search", was="Controlling", ort="Kiel"), step("web_open", url=link + "10000-1-S"), _go_on("Nordwind GmbH: 4 Sterne", "Hafen AG lesen"),
                        second, step("web_open", url=link + "10000-2-S"),
@@ -1363,7 +1363,7 @@ def test_order_is_worked_through_until_done_and_the_document_updated(e):
                        _done("Beide Stellen bewertet, die Liste ist aktuell.")]
     n = len(e.wa.texts)
     _drain(e)
-    assert "Nordwind GmbH: 4 Sterne" in rounds[0] and "Hafen AG lesen" in rounds[0] and "job_search Controlling" in rounds[0]
+    assert "Nordwind GmbH: 4 Sterne" in rounds[0] and "Hafen AG lesen" in rounds[0] and "Ergebnis von job_search" in rounds[0] and "Ergebnis von web_open" in rounds[0]  # nichts vergessen
     assert "schon aufgerufen" in "\n".join(m["content"] for c in e.app.llm.calls for m in c[1])
     assert len(e.wa.texts) == n + 1 and "Beide Stellen bewertet" in e.wa.texts[-1]  # eine Nachricht, keine Ankündigungen
     new = e.app.documents.list("owner")[-1]

@@ -630,6 +630,7 @@ class Batch:
         d = entry["run"].get("bericht") or round_(app, entry["run"], ENTRY, self.beat, self.save)
         if d is None:
             return False
+        entry["run"].pop("verlauf", None)  # gebraucht wird er nicht mehr, und bei hundert Einträgen wöge er schwer
         entry["run"]["bericht"] = d  # geschafft: Ein Absturz beim Prüfen fängt nicht noch einmal von vorn an
         self._saved()
         if d.get("unfinished") or not d["relevant"]:

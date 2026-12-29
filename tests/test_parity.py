@@ -123,7 +123,7 @@ def test_an_interrupted_workflow_goes_on_where_it_was_and_doubles_nothing(e):
     with e.app.db.tx() as c:
         c.execute("UPDATE tasks SET not_before=NULL WHERE kind='job'")
     seen = []
-    e.app.llm.steps = [{"to": ""}, lambda m: seen.append(m[1]["content"]) or dict(DONE), dict(DONE)]
+    e.app.llm.steps = [{"to": ""}, lambda m: seen.append("\n".join(x["content"] for x in m)) or dict(DONE), dict(DONE)]
     _drain(e)
     assert len(files(e, "Hafen AG.pdf")) == 1 and len(e.g.drafts) == 1
     assert "Gerade fertig geworden: skill_run" in seen[0] and [f[0] for f in e.wa.files] == ["Bewerbung bei der Hafen AG.pdf"]
@@ -133,7 +133,7 @@ def test_a_failed_workflow_is_told_and_the_job_goes_on(e):
     letters(e)
     job.start(e.app, "Bewirb mich", e.conv())
     seen = []
-    e.app.llm.steps = [step("skill_run", name="brief", input=""), lambda m: seen.append(m[-1]["content"]) or dict(DONE), dict(DONE)]
+    e.app.llm.steps = [step("skill_run", name="brief", input=""), lambda m: seen.append("\n".join(x["content"] for x in m)) or dict(DONE), dict(DONE)]
     _drain(e)
     assert "Es fehlt die Eingabe" in seen[0]
 

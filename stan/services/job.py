@@ -1,9 +1,9 @@
 """Aufträge zu Ende bringen: STAN arbeitet im Hintergrund an einem Auftrag, bis er fertig ist.
 
 Eine Antwort im Chat hat eine Grenze: Arbeitsspeicher des Modells, Schritte, Zeit. Große Aufträge (viele Seiten sichten, alles
-bewerten, ein Dokument daraus pflegen) passen da nicht hinein. Hier läuft der Auftrag in Runden. Jede Runde beginnt mit leerem
-Arbeitsspeicher, aber mit dem Auftrag, dem Notizbuch der bisherigen Runden und einem Protokoll aller Aufrufe. Wird der Platz knapp,
-schreibt das Modell auf, was es herausgefunden hat, und die nächste Runde macht weiter. Der Stand ist nach jedem Schritt gespeichert:
+bewerten, ein Dokument daraus pflegen) passen da nicht hinein. Hier läuft der Auftrag in Runden, und der Arbeitsspeicher läuft mit: Jede Runde
+sieht noch, was die vorige gelesen und getan hat. Wird der Platz knapp, schreibt das Modell auf, was es herausgefunden hat; Älteres geht, die letzten Schritte
+bleiben im Wortlaut, dazu Auftrag, Notizbuch und ein Protokoll aller Aufrufe. Der Stand ist nach jedem Schritt gespeichert:
 Neustart, belegtes Modell oder ein Gespräch dazwischen kosten höchstens den angefangenen Schritt.
 
 Es gibt nur diese eine Schleife. Aufträge, wiederkehrende Prüfaufgaben (checks.py) und Listeneinträge (worklist.py) laufen alle hier und können
@@ -40,16 +40,18 @@ def new_state(goal: str, *, talk: str = "", private: bool = False, foreign: bool
             "started": time.time(), **more}
 
 
-def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "", later: bool = False, pc_free: bool = False) -> str:
+def start(app, goal: str, conv, *, notes: str = "", kept: list[str] = (), private: bool = False, foreign: bool = True, words: str = "", proof: str = "", later: bool = False, pc_free: bool = False, steps: list[dict] = ()) -> str:
     """Auftrag anlegen. Das Gespräch davor kommt mit: „mach das“ ist ohne es nicht zu verstehen. later: früher bestellt, da geht es inzwischen um anderes.
-    words, proof: was der Owner wörtlich geschrieben hat und was bis dahin gelesen wurde. Nur daraus stammen Empfänger."""
+    words, proof: was der Owner wörtlich geschrieben hat und was bis dahin gelesen wurde. Nur daraus stammen Empfänger.
+    steps: was im Gespräch dafür schon geschah, im Wortlaut. Der Auftrag macht damit weiter statt von vorn anzufangen."""
     talk = [f"{'Owner' if h['role'] == 'user' else 'STAN'}: {clip(h['content'], 900)}" for h in app.sessions.history(conv.conv_id, limit=8)] if conv and not later else []
     urls = set()
     for k in kept:  # Links aus dem Gespräch davor sind bekannt, nicht ausgedacht
         if r := app.db.one("SELECT text FROM tool_results WHERE id=? AND scope='owner'", (int(k[1:]),)):
             urls |= urls_in(r["text"])
     return app.ledger.add("job", new_state(goal, talk="\n".join(talk), private=private, foreign=foreign, pc_free=pc_free, urls=sorted(urls)[-1500:], conv_id=conv.conv_id if conv else None,
-                                           notes=[notes] if notes else [], kept=list(kept), adressen=addresses(proof), words=words or goal), scope="owner", priority=4)
+                                           notes=[notes] if notes else [], kept=list(kept), adressen=addresses(proof), words=words or goal, aufgeschrieben=True, neu=True,
+                                           verlauf=[["user", "", "", 0], *([m["role"], m["content"], "", 0] for m in steps)] if steps else []), scope="owner", priority=4)
 
 
 def add_remark(app, task_id: str, text: str) -> None:
@@ -57,6 +59,37 @@ def add_remark(app, task_id: str, text: str) -> None:
     with app.db.tx() as c:
         row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps((cell(row["value"], []) if row else []) + [text], ensure_ascii=False)))
+
+
+def go_on(app, approval_ids: list[str], said: str) -> set[str]:
+    """Der Owner hat ja gesagt, und darauf hat ein Auftrag gewartet: Er selbst macht weiter, mit allem, was er schon gelesen und getan hat.
+    Zurück kommen die Freigaben, um die sich damit ein Auftrag kümmert. Die übrigen kamen aus dem Gespräch, oder ihr Auftrag hatte nichts mehr offen."""
+    runs: dict[str, list[str]] = {}
+    for i in approval_ids:
+        if r := app.db.one("SELECT value FROM meta WHERE key=?", (f"lauf:{i}",)):
+            runs.setdefault(r["value"], []).append(i)
+    text = f"Der Owner hat ja gesagt. Das kam dabei heraus, nicht noch einmal machen:\n{clip(said, 3000)}\nMach jetzt mit dem weiter, was darauf gewartet hat."
+    return {i for task_id, ids in runs.items() if _again(app, task_id, ids, text) for i in ids}
+
+
+def _again(app, task_id: str, ids: list[str], text: str) -> bool:
+    task = app.ledger.get(task_id)
+    if not task or "round" not in task.payload:
+        return False
+    if task.status not in ("done", "cancelled"):  # arbeitet noch, wartet oder hält an
+        add_remark(app, task_id, text)
+        if task.status == "blocked":
+            app.ledger.resolve([task_id], "retry")
+        return True
+    p = task.payload
+    p.update(ab=p["round"], idle=0, checked=False, remarks=0, ansagen_da=0, approvals=[i for i in p.get("approvals") or [] if i not in ids], started=time.time(), said_n=0)
+    for k in ("gegengeprüft", "gerügt", "said"):
+        p.pop(k, None)
+    with app.db.tx() as c:  # neuer Lauf, neue Ansage und die übrigen Freigaben dazu: ganz oder gar nicht
+        new = app.ledger.add("job", p, scope="owner", priority=4)
+        add_remark(app, new, text)
+        c.execute("UPDATE meta SET value=? WHERE key LIKE 'lauf:%' AND value=?", (new, task_id))
+    return True
 
 
 def _remarks(app, task_id: str) -> list[str]:
@@ -106,6 +139,7 @@ def step(app, task, lease) -> str:
         app.ledger.heartbeat(lease, 1800)
         _still_here(app, p)
 
+    p["auftrag"] = task.task_id
     if app.ledger.stop_wanted(task.task_id):
         _deliver(app, p, "Angehalten: " + title(p) + ("\n\nBis dahin:\n" + "\n".join(p["notes"]) if p["notes"] else ""), done=False, whole=False)
         return _paused(app, lease, p)
@@ -141,6 +175,8 @@ def step(app, task, lease) -> str:
         p["todo"] = "; ".join([*gap, *(d.get("offen") or [])]) or p["todo"]
         _deliver(app, p, d["text"] + (f"\n\nNoch offen: {clip(p['todo'], 800)}" if p["todo"] else ""), done=False, whole=not d.get("unfinished") and not gap)
         return _paused(app, lease, p)
+    if not d.get("offen"):
+        p["auftrag"] = ""  # nach dem „ja“ ist nichts mehr zu tun
     text = d["text"] + ("\n\nOffen geblieben:\n" + "\n".join(f"• {o}" for o in d["offen"]) if d.get("offen") else "")
     if len(_remarks(app, task.task_id)) > p.get("remarks", 0):  # kam während der letzten Runde dazu
         p["notes"].append("Berichtsentwurf vor der neuen Ansage:\n" + text)
@@ -214,6 +250,9 @@ def open_approvals(app, p: dict) -> str:
         return a.operation.startswith("pc.") and not app.cfg.pc.ask
     for a in waiting:
         app.approvals.resume_after(a.approval_id, foreign=p.get("foreign", True), pc=whole(a))
+        if p.get("auftrag"):
+            with app.db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"lauf:{a.approval_id}", p["auftrag"]))
     return "\n\n".join([*(approval_text(a, whole(a)) for a in waiting), *([f"Ein einfaches „ja“ oder „nein“ {ALL_AT_ONCE} {len(waiting)}, einzeln geht es mit dem Code."] if len(waiting) > 1 else [])])
 
 

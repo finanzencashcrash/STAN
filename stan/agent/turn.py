@@ -42,7 +42,7 @@ NO_CALL = ("Das war ein Werkzeugaufruf, jetzt läuft keines mehr. Antworte ihm i
 UNFINISHED = " …\n\n(Hier war der Platz für eine Nachricht zu Ende. Sag „weiter“, dann schreibe ich den Rest.)"
 NO_ANSWER = "Ich habe mich dabei verheddert und keine Antwort zustande gebracht. Frag bitte noch einmal, gern etwas genauer."
 TOO_BIG = ("Zeitbudget erreicht", "Kontext voll", "Schrittlimit erreicht")
-HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dann aber mit leerem Arbeitsspeicher. Schreib dir auf: "
+HAND_OVER = ("Der Auftrag passt nicht in diese Antwort. Du arbeitest gleich im Hintergrund weiter, dort stehen nur noch deine letzten Schritte. Schreib dir auf: "
              "auftrag = was der Owner insgesamt will, mit allen Kriterien und Grenzen und dem, was am Ende vorliegen soll (Kennungen D… nennen). "
              "ergebnisse = was du schon herausgefunden hast, konkret mit Namen, Bewertungen und Links. offen = was noch zu tun ist.")
 HAND_OVER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["auftrag", "ergebnisse", "offen"], "properties": {
@@ -146,6 +146,7 @@ class Turn:
 
     def run(self) -> Reply:
         self.messages = self._opening()
+        self.opened = len(self.messages)  # ab hier stehen die eigenen Schritte
         try:
             if self.tools:
                 self._work()
@@ -557,7 +558,7 @@ class Turn:
             log.info("Übergabe ohne eigene Notizen: %s", exc)
         job.start(self.app, (f"{goal}\n\n" if goal else "") + f"Wörtlich vom Owner: „{clip(words, 1500)}“", self.conv,
                   notes=f"[Aus dem Gespräch] {notes}\nSchon ausgeführt: {broker.action_line(ctx.actions or [])}".strip(), kept=sorted(ctx.kept), words=words, proof=ctx.proof,
-                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in self.steps), foreign=not direct(ctx), pc_free=ctx.pc_free)
+                  private=any(s.get("tool") in PRIVATE | {"read_more"} for s in self.steps), foreign=not direct(ctx), pc_free=ctx.pc_free, steps=self.messages[self.opened:])
         ctx.record("keep_working", "gestartet", text=goal or words)
         reply = self._finish("Das ist mehr, als in eine Antwort passt. Ich arbeite im Hintergrund weiter und schicke dir das Ergebnis, das kann eine Stunde oder länger dauern. "
                              "Zwischendurch melde ich mich mit dem Stand.")

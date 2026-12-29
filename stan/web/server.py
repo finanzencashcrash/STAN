@@ -200,9 +200,12 @@ def create_app(app, worker=None) -> FastAPI:
             app.sessions.add(c.conv_id, "assistant", text, {"actions": [action], "announce": False, "notice": True})
         if not approve:
             return {"status": "denied"}
+        from ..services import job
         how = app.approvals.resumes(a.approval_id)
         if c and res.ok and how:
             def go_on():
+                if job.go_on(app, [a.approval_id], text):
+                    return
                 r = app.agent.carry_on(c, a.summary, "fremd" in how, "+pc" in how)
                 if c.channel == "whatsapp" or r.files:
                     app.channels.notify_owner(r.text, files=r.files, remember=False)
