@@ -25,6 +25,7 @@ from .approvals import Approval, ApprovalError
 from .audit import AuditError
 from .journal import BROKEN_OFF, NOTHING
 from .ledger import Lease, LeaseLost
+from .words import plain
 from .work import WORK, Later
 
 log = logging.getLogger("stan.executor")
@@ -183,7 +184,7 @@ class Executor:
         try:
             target_ref, before = op.target_state(app, args, scope) if op.target_state and not after else (None, None)
             ask = approval_id is None and self.needs_approval(op, args, scope, role)
-            told = (op.describe(app, args, scope) if op.describe else (name, json.dumps(args, ensure_ascii=False, indent=2))) if ask else None
+            told = (op.describe(app, args, scope) if op.describe else plain(name, args)) if ask else None
         except Exception as exc:  # Ziel/Vorschau nicht ermittelbar -> nichts ausführen, nichts freigeben
             return ExecResult("failed", message=reason(exc))
         if told:

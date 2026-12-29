@@ -22,7 +22,7 @@ from ..services.ops import APPLICATION, CONTRACT
 from ..services.reminders import RECUR
 from ..services.skills import BIND_RE, MAX_STEPS, REF_RE, SKILL_TOOLS
 from ..tables.store import TableQueryError
-from ..util import MAIL, clip, first, fold, mail_in, phone, phone_in, reason
+from ..util import MAIL, cell, clip, first, fold, mail_in, phone, phone_in, reason
 from .inputs import check_dates, clean, date_fields
 
 log = logging.getLogger("stan.tools")
@@ -82,6 +82,8 @@ class TurnContext:
     kept: set[str] = field(default_factory=set)
     # Kann hier jemand eine Freigabe erteilen? Wiederkehrende Prüfungen sehen nur nach
     can_ask: bool = True
+    # Im Auftrag: aus einem Listenergebnis herausnehmen, was schon bekannt ist (services/known.py)
+    sift: Callable[[str, str], str] | None = None
     # Jede hier erstellte Datei ist etwas Eigenes, auch bei gleichem Namen (Ablauf für mehrere Einträge)
     separate: bool = False
     # Was in diesem Eintrag schon entstanden ist (Dateien, Entwürfe). Noch einmal dasselbe ist dann eine neue Fassung und kein Doppel. None: gibt es hier nicht
@@ -240,8 +242,20 @@ def _look(ctx, a) -> str | None:
     return _fmt({"document_id": m["document_id"], "title": m.get("title"), "gesehen": text}) if a.get("frage") else None
 
 
+def _own_text(ctx, doc: str) -> str:
+    from ..documents.ops import text_of
+    m = ctx.app.documents.manifest(ctx.scope, doc) or {}
+    return text_of(ctx.app, doc, ctx.scope) if not m.get("dataset_ids") else ctx.app.documents.table_text(ctx.scope, m)
+
+
 def t_read(ctx, a):
     room = max(4000, int(ctx.tool_result_tokens * 2.8))
+    if a.get("finden"):
+        from ..services.known import find
+        ctx.touch(a["document_id"])
+        _read_from(ctx, a["document_id"])
+        text = _own_text(ctx, a["document_id"])
+        return _fmt({"document_id": a["document_id"], "umfang": f"ganzes Dokument durchsucht, {len(text)} Zeichen", "stellen": find(text, a["finden"])})
     if seen := _look(ctx, a):
         ctx.touch(a["document_id"])
         _read_from(ctx, a["document_id"])
@@ -256,6 +270,8 @@ def t_read(ctx, a):
             more = {"weiter": f"Es gibt mehr: read_document mit offset={off + room}, zum Suchen und Rechnen table_query"} if len(text) > off + room else {}
             return _fmt({"document_id": r["document_id"], "title": r["title"], **more, "text": text[off:off + room]})
         why = "; ".join(m.get("warnings") or []) or "kein Text gespeichert"
+        if off and (whole := len(_own_text(ctx, a["document_id"]))):
+            return _fmt({"document_id": r["document_id"], "title": r["title"], "ende": f"Bei offset={off} ist das Dokument schon zu Ende, es hat rund {whole} Zeichen. Du hast alles gesehen."})
         if a.get("locator") and r["available_locators"]:
             why = f"Stelle {a['locator']} gibt es nicht. Vorhanden: " + ", ".join(first(r["available_locators"], 30))
         return _fmt({"document_id": r["document_id"], "title": r["title"], "fehler": f"Nichts zu lesen: {why}" + ("" if a.get("neu") or a.get("locator") else ". Noch einmal einlesen: neu=true")})
@@ -447,7 +463,30 @@ def _made_before(ctx, a) -> str:
     return ""
 
 
+def _sources(ctx, keys: list[str]) -> str:
+    """Gelesene Seiten und Ergebnisse als Text zum Ablegen: Das Programm schreibt ab, nicht das Modell."""
+    out = []
+    for k in dict.fromkeys(keys):
+        if not (r := _kept(ctx, k)):
+            raise ValueError(f"{k} liegt nicht mehr vor. Noch einmal öffnen, dann mit der neuen Kennung")
+        d = cell(r["text"], {})
+        d = d["ergebnis"] if isinstance(d.get("ergebnis"), dict) else d
+        text = d.get("text") if isinstance(d, dict) and isinstance(d.get("text"), str) else r["text"]
+        head = [x for x in ((d.get("titel") or d.get("title") or d.get("betreff")), d.get("url") or d.get("link")) if x] if isinstance(d, dict) else []
+        out.append("\n\n".join([*([f"## {head[0]}"] if head else []), *head[1:], re.sub(r"</?web_daten[^>]*>", "", text).strip()]))
+    return "\n\n".join(out)
+
+
+def _with_sources(ctx, a: dict, field: str) -> dict:
+    if not a.get("quellen"):
+        return a
+    a = {**a, field: "\n\n".join(x for x in (a.get(field) or "", _sources(ctx, a["quellen"])) if x)}
+    a.pop("quellen")
+    return a
+
+
 def t_create_file(ctx, a):
+    a = _with_sources(ctx, a, "content")
     out = _exec(ctx, "document.create", {k: a[k] for k in ("filename", "format", "content", "aus", "vorlage", "aussehen", "eigene_gestaltung", "muster") if a.get(k) not in (None, "", "D0")}
                 | ({"ersetzt": old} if (old := _made_before(ctx, a)) else {"eigenes": True} if ctx.separate else {}))
     r = json.loads(out)
@@ -475,6 +514,7 @@ def t_chart(ctx, a):
 
 
 def t_edit_document(ctx, a):
+    a = _with_sources(ctx, a, "anhaengen")
     out = _exec(ctx, "document.edit", {k: v for k, v in a.items() if v not in (None, "", [])})
     r = json.loads(out)
     if r.get("status") == "erledigt":
@@ -780,14 +820,22 @@ def t_mail_attachment(ctx, a):
     return _exec(ctx, "mail.import_attachment", a)
 
 
+def t_cal_mode(ctx, a):
+    if not a.get("kalender"):
+        return _fmt({"kalender": [{"name": c["name"] or "eigener Hauptkalender", "modus": c["modus"]} for c in ctx.app.google.calendars("voll", "ansehen", "ignorieren")]})
+    return _exec(ctx, "calendar.mode", {"kalender": a["kalender"], "modus": a.get("modus") or "ignorieren"})
+
+
 def t_cal_list(ctx, a):
     from datetime import datetime, timedelta
     from ..util import BERLIN
     start = datetime.fromisoformat(a["from"]).replace(tzinfo=BERLIN) if a.get("from") else \
         datetime.now(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
     end = datetime.fromisoformat(a["to"]).replace(tzinfo=BERLIN) + timedelta(days=1) if a.get("to") else start + timedelta(days=7)
-    evs = ctx.app.google.events(start, end, a.get("query"))
-    return _fmt({"termine": [{"id": e["handle"], "titel": e["title"], "wann": e["when"], "ort": e["location"], **({"kalender": e["calendar"]} if e["calendar"] else {}),
+    g = ctx.app.google
+    more = g.calendars("ansehen")
+    evs = g.events(start, end, a.get("query"), only=[c for c in g.calendars("voll", "ansehen") if c["name"] == a["kalender"]] if a.get("kalender") else None)
+    return _fmt({**({"fremde_kalender": f"nicht seine Termine, hier nicht dabei (mit kalender=… ansehen): {', '.join(c['name'] for c in more)}"} if more and not a.get("kalender") else {}), "termine": [{"id": e["handle"], "titel": e["title"], "wann": e["when"], "ort": e["location"], **({"kalender": e["calendar"]} if e["calendar"] else {}),
                               **({"serie": True} if e["series"] else {}), **({"gäste": [f"{g['name']} ({g['answer']})" for g in e["guests"][:20]]} if e["guests"] else {}),
                               **({"deine_antwort": e["mine"]} if e["mine"] else {})}
                              for e in evs], "zeitraum": f"{start.date()} bis {(end - timedelta(days=1)).date()}",
@@ -1303,6 +1351,15 @@ def _skill_def_schema(c) -> dict:
     return sch
 
 
+FIND = {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string", "minLength": 2, "maxLength": 120}}
+FROM = {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string", "pattern": r"^L\d+$"}}
+
+
+def _from(ctx) -> dict:
+    """Gelesenes ablegen, ohne es abzuschreiben. In einem festen Ablauf reicht der die Ergebnisse selbst weiter."""
+    return {"quellen": FROM} if ctx.can_continue else {}
+
+
 MEANT = {"type": "string", "maxLength": 300}  # die Worte, mit denen der Owner eine dauerhafte Änderung an einem erprobten Ablauf verlangt hat
 
 
@@ -1310,10 +1367,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("search", "Sucht in allem Gespeicherten zugleich: Dokumente, Wissen, Bewerbungen, Verträge, Kontakte, Projekte, bekannte Mails und Termine.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["query"], "properties": {
              "query": S, "document_ids": {"type": "array", "items": {"enum": _doc_ids(c)}, "maxItems": 5}}}, t_search),
-    Tool("read_document", "Dokument lesen (auch Tabellen, Scans und Bilder). Ohne locator ab Anfang; lange Texte mit offset weiterlesen. frage: Bild daraufhin noch einmal ansehen. "
+    Tool("read_document", "Dokument lesen (auch Tabellen, Scans und Bilder). Ohne locator ab Anfang; lange Texte mit offset weiterlesen. finden = nur die Stellen mit diesen Wörtern. frage: Bild daraufhin noch einmal ansehen. "
                           "neu=true: neu einlesen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
-             "document_id": {"enum": _doc_ids(c)}, "locator": {"type": "string"},
+             "document_id": {"enum": _doc_ids(c)}, "locator": {"type": "string"}, "finden": FIND,
              "offset": {"type": "integer", "minimum": 0}, "frage": {"type": "string", "maxLength": 300}, "neu": {"type": "boolean"}}}, t_read),
     Tool("list_documents", "Alle Dokumente mit IDs, Titeln, Aliasen und Tabellen auflisten. include_old: auch ersetzte und entfernte.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"include_old": {"type": "boolean"}}},
@@ -1370,12 +1427,12 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["filename", "format"], "properties": {
              "filename": {"type": "string", "minLength": 1, "maxLength": 80},
              "format": {"type": "string", "pattern": r"^[a-z0-9]{1,8}$"},
-             "content": {"type": "string", "minLength": 1, "maxLength": 12000}, "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
+             "content": {"type": "string", "minLength": 1, "maxLength": 12000}, **_from(c), "aus": {"enum": _doc_ids(c)}, "vorlage": {"enum": _doc_ids(c)},
              "aussehen": {"type": "string", "maxLength": 1500}, "eigene_gestaltung": {"type": "boolean"}, "muster": {"type": "boolean"}}}, t_create_file, owner_only=True, arg_tokens=4200),
     Tool("edit_document", "Dokument ändern oder ergänzen: alles, was du erstellt hast, jede Textdatei (md, csv, html …) und Word-Dateien (Gestaltung bleibt). ersetzen = Textstellen wörtlich (alt) durch neue, "
-         "anhaengen = Text oder Tabellenzeilen ans Ende, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel: edit_table.",
+         "anhaengen = Text oder Tabellenzeilen ans Ende, quellen = Gelesenes (L…) im vollen Wortlaut dazu, neuer_inhalt = ganz neu (nur bei eigenen und Textdateien). Excel: edit_table.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {
-             "document_id": {"enum": _doc_ids(c)}, "anhaengen": {"type": "string", "maxLength": 12000},
+             "document_id": {"enum": _doc_ids(c)}, "anhaengen": {"type": "string", "maxLength": 12000}, **_from(c),
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}},
              "neuer_inhalt": {"type": "string", "maxLength": 12000}}}, t_edit_document, owner_only=True, arg_tokens=4200),
@@ -1482,7 +1539,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "mail": {"enum": _handles(c, "mail")}, "filename": S}}, t_mail_attachment, owner_only=True),
     Tool("calendar_list", "Google-Kalender lesen (sonst: heute + 7 Tage).",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
-             "from": DATE, "to": DATE, "query": {"type": "string"}}}, t_cal_list, owner_only=True),
+             "from": DATE, "to": DATE, "query": {"type": "string"}, "kalender": {"type": "string", "maxLength": 200}}}, t_cal_list, owner_only=True),
+    Tool("calendar_setup", "Kalender dauerhaft ignorieren, nur auf Nachfrage ansehen oder voll einbeziehen (Erinnerungen). Ohne Angaben: zeigen.",
+         lambda c: {"type": "object", "additionalProperties": False, "properties": {
+             "kalender": {"type": "string", "maxLength": 200}, "modus": {"enum": ["voll", "ansehen", "ignorieren"]}}}, t_cal_mode, owner_only=True),
     Tool("calendar_add", "Termin eintragen. Ohne start = ganztägig, "
          "mehrtägig: end als Datum. Regelmäßig („jeden Dienstag“) = EIN Aufruf mit repeat und repeat_until (alle 3 Wochen: weekly, alle=3), date = erster Termin. Genannter Wochentag: weekday mitgeben.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["title", "date"], "properties": {
@@ -1689,7 +1749,7 @@ TOOLS.update({t.name: t for t in [
          _check_schema(["id", "action"], {"id": lambda c: _have(_check_ids(c)),
                                           "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}}),
          t_check_change, owner_only=True, arg_tokens=900, like="check_create"),
-    Tool("check_run", "Eine Prüfaufgabe sofort ausführen (zum Testen).",
+    Tool("check_run", "Eine Prüfaufgabe sofort ausführen, genau wie nach Zeitplan (dafür nicht keep_working).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"],
                     "properties": {"id": _have(_check_ids(c))}}, t_check_run, owner_only=True),
 ]})
@@ -1858,7 +1918,7 @@ def _lernkurs_schema(c) -> dict:
     from ..learning.ops import COURSE_ARGS
     kus = [x["kurs"] for x in c.app.courses.list(c.scope)] or ["KU0"]
     return {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {
-        "was": {"enum": ["anlegen", "lernen", "zeigen", "aendern", "nur", "alle", "takt", "abfragen", "skript", "probeklausur", "war_richtig", "loeschen"]}, "kurs": {"enum": kus},
+        "was": {"enum": ["anlegen", "lernen", "bleiben", "zeigen", "aendern", "nur", "alle", "takt", "abfragen", "skript", "probeklausur", "war_richtig", "loeschen"]}, "kurs": {"enum": kus},
         **COURSE_ARGS, "document_id": {"enum": _doc_ids(c)}, "kurse": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"enum": kus}}}}
 
 
@@ -1883,7 +1943,7 @@ TOOLS.update({t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_quiz_start, owner_only=True),
     Tool("lernkurs", "Lernkurse: Buch (D…) oder Thema in Einheiten beibringen; Fragen nur auf Wunsch. "
-         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), lernen (nächste Einheit jetzt; kapitel = diese noch einmal), zeigen, aendern (kapitel = nur diese, [] = alle; "
+         "was=anlegen (titel, document_id, ziel = Vorwissen und Ziel, pruefung), lernen (nächste Einheit jetzt; kapitel = diese noch einmal), bleiben (bei der Einheit kapitel, nichts Neues), zeigen, aendern (kapitel = nur diese, [] = alle; "
          "gewicht; status), nur (kurse), alle, takt (alle_minuten oder fragen_am_tag = wie oft am Tag, art = einheiten, oder fragen = auch abfragen, "
          "von, bis, tage, an, pause_bis), abfragen, probeklausur, war_richtig (Bewertung zu streng), skript (Gelerntes als PDF), loeschen.",
          _lernkurs_schema, t_lernkurs, owner_only=True, arg_tokens=700),
@@ -1893,7 +1953,7 @@ TOOLS.update({t.name: t for t in [
 ]})
 
 
-ALL_TOOLS = ["calendar_list", "calendar_add", "calendar_change", "calendar_guests", "calendar_delete",
+ALL_TOOLS = ["calendar_list", "calendar_setup", "calendar_add", "calendar_change", "calendar_guests", "calendar_delete",
               "mail_search", "mail_read", "mail_attachment", "mail_draft", "mail_drafts", "mail_draft_delete", "mail_send", "mail_mark", "ads_scan", "mail_trash_senders", "mail_trash",
               "set_reminder", "list_reminders", "change_reminder", "cancel_reminder", "check_create", "check_list", "check_change", "check_run",
               "read_more", "search", "read_document", "list_documents", "name_document", "remove_document", "create_file", "diagramm", "edit_document", "send_file", "pc_shell", "pc_read", "pc_write",
@@ -2211,6 +2271,12 @@ def _first_part(ctx, tool: str, out: str) -> str:
         last["text"] = f"{last.get('text', '')[:90]} → {key}".strip()
     if key:
         ctx.kept.add(key)
+        if ctx.sift:
+            out = ctx.sift(out, key)
+            long = len(out) > ctx.tool_result_tokens * 3.5
+            if long:  # nur die Teile des ausgedünnten Ergebnisses, sonst passten Teil 2 und Teil 1 nicht zusammen
+                key = _keep(ctx, tool, out)
+                ctx.kept.add(key)
     return _part(ctx, key, out, 1) if long else out
 
 
@@ -2227,13 +2293,16 @@ def t_read_more(ctx, a):
     elif r["tool"] not in NEUTRAL:
         ctx.foreign = True
     text = r["text"]
+    if a.get("finden"):
+        from ..services.known import find
+        return old + find(text, a["finden"])
     return old + (_part(ctx, a["ergebnis"], text, a.get("teil") or 1) if len(text) > ctx.tool_result_tokens * 3.5 else text)
 
 
 TOOLS["read_more"] = Tool(
     "read_more", "Ein früheres Ergebnis (L…, steht hinter → im Verlauf) wieder öffnen, z. B. gefundene Links, oder den nächsten Teil eines langen lesen.",
     lambda c: {"type": "object", "additionalProperties": False, "required": ["ergebnis"],
-               "properties": {"ergebnis": {"enum": _kept_ids(c)}, "teil": {"type": "integer", "minimum": 1}}}, t_read_more)
+               "properties": {"ergebnis": {"enum": _kept_ids(c)}, "teil": {"type": "integer", "minimum": 1}, "finden": FIND}}, t_read_more)
 
 
 # ---------------- Viele gleichartige Aufgaben ----------------
@@ -2244,6 +2313,11 @@ def _picked(ctx, entry: str) -> list[str]:
         return [entry.strip()]
     kept = _kept(ctx, m[1])
     rows = entries(kept["text"]) if kept else []
+    if kept and not rows and not m[2]:  # eine einzelne Seite oder Mail ist ein Eintrag
+        d = cell(kept["text"], {})
+        d = d["ergebnis"] if isinstance(d.get("ergebnis"), dict) else d
+        link = d.get("url") or d.get("link")
+        return [f"{d.get('titel') or d.get('title') or ''} {link}".strip() if link else clip(kept["text"], 6000)]
     want = [n for part in (m[2] or f"1-{len(rows)}").split(",") if part.strip() for lo, _, hi in [part.partition("-")] for n in range(int(lo), int(hi or lo) + 1)]
     if not rows or any(not 1 <= n <= len(rows) for n in want):
         raise ValueError(f"{entry}: gibt es nicht. {m[1]} hat {len(rows)} Einträge.")

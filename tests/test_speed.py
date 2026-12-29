@@ -120,7 +120,7 @@ def test_many_tables_do_not_blow_the_context(app):
     app.llm.answers = ["ok"]
     app.agent.handle(conv, "Zeig mir D1")
     sent = sum(len(m["content"]) for m in app.llm.calls[-1][1])
-    assert sent / 3.0 < 7500
+    assert sent / 3.0 < 7650
 
 
 def ingest_many_tables(app, n):

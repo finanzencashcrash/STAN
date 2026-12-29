@@ -21,7 +21,7 @@ from ..ops.journal import fixed
 from ..ops.trust import DIRECT, LEVEL, ORDERED, below
 from ..services.reminders import RECUR, repeat_de
 from ..util import BERLIN, payload_hash
-from .google import GoogleError, GoogleUncertain, build_times, fmt_when
+from .google import CAL_MODE, GoogleError, GoogleUncertain, build_times, fmt_when
 from .web import WebError
 
 
@@ -506,6 +506,17 @@ def _gh_describe(app, a, scope):
             f"Suchanfrage: {a['query']}\nPersönliche Begriffe: {', '.join(terms)}\nDie Anfrage geht an api.github.com.")
 
 
+MODE_DE = {"voll": "wie deinen eigenen behandeln", "ansehen": "nur auf Nachfrage ansehen, ohne Erinnerungen", "ignorieren": "ganz ignorieren"}
+
+
+def _calendar_mode(app, a, scope):
+    try:
+        c = app.google.set_calendar(a["kalender"], a["modus"])
+    except GoogleError as exc:
+        raise OperationError(str(exc)) from exc
+    return OpResult({"kalender": c["name"], "modus": c["modus"], "gilt": f"dauerhaft: {MODE_DE[c['modus']]}"}, target_ref=f"kalender:{c['id']}")
+
+
 def register(ex) -> None:
     ex.register(Operation("github.search", {"type": "object", "additionalProperties": False, "required": ["query"],
                                             "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 200},
@@ -555,6 +566,10 @@ def register(ex) -> None:
         "location": {"type": "string", "maxLength": 300}, "description": {"type": "string", "maxLength": 4000},
         "reminder_min": {"type": "integer", "minimum": 0, "maximum": 10080},
         "repeat": {"enum": RECUR}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "repeat_until": DATE}
+    ex.register(Operation("calendar.mode", {"type": "object", "additionalProperties": False, "required": ["kalender", "modus"],
+                                            "properties": {"kalender": {"type": "string", "minLength": 1, "maxLength": 200}, "modus": {"enum": list(CAL_MODE)}}},
+                          _calendar_mode, roles={"owner", "runtime"}, approval=below(ORDERED), describe=lambda app, a, s: (f"Kalender „{a['kalender']}“ {MODE_DE[a['modus']]}", "Gilt, bis du etwas anderes sagst."),
+                          about=lambda a: f"kalender:{a['kalender'].lower()}", side_effects=["Einstellung"]))
     ex.register(Operation("calendar.create", {"type": "object", "additionalProperties": False,
                                               "required": ["title", "date"], "properties": ev},
                           _create, roles={"owner", "runtime", "system"}, approval=_event_approval, external=True, repeatable=True,  # schaut selbst nach, ob er schon steht

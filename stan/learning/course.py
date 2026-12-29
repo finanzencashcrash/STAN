@@ -25,7 +25,7 @@ RHYTHM = {"an": False, "minuten": 180, "von": "09:00", "bis": "20:00", "fragen":
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS courses (
          id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, title TEXT NOT NULL, document_id TEXT, goal TEXT NOT NULL DEFAULT '', exam TEXT NOT NULL DEFAULT '',
-         status TEXT NOT NULL DEFAULT 'aktiv', weight INTEGER NOT NULL DEFAULT 1, credit REAL NOT NULL DEFAULT 0, focus TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)""",
+         status TEXT NOT NULL DEFAULT 'aktiv', weight INTEGER NOT NULL DEFAULT 1, credit REAL NOT NULL DEFAULT 0, focus TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, halt INTEGER)""",
     """CREATE TABLE IF NOT EXISTS course_units (
          id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, nr INTEGER NOT NULL, chapter TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
          locators TEXT NOT NULL DEFAULT '[]', part INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'offen', explanation TEXT NOT NULL DEFAULT '', opened TEXT, source TEXT NOT NULL DEFAULT '')""",
@@ -115,6 +115,9 @@ class Courses:
                 if row := c.execute("SELECT value FROM meta WHERE key='lernen:takt'").fetchone():  # Fragen waren die Voreinstellung, nicht sein Wunsch
                     c.execute("UPDATE meta SET value=? WHERE key='lernen:takt'", (json.dumps({k: v for k, v in cell(row["value"], {}).items() if k != "art"}),))
 
+            if "halt" not in {r["name"] for r in c.execute("PRAGMA table_info(courses)")}:
+                c.execute("ALTER TABLE courses ADD COLUMN halt INTEGER")  # Einheit, bei der er bleiben will
+
     # ---------------- Einstellungen ----------------
     def rhythm(self) -> dict:
         r = self.db.one("SELECT value FROM meta WHERE key='lernen:takt'")
@@ -172,6 +175,30 @@ class Courses:
                 c.execute(f"UPDATE courses SET {', '.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), course["id"]))
         return self.get(course["id"], course["scope"])
 
+    def unit(self, c: dict, ref: str) -> dict | None:
+        """Eine Einheit nach Nummer, Titel oder Kapitel."""
+        real = [u for u in self.units(c) if u["status"] not in ("leer", "fehler")]
+        n = re.fullmatch(r"(?:einheit |lektion )?(\d+)", ref.strip().lower())
+        return real[int(n[1]) - 1] if n and 0 < int(n[1]) <= len(real) else next((u for u in real if self.in_focus({**c, "focus": [ref]}, u)), None)
+
+    def stay(self, c: dict, ref: str) -> dict:
+        """Bei einer Einheit bleiben, bis er weiter will. Was danach schon aufgeschlagen war, gilt wieder als nicht durchgenommen."""
+        u = self.unit(c, ref) if ref else next(iter(self.units(c, "dran")[-1:]), None)
+        if not u:
+            raise ValueError("Diese Einheit gibt es nicht")
+        with self.db.tx() as t:
+            t.execute("UPDATE courses SET halt=? WHERE id=?", (u["id"], c["id"]))
+            for x in self.units(c, "dran"):
+                if x["nr"] > u["nr"]:
+                    t.execute("UPDATE course_units SET status='bereit', opened=NULL WHERE id=?", (x["id"],))
+                    t.execute("UPDATE cards SET due=? WHERE unit_id=?", (LATER, x["id"]))
+            t.execute("DELETE FROM meta WHERE key='lernen:sofort' AND value=?", (str(c["id"]),))
+        return u
+
+    def go_on(self, c: dict) -> None:
+        with self.db.tx() as t:
+            t.execute("UPDATE courses SET halt=NULL WHERE id=?", (c["id"],))
+
     def only(self, scope: str, refs: list[str]) -> None:
         """Genau diese Kurse laufen, die übrigen pausieren. „alle“ = wieder alles abwechselnd."""
         ids = {c["id"] for c in self.list(scope)} if "alle" in refs else {int(r.upper().removeprefix("KU")) for r in refs}
@@ -192,6 +219,8 @@ class Courses:
     def prepare_ahead(self) -> None:
         """Für jeden aktiven Kurs die nächsten Einheiten vorbereiten lassen."""
         for c in self.list(status="aktiv"):
+            if c["halt"]:
+                continue
             if c["document_id"] and not self.units(c):
                 self.app.ledger.add("course", {"kurs": c["id"], "was": "zerlegen"}, priority=4, dedupe_key=f"kurs:{c['id']}:zerlegen")
                 continue
@@ -321,8 +350,8 @@ class Courses:
         return self.due(self._turn(able), skip)[0] if able else None
 
     def next_lesson(self, scope: str, only: int | None = None) -> str:
-        """Die nächste vorbereitete Einheit. Leer, wenn gerade keine bereit ist."""
-        ready = {c["id"]: u for c in self.list(scope) if (c["id"] == only if only else c["status"] == "aktiv")
+        """Die nächste vorbereitete Einheit. Leer, wenn gerade keine bereit ist oder er bei einer bleiben will."""
+        ready = {c["id"]: u for c in self.list(scope) if (c["id"] == only if only else c["status"] == "aktiv") and not c["halt"]
                  and (u := next((u for u in self.units(c, "bereit") if self.in_focus(c, u)), None))}
         text = ""
         if ready:
@@ -335,13 +364,13 @@ class Courses:
         """Jetzt lernen: die nächste Einheit, oder eine schon gelesene noch einmal (about: Nummer, Titel oder Kapitel)."""
         if about:
             for x in [c] if c else self.list(scope, "aktiv"):
-                real = [u for u in self.units(x) if u["status"] not in ("leer", "fehler")]
-                wanted = " ".join(about).strip().lower()
-                n = re.fullmatch(r"(?:einheit |lektion )?(\d+)", wanted)
-                u = real[int(n[1]) - 1] if n and 0 < int(n[1]) <= len(real) else next((u for u in real if self.in_focus({**x, "focus": about}, u)), None)
+                u = self.unit(x, " ".join(about)) or next((u for u in self.units(x) if u["status"] not in ("leer", "fehler") and self.in_focus({**x, "focus": about}, u)), None)
                 if u and u["status"] == "dran":
                     return self.shown(x, u)
                 if u and u["status"] == "bereit":
+                    if x["halt"]:  # er hat sie verlangt, also bleibt er ab jetzt dort
+                        with self.db.tx() as t:
+                            t.execute("UPDATE courses SET halt=? WHERE id=?", (u["id"], x["id"]))
                     return self.open(x, u)
                 if u:
                     key = f"kurs:{x['id']}:lektion{u['id']}:sofort"
@@ -349,6 +378,8 @@ class Courses:
                         self.app.ledger.add("course", {"kurs": x["id"], "einheit": u["id"], "sofort": True}, priority=2, dedupe_key=key)
                     return f"„{u['title']}“ bereite ich gerade vor, das dauert ein paar Minuten. Die Einheit kommt dann von selbst."
             return ""
+        for x in [c] if c else self.list(scope, "aktiv"):  # „nächste Einheit“ ist die Ansage, dass es weitergeht
+            self.go_on(x)
         if text := self.next_lesson(scope, c["id"] if c else None):
             self._meta("lernen:zuletzt", str(time.time()))
             return text
@@ -475,9 +506,10 @@ class Courses:
         k = self.db.one("SELECT COUNT(*) n, SUM(due<=?) d, SUM(reps>=2) s FROM cards WHERE course_id=? AND status='active' AND due<?", (_today().isoformat(), c["id"], LATER))
         chapters = list(dict.fromkeys(u["chapter"] for u in units if u["chapter"]))
         nxt = next((u for u in units if u["status"] in ("bereit", "offen") and self.in_focus(c, u)), None)
+        stay = next((u["title"] for u in units if u["id"] == c["halt"]), "")
         return {"kurs": c["kurs"], "titel": c["title"], "status": c["status"], "grundlage": c["document_id"] or "ohne Buch, aus dem Wissen des Modells (kann Fehler enthalten)", "ziel": c["goal"],
                 "einheiten": f"{sum(u['status'] == 'dran' for u in units)} von {len(real)} durchgenommen", "karten": k["n"], "davon_fällig": k["d"] or 0, "davon_sitzen": k["s"] or 0,
-                "nächste_einheit": nxt["title"] if nxt else "alles durchgenommen" if units else "Gliederung entsteht gerade", "wackelt": self.weak(c), "gewicht": c["weight"],
+                **({"bleibt_bei": f"{stay} (es kommt nichts Neues, bis er weiter will)"} if stay else {}), "nächste_einheit": nxt["title"] if nxt else "alles durchgenommen" if units else "Gliederung entsteht gerade", "wackelt": self.weak(c), "gewicht": c["weight"],
                 **({"prüfung": c["exam"], "tempo": self.pace(c)} if c["exam"] else {}), **({"nur_kapitel": c["focus"]} if c["focus"] else {}), **({"kapitel": chapters[:40]} if chapters else {}),
                 **({"dauer": d} if (d := self.duration(c)) and not c["exam"] else {}),
                 **({"nicht_vorbereitet": n} if (n := sum(u["status"] == "fehler" for u in units)) else {})}
@@ -485,7 +517,7 @@ class Courses:
     def duration(self, c: dict) -> str:
         """Wie lange der Rest beim jetzigen Takt dauert."""
         r, left = self.rhythm(), sum(self.in_focus(c, u) for u in self.units(c, "offen", "bereit"))
-        if not r["an"] or r["art"] != "einheiten" or not left or not c["document_id"] or c["status"] != "aktiv":
+        if not r["an"] or r["art"] != "einheiten" or not left or c["halt"] or not c["document_id"] or c["status"] != "aktiv":
             return ""
         a, b = (int(r[k][:2]) * 60 + int(r[k][3:]) for k in ("von", "bis"))
         share = c["weight"] / sum(x["weight"] for x in self.list(c["scope"], "aktiv"))

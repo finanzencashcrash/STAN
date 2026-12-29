@@ -65,6 +65,7 @@ REFS_SCHEMA = [
          created_at TEXT NOT NULL, UNIQUE(kind, ext_id))""",
     "CREATE INDEX IF NOT EXISTS ext_refs_kind ON ext_refs(kind, created_at)",
 ]
+CAL_MODES, CAL_MODE = "kalender:modus", ("voll", "ansehen", "ignorieren")
 PREFIX = {"mail": "M", "draft": "ENT", "event": "K"}
 
 
@@ -919,18 +920,43 @@ class Google:
         return {"message_id": d.get("id"), "thread_id": d.get("threadId")}
 
     # ---------------- Kalender ----------------
-    def calendars(self) -> list[dict]:
-        """Alle eingeblendeten Kalender (id, name, main). Ohne die Berechtigung dafür nur der eingestellte."""
+    def calendars(self, *modes: str) -> list[dict]:
+        """Die Kalender (id, name, main, modus) mit einem dieser Modi, ohne Angabe die, die zum Leben des Owners zählen.
+        voll: seine Termine, er wird daran erinnert. ansehen: nur, wenn er danach fragt. ignorieren: wird nicht gelesen.
+        Was er nur lesen darf, gehört jemand anderem und ist ohne andere Ansage „ansehen“. Was er sagt, gilt dauerhaft."""
+        row = self.app.db.one("SELECT value FROM meta WHERE key=?", (CAL_MODES,))
+        said = cell(row["value"], {}) if row else {}
+        out = [{**c, "modus": "voll" if c["main"] else said.get(c["id"]) or c["modus"]} for c in self._all_calendars()]
+        return [c for c in out if c["modus"] in (modes or ("voll",))]
+
+    def set_calendar(self, name: str, mode: str) -> dict:
+        """Einen Kalender dauerhaft einstellen. Was von ihm schon gemerkt ist, verschwindet mit."""
+        self._calendars, want = None, name.strip().lower()  # frisch nachsehen: Der Kalender kann gerade erst dazugekommen sein
+        every = [c for c in self.calendars(*CAL_MODE) if not c["main"]]
+        hits = [c for c in every if c["name"].lower() == want] or [c for c in every if want in c["name"].lower()]
+        if len(hits) != 1:
+            raise GoogleError(f"Einen Kalender „{name}“ gibt es {'mehrfach' if hits else 'nicht'}. Vorhanden: {', '.join(c['name'] for c in every) or 'nur der eigene Hauptkalender'}")
+        cal = hits[0]
+        with self.app.db.tx() as c:
+            row = c.execute("SELECT value FROM meta WHERE key=?", (CAL_MODES,)).fetchone()
+            c.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (CAL_MODES, json.dumps({**(cell(row["value"], {}) if row else {}), cal["id"]: mode}, ensure_ascii=False)))
+            if mode != "voll":
+                c.execute("DELETE FROM meta WHERE key='kalender:voraus'")
+                c.execute("DELETE FROM ext_refs WHERE kind='event' AND json_valid(data) AND json_extract(data, '$.calendar.id')=?", (cal["id"],))
+        return {**cal, "modus": mode}
+
+    def _all_calendars(self) -> list[dict]:
         if self._calendars and time.time() - self._calendars[0] < 3600:
             return self._calendars[1]
-        main = {"id": self.cfg.calendar_id, "name": "", "main": True}
-        out = [main]
+        out = [{"id": self.cfg.calendar_id, "name": "", "main": True, "modus": "voll"}]
         try:
             for c in self._req("GET", f"{CAL}/users/me/calendarList").get("items", []):
                 if c.get("primary") and self.cfg.calendar_id == "primary" or c["id"] == self.cfg.calendar_id:
                     continue
-                if c.get("selected") and "#weather" not in c["id"]:
-                    out.append({"id": c["id"], "name": c.get("summaryOverride") or c.get("summary", ""), "main": False})
+                if "#weather" not in c["id"]:
+                    mode = "ignorieren" if not c.get("selected") else "ansehen" if c.get("accessRole") in ("reader", "freeBusyReader") else "voll"
+                    out.append({"id": c["id"], "name": c.get("summaryOverride") or c.get("summary", ""), "main": False, "modus": mode})
         except GoogleNotConnected:
             raise
         except GoogleError as exc:
@@ -965,8 +991,9 @@ class Google:
                                                      "guests": [p["name"] for p in info["guests"]][:10], **({"calendar": cal} if cal and not cal["main"] else {})})
         return info
 
-    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 250) -> list[dict]:
-        """Termine aus allen Kalendern, nach Beginn sortiert."""
+    def events(self, start: datetime, end: datetime, query: str | None = None, max_results: int = 250, only: list[dict] | None = None) -> list[dict]:
+        """Seine Termine, nach Beginn sortiert, oder die aus bestimmten Kalendern (only)."""
+        cals = self.calendars() if only is None else only
         params = {"timeMin": start.astimezone(TZ).isoformat(), "timeMax": end.astimezone(TZ).isoformat(),
                   "singleEvents": "true", "orderBy": "startTime", "maxResults": max_results, "timeZone": "Europe/Berlin"}
         if query:
@@ -994,7 +1021,7 @@ class Google:
                 whole.append(False)
             return got
         out, seen, there = [], set(), set()
-        for e, cal in (x for part in self._each(read, self.calendars()) for x in part):
+        for e, cal in (x for part in self._each(read, cals) for x in part):
             info = self._event_info(e, cal)
             there.add(info["handle"])
             key = (e.get("iCalUID") or e["id"], info["start"])
@@ -1002,7 +1029,7 @@ class Google:
                 seen.add(key)
                 out.append(info)
         if all(whole):
-            self._tidy(start.astimezone(TZ), end.astimezone(TZ), there)
+            self._tidy(start.astimezone(TZ), end.astimezone(TZ), there, {c["id"] for c in cals})
         return sorted(out, key=lambda x: datetime.fromisoformat(x["start"]))[:max_results]
 
     def event_get(self, handle: str) -> dict:
@@ -1066,11 +1093,12 @@ class Google:
             with self.app.db.tx() as c:
                 c.executemany("UPDATE ext_refs SET data=json_set(data, '$.weg', 1) WHERE handle=?", [(h.upper(),) for h in handles])
 
-    def _tidy(self, start: datetime, end: datetime, there: set[str]) -> None:
+    def _tidy(self, start: datetime, end: datetime, there: set[str], read: set[str]) -> None:
         """Der Zeitraum ist vollständig gelesen: Was STAN dort noch kennt, der Kalender aber nicht mehr, wurde inzwischen gelöscht oder verschoben."""
         gone = []
         for r in self.app.db.query("SELECT handle, data FROM ext_refs WHERE kind='event' AND instr(data, '\"weg\"')=0"):
-            at = cell(r["data"], {}).get("start")
+            d = cell(r["data"], {})
+            at = d.get("start") if (d.get("calendar") or {}).get("id", self.cfg.calendar_id) in read else None
             if at and r["handle"] not in there and start <= datetime.fromisoformat(at) < end:
                 gone.append(r["handle"])
         self._vanished(gone)

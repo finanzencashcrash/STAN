@@ -6,6 +6,7 @@ from datetime import date, datetime
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import OWN, below, reviewed
+from ..ops.words import in_words
 
 CARD = {"type": "string", "pattern": r"^C\d{1,8}$"}
 
@@ -117,6 +118,15 @@ def _course_edit(app, a, scope):
     return OpResult(cs.overview(c), target_ref=c["kurs"])
 
 
+def _course_stay(app, a, scope):
+    cs, c = app.courses, _course(app, a, scope)
+    try:
+        u = cs.stay(c, " ".join(a.get("kapitel") or []))
+    except ValueError as exc:
+        raise OperationError(str(exc)) from exc
+    return OpResult({"kurs": c["title"], "bleibt_bei": u["title"], "gilt": "bis er weiter will (was=lernen). Von selbst kommt so lange keine neue Einheit"}, target_ref=c["kurs"])
+
+
 def _course_only(app, a, scope):
     """Nur diese Kurse laufen, die anderen pausieren (oder wieder alle)."""
     cs, all_ = app.courses, a["was"] == "alle"
@@ -140,7 +150,7 @@ def _course_was_right(app, a, scope):
     return OpResult({"korrigiert": app.learning.get(k)["question"]})
 
 
-COURSE = {"anlegen": _course_new, "aendern": _course_edit, "nur": _course_only, "alle": _course_only, "takt": _course_rhythm, "war_richtig": _course_was_right}
+COURSE = {"anlegen": _course_new, "bleiben": _course_stay, "aendern": _course_edit, "nur": _course_only, "alle": _course_only, "takt": _course_rhythm, "war_richtig": _course_was_right}
 
 
 def _course_change(app, a, scope):
@@ -188,11 +198,23 @@ def _course_remove(app, a, scope):
     return OpResult({"gelöscht": c["title"], "karten": app.courses.delete(c)}, target_ref=c["kurs"])
 
 
+def _less(a: dict) -> bool:
+    """Bremsen und anhalten wirkt sofort: Dafür noch ein „ja“ zu verlangen, hieße weitermachen, obwohl er Stopp gesagt hat."""
+    rest = {k for k, v in a.items() if v not in (None, "")} - {"was", "kurs"}
+    return a["was"] in ("bleiben", "war_richtig") or a["was"] == "takt" and (a.get("an") is False or rest == {"pause_bis"}) or a["was"] == "aendern" and a.get("status") == "pausiert" and rest == {"status"}
+
+
+def _course_describe(app, a, scope):
+    what = {"anlegen": f"Lernkurs „{a.get('titel', '')}“ anlegen", "aendern": "Lernkurs ändern", "nur": "Nur noch diese Lernkurse", "alle": "Wieder alle Lernkurse", "takt": "Takt beim Lernen ändern"}
+    name = next((c["title"] for c in app.courses.list(scope) if c["kurs"] == str(a.get("kurs", "")).upper()), "")
+    return what.get(a["was"], "Lernkurs ändern") + (f": {name}" if name else ""), in_words({k: v for k, v in a.items() if k not in ("was", "kurs")})
+
+
 def register(ex) -> None:
     ex.register(Operation("learning.course", {
         "type": "object", "additionalProperties": False, "required": ["was"],
-        "properties": {"was": {"enum": ["anlegen", "aendern", "nur", "alle", "takt", "war_richtig"]}, "kurs": KU, **COURSE_ARGS}},
-        _course_change, roles={"owner", "runtime"}, approval=reviewed(lambda app, a, scope: a["was"] != "war_richtig"), side_effects=["Lernkurs"]))
+        "properties": {"was": {"enum": ["anlegen", "bleiben", "aendern", "nur", "alle", "takt", "war_richtig"]}, "kurs": KU, **COURSE_ARGS}},
+        _course_change, roles={"owner", "runtime"}, approval=reviewed(lambda app, a, scope: not _less(a)), describe=_course_describe, side_effects=["Lernkurs"]))
     ex.register(Operation("learning.course_remove", {
         "type": "object", "additionalProperties": False, "required": ["kurs"], "properties": {"kurs": KU}},
         _course_remove, roles={"owner", "runtime"}, approval=reviewed(), describe=_course_gone, side_effects=["Lernkurs löschen"]))

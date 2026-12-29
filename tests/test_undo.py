@@ -57,6 +57,7 @@ def state(e) -> dict:
     for t in [t for t in undo.ROWS if t != "meta"]:
         out[t] = [tuple(r) for r in app.db.query(f"SELECT rowid, * FROM {t} ORDER BY rowid")]
     out["takt"] = app.courses.rhythm()
+    out["kalender"] = [(r["value"]) for r in app.db.query("SELECT value FROM meta WHERE key LIKE 'kalender:modus'")]
     out["dokumente"] = [{k: m.get(k) or None for k in ("document_id", *undo.CARD)} for m in app.documents.look("owner").all if not m.get("hidden")]
     out["suche"] = sorted({(r["document_id"]) for r in app.search("owner").conn.execute("SELECT document_id FROM chunks WHERE status='active' AND document_id IS NOT NULL")})
     out["mails"] = {k: sorted(m["labelIds"]) for k, m in g.messages.items()}
@@ -120,6 +121,7 @@ def _made(e):
 
 # Aktion -> (vorbereiten, Eingaben aus dem Vorbereiteten)
 CASES = {
+    "calendar.mode": (lambda e: e.g.calendars.append({"id": "fam", "summary": "Familie", "selected": True}), lambda x: {"kalender": "Familie", "modus": "ignorieren"}),
     "calendar.create": (None, lambda x: {"title": "Kino", "date": day(3), "start": "20:00", "end": "22:00"}),
     "calendar.update": (None, lambda x: {"event": "K1", "start": "11:00", "location": "Kiel", "title": "Zahnarzt neu"}),
     "calendar.delete": (None, lambda x: {"event": "K1"}),

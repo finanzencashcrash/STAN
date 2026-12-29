@@ -31,12 +31,12 @@ KEEP_DAYS, KEEP = 60, 2000
 # Tabellen, deren Zeilen mitgeschrieben werden -> Dienst, der sie anlegt
 ROWS = {"reminders": "reminders", "checks": "checks", "applications": "applications", "contracts": "contracts", "bookings": "contracts",
         "courses": "learning", "course_units": "learning", "cards": "learning", "card_reviews": "learning", "lessons": "selfcheck", "meta": "learning"}
-SETTINGS = ("lernen:",)  # aus meta nur echte Einstellungen, keine Zähler und Merker
+SETTINGS = ("lernen:", "kalender:modus")  # aus meta nur echte Einstellungen, keine Zähler und Merker
 MOVING = {"next_ts", "last_ts", "last_result", "last_hash", "runs", "fails", "sent_count", "erinnert", "letzte"}  # ändert STAN laufend selbst, das ist kein Widerspruch
 CARD = ("title", "aliases", "doc_type", "hidden", "superseded_by", "supersedes")  # was an der Karteikarte eines Dokuments umkehrbar ist
 
 WHAT = {
-    "calendar.create": "Termin eingetragen", "calendar.update": "Termin geändert", "calendar.delete": "Termin gelöscht",
+    "calendar.mode": "Kalender eingestellt", "calendar.create": "Termin eingetragen", "calendar.update": "Termin geändert", "calendar.delete": "Termin gelöscht",
     "mail.draft": "Entwurf geschrieben", "mail.draft_delete": "Entwurf gelöscht", "mail.mark": "Mails markiert", "mail.trash": "Mails in den Papierkorb",
     "mail.trash_senders": "Werbung in den Papierkorb", "mail.import_attachment": "Anhang übernommen",
     "document.create": "Datei erstellt", "document.edit": "Dokument geändert", "document.hide": "Dokument entfernt oder zurückgeholt", "document.ingest": "Dokument aufgenommen",

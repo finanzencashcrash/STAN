@@ -259,8 +259,8 @@ def _working_files(app, docs: list[str], report: str) -> list[str]:
     return [d for d in raw if done and not re.search(rf"\b{d}\b", report) and str(kinds[d].get("title") or d) not in report]
 
 
-def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> None:
-    """Bericht an den Owner. done: Der Auftrag ist fertig, sonst hält er an. whole: Was daliegt, ist fertig. Halbfertiges geht nie mit, es sähe sonst aus wie das Ergebnis."""
+def outgoing(app, p: dict, text: str, name: str, whole: bool = True) -> tuple[str, list, list[str]]:
+    """Was von einem Lauf rausgeht, ob Auftrag oder wiederkehrende Aufgabe: der Bericht, die geprüften Dateien und ihre Kennungen. whole: Was daliegt, ist fertig. Halbfertiges geht nie mit, es sähe sonst aus wie das Ergebnis."""
     files, seen = files_of(app, p)
     if not whole:
         text += f"\n\nAngefangen, aber noch nicht fertig und deshalb nicht mitgeschickt: {', '.join(f[0] for f in files)}." if files else ""
@@ -274,10 +274,16 @@ def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> 
         text += "\n\nBitte prüfen:\n" + "\n".join(f"• {x}" for x in missing)
     if whole and (odd := {d: x for d, x in _faulty(app, p, hard=False).items() if d in seen}):
         text += "\n\nBitte prüfen:\n" + "\n".join(f"• {(app.documents.manifest('owner', d) or {}).get('title', d)} [{d}]: {', '.join(x[:3])}" for d, x in odd.items())
+    files, note = bundled(files, name)
+    return "\n\n".join(x for x in (text, note) if x), files, seen
+
+
+def _deliver(app, p: dict, text: str, done: bool = True, whole: bool = True) -> None:
+    """Bericht an den Owner. done: Der Auftrag ist fertig, sonst hält er an."""
+    text, files, seen = outgoing(app, p, text, title(p), whole)
     if not done:
         text += "\n\nDer Stand ist gespeichert. „Mach weiter“, und ich setze genau dort fort."
-    files, note = bundled(files, title(p))
-    text = "\n\n".join(x for x in (text, note, open_approvals(app, p)) if x)
+    text = "\n\n".join(x for x in (text, open_approvals(app, p)) if x)
     conv = app.sessions.get(p["conv_id"]) if p.get("conv_id") else None
     if conv:
         app.sessions.add(conv.conv_id, "assistant", text, {"announce": False, "actions": [

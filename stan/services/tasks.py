@@ -145,7 +145,7 @@ def _work_list(r: Run) -> None:
 @handles("check_run")
 def _check(r: Run) -> None:
     from .checks import step
-    more, msg, files = step(r.app, r.payload, r.beat, r.save)
+    more, msg, files = step(r.app, r.payload, r.beat, r.save, lambda: r.app.ledger.waiting(r.task.task_id))
     r.more(more, {"notified": bool(msg)})
     check = r.app.checks.get(r.payload["check_id"])
     known = check and check.get("conv_id") and r.app.sessions.get(check["conv_id"])  # steht schon in dem Gespräch, in dem die Prüfung angelegt wurde

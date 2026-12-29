@@ -27,7 +27,8 @@ from ..ops.ledger import LeaseLost
 from ..ops.work import step as in_one
 from ..retrieval.apply import related
 from ..util import BERLIN, clip, iso, sha256_bytes
-from .job import files_of, new_state, open_approvals, round_
+from . import known
+from .job import new_state, open_approvals, outgoing, round_
 from .round import RULES, Kind
 
 log = logging.getLogger("stan.checks")
@@ -165,6 +166,8 @@ class Checks:
         self.app = app
         with app.db.tx() as c:
             c.execute(SCHEMA_SQL)
+            c.execute(known.SEEN_SQL)
+            c.execute("UPDATE checks SET last_result=NULL, last_ts=NULL WHERE last_result LIKE 'Skill % gestartet'")  # sagte nichts über die Aufgabe
             c.execute("CREATE TABLE IF NOT EXISTS check_proposal (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL, ts INTEGER NOT NULL)")
 
     # ---------------- Verwaltung ----------------
@@ -222,6 +225,8 @@ class Checks:
             t.execute("UPDATE checks SET title=?, instruction=?, schedule=?, notify=?, skill=?, status=?, next_ts=?, fails=0 WHERE id=?",
                       (a.get("title") or c["title"], a.get("instruction") or c["instruction"], json.dumps(s),
                        a.get("notify") or c["notify"], (a["skill"] or None) if "skill" in a else c["skill"], status, nxt, cid))
+            if a.get("instruction") and a["instruction"] != c["instruction"]:  # anderer Auftrag: Was früher nicht passte, kann jetzt passen
+                t.execute("DELETE FROM check_seen WHERE check_id=?", (cid,))
         return self.get(cid)
 
     def line(self, c: dict) -> str:
@@ -297,6 +302,7 @@ SYSTEM = """Du bist STAN und führst für {owner} eine wiederkehrende Prüfaufga
 Regeln:
 """ + RULES + "\n" + REPORT + """
   Nur wenn dir beim Prüfen eine weitere wiederkehrende Prüfung klar fehlt, ergänze "suggest".
+- Das ist ein Lauf einer Aufgabe, die es schon gibt: Führ sie jetzt aus, leg sie nicht an und ändere sie nicht.
 - Lege nichts doppelt an: Was laut letztem Ergebnis schon erledigt ist (Entwurf, Erinnerung), nicht wiederholen."""
 # Mitdenken (ahead.py) sieht nur kurz nach und soll dafür nicht den ganzen Arbeitsspeicher füllen
 LOOK = """Du siehst für {owner} etwas nach. Niemand liest mit, du arbeitest selbstständig und änderst nichts.
@@ -322,7 +328,7 @@ def report_schema(max_chars: int = 3500, suggest: bool = False) -> dict:
         "action": {"const": "report"}, "relevant": {"type": "boolean"}, "text": {"type": "string", "maxLength": max_chars}, **({"suggest": SUGGEST} if suggest else {})}}
 
 
-CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True), limits=LIMITS, rounds=12, without=frozenset({"work_list"}))
+CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True), limits=LIMITS)
 
 
 def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", evidence: str = "") -> dict:
@@ -491,7 +497,16 @@ def _went_wrong(app, c: dict, text: str, why: str, manual: bool) -> str | None:
     return in_one(app, f"prüfung {c['id']}", do)
 
 
-def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
+# Die Aufgabe führt, der Ablauf ist ihr Werkzeug. Bis Dezember 2026 bekam der Ablauf den Auftrag selbst als Eingabe: „Such Stellen“ kam als Stellenanzeige an, gesucht wurde nie
+WITH_SKILL = """<ablauf name="{name}">
+Zweck: {goal}
+Eingabe: {input}
+</ablauf>
+Dieser gespeicherte Ablauf gehört zur Aufgabe. Die Aufgabe selbst erledigst du: suchen, nachsehen, vergleichen, eintragen. Den Ablauf benutzt du für das, was dabei herauskommt:
+alles zusammen an work_list mit ablauf „{name}“, bei einem einzigen Eintrag skill_run. Ist nichts herausgekommen, wofür er gebraucht wird, läuft er nicht, und du berichtest das."""
+
+
+def step(app, p: dict, heartbeat, save, others=None) -> tuple[bool, str | None, list]:
     """Eine Runde eines Laufs; der Stand liegt in p["run"]. (geht weiter, Meldung, Dateien). Nach dem dritten Fehler in Folge eine Meldung."""
     c, manual = app.checks.get(p["check_id"]), bool(p.get("manual"))
     if not c or (c["status"] != "active" and not manual):
@@ -505,29 +520,33 @@ def step(app, p: dict, heartbeat, save) -> tuple[bool, str | None, list]:
                 return False, f"Prüfung „{c['title']}“: Skill {c['skill']} gibt es nicht mehr.", []
             if sk.get("kind") == "programm":
                 return _program(app, c, sk, manual, heartbeat)
-            if not sk.get("kind"):
-                app.ledger.add("skill_run", {"name": c["skill"], "input": c["instruction"], "documents": [], "conv_id": c["conv_id"]},
-                               priority=4)
-                app.checks.record(c["id"], f"Skill {c['skill']} gestartet")
-                return False, None, []
-            from .learn import part_text
-            extra = part_text(sk, 1, None, 8000, app.cfg.pc.enabled)
-        p["run"] = new_state(f"Prüfaufgabe „{c['title']}“: {c['instruction']}{last_time(c)}", foreign=True, extra=extra)
+            if sk.get("kind"):
+                from .learn import part_text
+                extra = part_text(sk, 1, None, 8000, app.cfg.pc.enabled)
+            else:
+                extra = WITH_SKILL.format(name=c["skill"], goal=clip(sk.get("goal") or sk.get("title") or "", 300), input=clip(sk.get("input") or "Text oder Link", 200))
+        p["run"] = new_state(f"Prüfaufgabe „{c['title']}“: {c['instruction']}{last_time(c)}", foreign=True, extra=extra, aufgabe=c["id"])
     run = p["run"]
     try:
-        d = round_(app, run, CHECK, heartbeat, save)
+        d = round_(app, run, CHECK, heartbeat, save, others=others)
     except (LLMBusy, LLMUnavailable, LeaseLost):
         raise  # Modell belegt oder weg ist kein Fehler der Prüfung: später hier weiter
     except Exception as exc:
         return False, _went_wrong(app, c, f"Prüfung „{c['title']}“ scheitert: {str(exc)[:200]}", str(exc), manual), []
     if d is None:
+        app.selfcheck.review(run)
         return True, None, []
     res = {**d, "actions": [a for a in run.get("did", []) if a["status"] != "wartet"], "ask": open_approvals(app, run)}
+    if not (d.get("unfinished") or d.get("forced")):  # erst jetzt: Ein abgebrochener Lauf hat nichts erledigt, seine Funde müssen beim nächsten Mal wieder auftauchen
+        known.remember(app, c["id"], run)
+    files = []
+    if res["relevant"] or res["actions"]:
+        res["text"], files, _ = outgoing(app, run, res["text"], c["title"], whole=not d.get("unfinished"))
     msg = _settled(app, c, res, manual, bool(d.get("unfinished")))
     if msg and c.get("conv_id") and app.sessions.get(c["conv_id"]):
         # im Verlauf, damit „mach das“ oder „schreib ihm“ danach Bezug hat
         app.sessions.add(c["conv_id"], "assistant", msg, {"actions": res["actions"], "announce": False})
-    return False, msg, files_of(app, run)[0] if msg else []
+    return False, msg, files if msg else []
 
 
 # ---------------- Operationen (Executor: Audit, STOP) ----------------
@@ -550,11 +569,27 @@ def register(ex) -> None:
             raise OperationError(str(exc)) from exc
         return OpResult({"id": c["id"], "title": c["title"], "status": c["status"]}, target_ref=f"check:{c['id']}")
 
+    def _said(app, a, scope) -> tuple[str, str]:
+        """Die Aufgabe, wie sie danach aussieht, in ganzen Sätzen."""
+        c = app.checks.get(a["id"]) if a.get("id") else None
+        name = a.get("title") or (c or {}).get("title") or "Prüfaufgabe"
+        if a.get("action") in ("delete", "pause", "resume"):
+            return f"Wiederkehrende Aufgabe „{name}“ " + {"delete": "löschen", "pause": "anhalten", "resume": "wieder laufen lassen"}[a["action"]], ""
+        try:
+            plan = describe(schedule_of(a, (c or {}).get("schedule")))
+        except CheckError as exc:
+            raise OperationError(str(exc)) from exc
+        skill = a["skill"] if "skill" in a else (c or {}).get("skill")
+        always = (a.get("notify") or (c or {}).get("notify")) == "always"
+        return (f"Wiederkehrende Aufgabe „{name}“ {'ändern' if c else 'anlegen'}" if a.get("kind") != "once" else f"Auftrag „{name}“ für später", "\n".join(x for x in (
+            f"Wann: {plan}", f"Was ich dann mache: {a.get('instruction') or (c or {}).get('instruction')}", f"Dabei benutze ich den Ablauf „{skill}“." if skill else "",
+            "Ich melde mich jedes Mal." if always else "Ich melde mich, wenn es etwas zu berichten gibt.") if x))
+
     ex.register(Operation("check.create", {
         "type": "object", "additionalProperties": False, "required": ["title", "instruction", "kind"],
         "properties": {**PROPS, "conv_id": {"type": "string"}}},
-        _create, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Prüfaufgabe anlegen"]))
+        _create, roles={"owner", "runtime"}, approval=reviewed(), describe=_said, side_effects=["Prüfaufgabe anlegen"]))
     ex.register(Operation("check.update", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {**PROPS, "id": {"type": "integer"}, "action": {"enum": ["change", "pause", "resume", "delete"]}}},
-        _update, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Prüfaufgabe ändern"]))
+        _update, roles={"owner", "runtime"}, approval=reviewed(), describe=_said, side_effects=["Prüfaufgabe ändern"]))

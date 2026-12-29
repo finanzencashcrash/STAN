@@ -7,6 +7,7 @@ from datetime import date
 
 from ..ops.executor import Operation, OperationError, OpResult
 from ..ops.trust import DIRECT, ORDERED, below, reviewed
+from ..ops.words import plain
 from .applications import STATES
 from .contracts import CATEGORIES
 
@@ -124,7 +125,7 @@ CONTRACT = {"nr": {"type": "string", "pattern": r"^[Vv]\d{1,6}$"}, "document_id"
 def register(ex) -> None:
     for name, fn, args, extra in (("application.write", _application, APPLICATION, []), ("contract.write", _contract, CONTRACT, ["auswerten"])):
         ex.register(Operation(name, {"type": "object", "additionalProperties": False, "required": ["was"], "properties": {"was": {"enum": [*extra, "eintragen", "aendern", "loeschen"]}, **args}},
-                              fn, roles={"owner", "runtime"}, approval=below(ORDERED), describe=lambda app, a, scope, what=name: (f"{what}: {a['was']}", json.dumps(a, ensure_ascii=False)), side_effects=[name]))
+                              fn, roles={"owner", "runtime"}, approval=below(ORDERED), describe=lambda app, a, scope, what=name: (f"{plain(what, a)[0]}: {a['was']}", plain(what, a)[1]), side_effects=[name]))
     ex.register(Operation("self.update", {"type": "object", "additionalProperties": False, "properties": {}}, _update, roles={"owner", "runtime"}, approval=below(DIRECT),
                           describe=lambda app, a, scope: ("STAN aktualisieren und neu starten", "Holt die neue Fassung vom eigenen Repository."), side_effects=["Neustart"]))
     ex.register(Operation("self.forget_lesson", {"type": "object", "additionalProperties": False, "required": ["nr"], "properties": {"nr": {"type": "integer", "minimum": 1}}},

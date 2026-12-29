@@ -268,6 +268,9 @@ Trägt STAN einen Termin ein oder verschiebt ihn, sieht er, was zur selben Zeit 
 **Gäste** (`calendar_guests`): „Lade Nina zum Termin am Freitag ein“, „lade Tom wieder aus“, „sag für das Treffen am Montag zu“ (oder ab, oder vielleicht). Google verschickt die Einladung per Mail,
 deshalb fragt STAN vorher nach. Verschiebt oder löscht er einen Termin mit Gästen, sagt er dir, dass sie davon noch nichts wissen.
 
+**Fremde Kalender** (`calendar_setup`): Kalender, die du nur lesen darfst, gehören jemand anderem. STAN erinnert daraus an nichts und sieht nur hinein, wenn du danach fragst.
+„Ignorier den Kalender von Kim“ gilt dauerhaft, „behandle den Uni-Kalender wie meinen eigenen“ schaltet Erinnerungen dafür ein, „welche Kalender beachtest du?“ zeigt alle.
+
 **Weiterleiten**: „Leite die Mail von der Uni an Nina weiter“ nimmt den Text mit seiner Gestaltung und alle Anhänge mit. Davor steht nur, was du dazu sagen willst. Gesendet wird erst nach deinem „ja“.
 
 ## Lernkurse (lernkurs)
@@ -281,6 +284,7 @@ deshalb fragt STAN vorher nach. Verschiebt oder löscht er einen Termin mit Gäs
 - **Von selbst:** Zu Beginn alle drei Stunden die nächste Einheit, zwischen 9 und 20 Uhr. „Jeden Morgen um 8 eine“, „alle 30 Minuten“, „nur Mo bis Fr“, „Pause bis Montag“.
   „Frag mich dazwischen auch ab“ mischt Fragen zu schon Gelerntem dazu, „nur noch Einheiten“ stellt das wieder ab.
 - **Auf Zuruf:** „Nächste Einheit“, „Einheit 4 noch einmal“, „das mit dem Puffer verstehe ich nicht“, „mach mir ein Skript aus allem bisher“ (PDF).
+- **„Bleib bei Einheit 1“** hält den Kurs dort an, bis du „weiter“ sagst. Von selbst kommt dann nichts mehr, auch keine Frage zu Späterem. Bremsen, Pausieren und Abstellen gelten sofort, ohne „ja“.
 - **Mehrere Kurse** wechseln sich ab. „Ab jetzt nur Projektmanagement und Spanisch“ pausiert die übrigen, „wieder alles abwechselnd“ holt sie zurück, „Spanisch doppelt so oft“ geht auch.
 - Beim Abfragen kommt nicht Gewusstes schneller wieder, vor der Prüfung alles noch einmal. Reicht der Takt nicht bis zur Prüfung, sagt STAN das.
 - Kurse aus der Zeit davor (kurze Erklärung und Fragen) beginnen nach der Aktualisierung einmal von vorn als Unterricht. Die alten Karten ruhen, gelöscht wird nichts.
@@ -894,7 +898,12 @@ War der PC da aus, beginnt er beim nächsten Start.
 **Immer wieder:** Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
 Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
 Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, jedes N-te Mal (alle 3 Tage, alle 6 Monate), Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
-einen Skill oder ein behaltenes Programm starten. Ein Programm läuft ganz ohne Modell, also in Sekunden; gibt es nichts aus, bleibt STAN still. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
+ein behaltenes Programm starten. Ein Programm läuft ganz ohne Modell, also in Sekunden; gibt es nichts aus, bleibt STAN still. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
+
+- **Mit einem Ablauf dabei** (zum Beispiel „bewerbung“): Der Auftrag führt, der Ablauf ist sein Werkzeug. STAN sucht zuerst und gibt dann das Gefundene gesammelt an den Ablauf.
+- **Neu oder schon bekannt** entscheidet das Programm, nicht das Modell (`stan/services/known.py`): Jeder Suchtreffer wird mit den Dokumenten verglichen, die im Auftrag stehen, mit dem laufenden
+  Lauf und mit früheren, zu Ende gebrachten Läufen. Bekanntes ist danach eine Zeile. Hat sich ein Treffer geändert oder änderst du den Auftrag, gilt er wieder als neu.
+- **Gelesen wird einmal.** Steht ein Text noch da, wird er nicht wieder geholt; aus einer früheren Runde noch genau einmal, danach nur gezielt nach Wörtern. Gelesenes legt das Programm im Wortlaut ab.
 
 Chat: `/checks` (Liste), `/checks jetzt 1`, `/checks pause 1`, `/checks weiter 1`, `/checks löschen 1`, oder einfach
 in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich immer“ geht auch). Ein Lauf kann eine

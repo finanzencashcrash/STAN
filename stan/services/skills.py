@@ -44,6 +44,7 @@ NOT_A_STEP = {
                     "Löschen gehört nicht in eine feste Kette"),
     **dict.fromkeys(["skill_run", "skill_list", "skill_show", "skill_learn", "skill_write", "skill_save", "skill_edit", "skill_edit_step", "check_create", "check_list", "check_change", "check_run",
                      "keep_working", "work_list", "background_tasks", "selbstkontrolle", "research", "quiz_start", "lernkurs", "lebensplan"], "eigener Lauf oder Verwaltung von STAN selbst"),
+    "calendar_setup": "einmal eingestellt, gilt es für alles",
     "browser": "braucht mehrere Handgriffe hintereinander, je nachdem, was die Seite zeigt: gehört in einen Auftrag",
     "rueckgaengig": "was zurück soll, sagt der Owner im Gespräch",
     "nachdenken": "gehört in ein Gespräch oder einen Auftrag, dort liegt das Ganze vor",

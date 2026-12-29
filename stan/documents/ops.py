@@ -475,13 +475,26 @@ def _edit_word(app, args, scope, m: dict):
     return OpResult({"document_id": r.document_id, "datei": m["filename"], "ersetzt": m["document_id"]}, target_ref=f"documents/manifests/{r.document_id}.yaml")
 
 
+def _same_place(text: str, want: str) -> tuple[int, int] | None:
+    """Dieselbe Stelle, nur anders umbrochen: Wer ein PDF liest, sieht Zeilenenden, getrennte Wörter und keine Auszeichnung. Nur, wenn sie eindeutig ist."""
+    letters = [(c, i) for i, c in enumerate(text) if not (c.isspace() or c in "-\u00ad\u2010\u2011*_")]
+    flat, look = "".join(c for c, _ in letters), "".join(c for c in want if not (c.isspace() or c in "-\u00ad\u2010\u2011*_"))
+    if len(look) < 12 or flat.count(look) != 1:
+        return None
+    k = flat.index(look)
+    return letters[k][1], letters[k + len(look) - 1][1] + 1
+
+
 def apply_edits(text: str, args: dict, gap: str = "\n\n") -> str:
     """Stellen wörtlich ersetzen und anhängen. Passt eine Stelle nicht, wird gar nichts geändert."""
     missing = []
     for e in args.get("ersetzen") or []:
-        if e["alt"] not in text:
+        if e["alt"] in text:
+            text = text.replace(e["alt"], e["neu"], 1)
+        elif at := _same_place(text, e["alt"]):
+            text = text[:at[0]] + e["neu"] + text[at[1]:]
+        else:
             missing.append(e["alt"][:120])
-        text = text.replace(e["alt"], e["neu"], 1)
     if missing:
         raise OperationError("Nichts geändert. Diese Stellen stehen so nicht im Dokument: " + " | ".join(missing) + ". Erst lesen, dann wörtlich abschreiben")
     if args.get("anhaengen"):
