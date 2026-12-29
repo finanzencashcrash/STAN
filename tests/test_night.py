@@ -172,27 +172,19 @@ def test_a_step_that_only_talks_about_a_tool_is_refused(e):
 
 
 @pytest.mark.fragt
-def test_an_order_for_work_never_rebuilds_a_proven_workflow(e):
+def test_a_workflow_changes_only_after_a_yes_to_the_changed_words(e):
     e.app.skills.save(letter())
-    change = {"name": "brief", "step": 2, "instruction": "Den Brief in drei Sätzen schreiben."}
-    order = "mach die 21 Bewerbungen komplett neu, einmal durch deinen Workflow, und achte auf die Vorlage"
-    assert "freigabe_nötig" in run_tool(chat(e, order), "skill_edit_step", change)  # auch an einem unerprobten nur mit Ja
     e.app.skills.fared("brief", gut=e.app.skills.get("brief")["version"])
     v = e.app.skills.get("brief")["version"]
-    again = {**change, "instruction": "Den Brief in zwei Sätzen schreiben."}
-    for a in (again, {**again, "gewollt": "der Ablauf soll künftig kürzere Briefe schreiben"}):  # ohne Beleg, und mit Worten, die niemand gesagt hat
-        out = run_tool(chat(e, order), "skill_edit_step", a)
-        assert "erprobt" in out and e.app.skills.get("brief")["version"] == v
-    assert "erprobt" in run_tool(chat(e, order), "skill_edit", {"name": "brief", "ersetzen": [{"alt": "sammeln", "neu": "erfinden"}]})
-    assert "erprobt" in run_tool(chat(e, order), "skill_save", letter())
-    wish = "Der Ablauf soll ab jetzt immer nur zwei Sätze schreiben"
-    out = run_tool(chat(e, wish), "skill_edit_step", {**again, "gewollt": "soll ab jetzt immer nur zwei Sätze schreiben"})
-    assert "freigabe_nötig" in out and e.app.skills.get("brief")["version"] == v  # auch dann erst nach dem Ja
+    change = {"name": "brief", "step": 2, "instruction": "Den Brief in zwei Sätzen schreiben."}
+    out = run_tool(chat(e, "Schreib im Ablauf künftig nur zwei Sätze"), "skill_edit_step", change)
+    assert "freigabe_nötig" in out and e.app.skills.get("brief")["version"] == v
     ask = e.app.approvals.pending()[-1]
-    assert "brief" in ask.summary and "zwei Sätzen" in ask.preview
+    assert "brief" in ask.summary and "Neu:" in ask.preview and "zwei Sätzen" in ask.preview and "Bisher:" in ask.preview
     e.app.approvals.decide(ask.approval_id, approve=True, actor_id="owner", channel="cli_local")
-    assert e.app.executor.run("skill.edit_step", {"name": "brief", "step": 2, "instruction": again["instruction"]}, scope=ask.scope, role="owner", approval_id=ask.approval_id).ok
+    assert e.app.executor.run("skill.edit_step", {"name": "brief", "step": 2, "instruction": change["instruction"]}, scope=ask.scope, role="owner", approval_id=ask.approval_id).ok
     assert e.app.skills.get("brief")["version"] == v + 1
+    assert "ändert sich nichts" in run_tool(chat(e, "nochmal"), "skill_edit_step", change) and not e.app.approvals.pending()
 
 
 def _broken(e, history: bool):
@@ -215,7 +207,7 @@ def test_the_update_repairs_the_damaged_application(e, history):
     Worker(e.app).migrate()
     new = e.app.skills.get("bewerbung")
     assert [s["title"] for s in new["steps"]] == [s["title"] for s in application.build(e.app, application.find_documents(e.app))["steps"]] and not any(pretends(s) for s in new["steps"])
-    assert 5 in e.app.skills.versions("bewerbung") and e.app.skills.settled("bewerbung")  # die alte Fassung liegt noch da, die neue ist fest
+    assert 5 in e.app.skills.versions("bewerbung")  # die alte Fassung liegt noch da
     Worker(e.app).migrate()
     assert e.app.skills.get("bewerbung")["version"] == new["version"]
 

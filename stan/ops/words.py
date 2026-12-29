@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from difflib import SequenceMatcher
+
 from .undo import WHAT
 
 NAMES = {"title": "Titel", "titel": "Titel", "instruction": "Auftrag", "text": "Text", "name": "Name", "when": "Wann", "wann": "Wann", "date": "Tag", "time": "Uhrzeit", "repeat": "Wiederholung", "repeat_until": "Bis",
@@ -25,3 +28,20 @@ def in_words(args: dict) -> str:
 def plain(name: str, args: dict) -> tuple[str, str]:
     """Für jede Aktion, die sich nicht selbst beschreibt."""
     return WHAT.get(name, name.replace(".", " ")), in_words(args)
+
+
+def changed(old: str, new: str, around: int = 8) -> str:
+    """Was an einem Text anders wird, Stelle für Stelle mit ein paar Wörtern davor und danach. Leer: nichts. Wer ein Wort ändern lässt, soll nicht zwei Seiten vergleichen müssen."""
+    if old.strip() == new.strip():
+        return ""
+    a, b = re.findall(r"\S+\s*", old), re.findall(r"\S+\s*", new)
+    m = SequenceMatcher(None, [x.strip() for x in a], [x.strip() for x in b], autojunk=False)
+    spots = [g for g in m.get_grouped_opcodes(around) if any(o[0] != "equal" for o in g)]
+    if not spots:
+        return "Nur Absätze und Leerzeichen."
+    if len(spots) > 8 or m.ratio() < 0.4:
+        return new.strip()
+
+    def cut(words: list[str], i: int, j: int) -> str:
+        return f"{'… ' if i else ''}{' '.join(''.join(words[i:j]).split())}{' …' if j < len(words) else ''}" if j > i else "(nichts)"
+    return "\n\n".join(f"Bisher: {cut(a, g[0][1], g[-1][2])}\nNeu: {cut(b, g[0][3], g[-1][4])}" for g in spots)

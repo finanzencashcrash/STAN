@@ -34,11 +34,10 @@ from .known import Known
 
 log = logging.getLogger("stan.job")
 
-MAX_ROUNDS, ROUND_STEPS = 40, 16
+ROUND_STEPS = 16
 SHARE_S = 300  # wartet etwas anderes, macht eine Runde nach dieser Zeit Platz
 # Zusammen höchstens die Hälfte des Arbeitsspeichers (16k), damit je Runde mehrere Ergebnisse Platz haben
 NOTES_CHARS, LOG_CHARS, TALK_CHARS, RESULT_TOKENS, NOTE_TOKENS, STEP_TOKENS, LONG_STEP_TOKENS = 7000, 3000, 2400, 3600, 1700, 4200, 7000
-LIMITS = {"mail_draft": 80, "set_reminder": 50, "kairos_capture": 50}
 # Alles, was STAN kann, geht auch hier. Ausgenommen ist nur, was selbst einen Lauf oder ein Gespräch startet – mit Grund, ein Test prüft das
 NOT_HERE = {"keep_working": "ist dieser Lauf selbst", "check_run": "der Lauf erledigt das Nachsehen selbst",
             "quiz_start": "braucht den Owner", "lernkurs": "braucht den Owner", "lebensplan": "braucht den Owner, Daten bleiben getrennt", "background_tasks": "könnte diesen Lauf verwerfen"}
@@ -87,10 +86,9 @@ class Kind:
     """Worin sich ein Lauf vom anderen unterscheidet. Werkzeuge, Schritte und Absicherung sind für alle gleich."""
     system: str = SYSTEM
     done: dict = field(default_factory=lambda: DONE)
-    limits: dict = field(default_factory=lambda: LIMITS)
     only: frozenset | None = None  # nur diese Werkzeuge
     without: frozenset = frozenset()  # diese nicht: Ein Listeneintrag beginnt keine neue Liste
-    rounds: int = MAX_ROUNDS
+    moves_on: bool = False         # Kommt dieser Lauf nicht voran, geht es mit dem nächsten Eintrag weiter (und später hierher zurück). Ein Auftrag hört von selbst nicht auf
     look: bool = False             # Endkontrolle am Schluss über das ganze Ergebnis
     note: str = ""                 # zählt zum Fertigwerden, steht am Schluss der Eingabe
 
@@ -253,6 +251,7 @@ class Round:
         self.shown: dict[str, tuple[dict, int]] = {}  # dasselbe für Gelesenes: die Nachricht und wie lang sie war, denn wird der Platz knapp, wird sie gekürzt
         self.known_already = Known(app, p, "\n".join([p["goal"], p.get("words") or "", *remarks]))
         self.gained = 0  # Schritte, die etwas gebracht haben. Noch einmal Gelesenes gehört nicht dazu
+        self.did = 0  # überhaupt ausgeführte Schritte
         self.fresh = self.invalid = self.cuts = self.told = 0
         self.asked_formal = self.counted = self.carried = False
         self.urls: set[str] = set()
@@ -272,7 +271,7 @@ class Round:
             if self._halted():
                 return None  # der Aufrufer meldet den Stand
             if not self.last and self.fresh > 2 and self._must_share():  # der Verlauf bleibt liegen, aufzuschreiben ist dafür nichts
-                self.p["ab"] = self.p.get("ab", 0) + 1  # hat Platz gemacht, das zählt nicht als Runde
+                self.did += 1  # hat Platz gemacht, das ist kein Leerlauf
                 break
             d = self._next()
             if d is None:
@@ -297,6 +296,12 @@ class Round:
                 self._tell(hint)
         self._remember()
         self.p["idle"] = 0 if self.gained else self.p.get("idle", 0) + 1
+        if self.gained and self.p.pop("fest", None):
+            self.p["hinweis"] = ""
+        self.p["leer"] = 0 if self.did else self.p.get("leer", 0) + 1
+        if self.p["idle"] and self.p["idle"] % 2 == 0 and not self.kind.moves_on:  # kein Abbruch: aufräumen und anders weiter. Wann Schluss ist, entscheidet das Modell
+            self.p["fest"] = True
+            self.p["hinweis"] = f"Seit {self.p['idle']} Runden kam nichts Neues dazu. Geh es ganz anders an, oder schließ mit dem ab, was du hast, und nenn, was fehlt."
         if self.last:
             return {"action": self.finish, "relevant": True, "unfinished": True, "offen": [],
                     "text": UNFINISHED + (". Das habe ich bisher:\n\n" + "\n".join(self.p["notes"]) if self.p["notes"] else ".")}
@@ -454,7 +459,7 @@ class Round:
             if not self.messages[-1]["content"].startswith("[Platz"):
                 self._tell(f"[Platz ist voll] Schreib jetzt mit action „weiter“ alles auf, was du für den Rest brauchst. Ist der ganze Auftrag schon erledigt: „{self.finish}“.")
             return {"oneOf": [self.kind.done, GO_ON]}
-        return {"oneOf": [self.kind.done, GO_ON, *(variant({"action": {"const": t}, "args": TOOLS[t].schema(self.ctx)}) for t in self.names if self.used[t] < self.kind.limits.get(t, 10_000)),
+        return {"oneOf": [self.kind.done, GO_ON, *(variant({"action": {"const": t}, "args": TOOLS[t].schema(self.ctx)}) for t in self.names),
                           *([variant({"action": {"const": "tool_info"}, "args": variant({"name": {"enum": self.more}})})] if self.more else [])]}
 
     def _next(self) -> dict | None:
@@ -663,11 +668,11 @@ class Round:
     def _allowed(self, name: str, args: dict, key: str = "") -> str:
         """Grund, warum dieser Aufruf nicht läuft, oder leer. Ohne key kommt er aus einem Programm, da ist Wiederholen Absicht."""
         from .checks import WEB
-        limit = self.kind.limits.get(name, 10_000)
-        if self.used[name] >= limit:
-            return f"Mehr als {limit} davon sind in einem Auftrag nicht möglich."
         if key and (why := self._again(name, key)):
-            return why
+            told = self.p.setdefault("gesagt", {})
+            told[key] = told.get(key, 0) + 1
+            if told[key] % 2:  # ein Hinweis, keine Sperre: Ruft das Modell es danach trotzdem noch einmal auf, läuft es
+                return why
         if not self.p["private"]:
             return ""
         to = [args["url"]] if name in ("web_open", "browser") and args.get("url") else URL.findall(json.dumps(args.get("eingaben") or {}, ensure_ascii=False)) if name == "erweiterung" else []
@@ -717,6 +722,7 @@ class Round:
         p, ctx = self.p, self.ctx
         p["foreign"], p["own"] = trusted(ctx) <= ORDERED, p.get("own", False) or ctx.own
         self.used[name] += 1
+        self.did += 1
         self.visible.add(key)
         p.pop("mitten", None)
         p["aufgeschrieben"] = False

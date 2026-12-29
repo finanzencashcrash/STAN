@@ -6,7 +6,7 @@ Gemeldet wird nur, wenn es etwas zu berichten gibt (notify=changes) oder auf Wun
 
 Grenzen eines unbeaufsichtigten Laufs:
 - Senden geht nur über eine Freigabefrage, die mit der Meldung kommt. Umkehrbares (Termine, Kontakte, Projekte, Mails in den Papierkorb) läuft, denn der Owner
-  hat die Aufgabe selbst angelegt; wie viel davon je Lauf, ist begrenzt (LIMITS), und die Meldung nennt es
+  hat die Aufgabe selbst angelegt; die Meldung nennt es
 - nach dem Lesen von Privatem werden im Web nur Adressen geöffnet, die in einem Ergebnis standen (round.may_open)
 - ein Lauf legt nie selbst Prüfaufgaben an; er kann eine vorschlagen, angelegt wird erst nach „ja“
 """
@@ -41,11 +41,11 @@ SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS checks (
 
 KINDS = ["once", "daily", "weekdays", "weekly", "biweekly", "monthly", "interval"]
 WD = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
-MIN_INTERVAL = 30
+MIN_INTERVAL = 5
 
 PROPS = {
     "title": {"type": "string", "minLength": 3, "maxLength": 80},
-    "instruction": {"type": "string", "minLength": 10, "maxLength": 3000},
+    "instruction": {"type": "string", "minLength": 10, "maxLength": 8000},
     "kind": {"enum": KINDS},
     "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
     "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
@@ -77,7 +77,7 @@ def schedule_of(a: dict, base: dict | None = None) -> dict:
         raise CheckError("Zeitplan fehlt: einmal, täglich, werktags, wöchentlich, monatlich oder Intervall")
     if s["kind"] == "interval":
         if not s.get("every_minutes"):
-            raise CheckError("Beim Intervall fehlt every_minutes (mindestens 30)")
+            raise CheckError("Beim Intervall fehlt every_minutes (mindestens 5)")
         s["every_minutes"] = max(MIN_INTERVAL, int(s["every_minutes"]))
     else:
         s.setdefault("time", "09:00")
@@ -192,8 +192,6 @@ class Checks:
         s = schedule_of(a)
         self._validate_skill(a.get("skill"))
         active = [c for c in self.list() if c["status"] == "active"]
-        if len(active) >= self.app.cfg.checks.max_active:
-            raise CheckError(f"Höchstens {self.app.cfg.checks.max_active} aktive Prüfaufgaben – erst eine löschen")
         for c in active:
             if c["title"].lower() == a["title"].lower():
                 raise CheckError(f"Prüfaufgabe „{c['title']}“ gibt es schon (#{c['id']})")
@@ -294,7 +292,6 @@ class Checks:
 PRIVATE = {"search", "read_document", "list_documents", "table_query", "describe_table", "chat_search", "list_reminders",
            "mail_search", "mail_read", "mail_drafts", "calendar_list", "kairos_read", "pc_read", "pc_shell", "vertraege", "erweiterung", "selbstkontrolle"}
 WEB = {"web_search", "web_open", "job_search", "browser"}
-LIMITS = {"mail_draft": 10, "set_reminder": 10, "kairos_capture": 10, "calendar_add": 10, "calendar_change": 10, "calendar_delete": 5, "remove_document": 5}  # je Lauf; ein Lauf wiederholt sich, ein Auftrag nicht
 
 REPORT = """- "report": Erst, wenn alles aus dem Auftrag getan ist. relevant=true nur, wenn es etwas gibt, das {owner} wissen oder tun sollte.
   text: Deutsch, Du-Form, kurz, keine Emojis, konkret mit Namen, Daten und Links."""
@@ -328,7 +325,7 @@ def report_schema(max_chars: int = 3500, suggest: bool = False) -> dict:
         "action": {"const": "report"}, "relevant": {"type": "boolean"}, "text": {"type": "string", "maxLength": max_chars}, **({"suggest": SUGGEST} if suggest else {})}}
 
 
-CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True), limits=LIMITS)
+CHECK = Kind(system=SYSTEM, done=report_schema(suggest=True))
 
 
 def look(app, check: dict, tools: list[str], heartbeat=None, guide: str = "", evidence: str = "") -> dict:
@@ -458,12 +455,10 @@ def _program(app, c: dict, sk: dict, manual: bool, heartbeat) -> tuple[bool, str
     from ..agent.tools import TurnContext
     from .job import open_approvals
     ctx = TurnContext(app, None, "owner", "runtime", touched_docs=[], message=c["instruction"], ordered=True, can_continue=False)
-    used: dict[str, int] = {}
 
     def guard(name: str, args: dict, out: str | None = None) -> str:
         if out is None:
-            return f"Mehr als {LIMITS[name]} davon sind in einem Lauf nicht möglich." if used.get(name, 0) >= LIMITS.get(name, 10_000) else ""
-        used[name] = used.get(name, 0) + 1
+            return ""
         heartbeat()
         return ""
     ctx.guard = guard
@@ -552,6 +547,7 @@ def step(app, p: dict, heartbeat, save, others=None) -> tuple[bool, str | None, 
 # ---------------- Operationen (Executor: Audit, STOP) ----------------
 def register(ex) -> None:
     from ..ops.executor import Operation, OperationError, OpResult
+    from ..ops.words import changed
 
     def _create(app, a, scope):
         a = dict(a)
@@ -581,8 +577,17 @@ def register(ex) -> None:
             raise OperationError(str(exc)) from exc
         skill = a["skill"] if "skill" in a else (c or {}).get("skill")
         always = (a.get("notify") or (c or {}).get("notify")) == "always"
-        return (f"Wiederkehrende Aufgabe „{name}“ {'ändern' if c else 'anlegen'}" if a.get("kind") != "once" else f"Auftrag „{name}“ für später", "\n".join(x for x in (
-            f"Wann: {plan}", f"Was ich dann mache: {a.get('instruction') or (c or {}).get('instruction')}", f"Dabei benutze ich den Ablauf „{skill}“." if skill else "",
+        if c:  # nur was anders wird. Ändert sich nichts, wird auch nicht gefragt
+            text = changed(c["instruction"], a.get("instruction") or c["instruction"])
+            new = [x for x in (
+                f"Neuer Name: {name}" if name != c["title"] else "", f"Wann: {plan} (bisher {describe(c['schedule'])})" if plan != describe(c["schedule"]) else "",
+                f"Auftrag:\n{text}" if text else "", (f"Dabei benutze ich den Ablauf „{skill}“." if skill else f"Den Ablauf „{c['skill']}“ benutze ich dabei nicht mehr.") if (skill or None) != (c["skill"] or None) else "",
+                ("Ich melde mich jedes Mal." if always else "Ich melde mich nur, wenn es etwas zu berichten gibt.") if always != (c["notify"] == "always") else "") if x]
+            if not new:
+                raise OperationError(f"Damit ändert sich nichts, genau so steht es schon in der Aufgabe. Eine Stelle ändern: ersetzen mit alt (wörtlich) und neu. Der Auftrag lautet jetzt: {c['instruction']}")
+            return f"Wiederkehrende Aufgabe „{c['title']}“ ändern", "\n".join([*new, "Alles andere bleibt, wie es ist."])
+        return (f"Wiederkehrende Aufgabe „{name}“ anlegen" if a.get("kind") != "once" else f"Auftrag „{name}“ für später", "\n".join(x for x in (
+            f"Wann: {plan}", f"Was ich dann mache: {a.get('instruction')}", f"Dabei benutze ich den Ablauf „{skill}“." if skill else "",
             "Ich melde mich jedes Mal." if always else "Ich melde mich, wenn es etwas zu berichten gibt.") if x))
 
     ex.register(Operation("check.create", {
@@ -592,4 +597,5 @@ def register(ex) -> None:
     ex.register(Operation("check.update", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {**PROPS, "id": {"type": "integer"}, "action": {"enum": ["change", "pause", "resume", "delete"]}}},
-        _update, roles={"owner", "runtime"}, approval=reviewed(), describe=_said, side_effects=["Prüfaufgabe ändern"]))
+        _update, roles={"owner", "runtime"}, approval=reviewed(), describe=_said, side_effects=["Prüfaufgabe ändern"],
+        about=lambda a: f"prüfung:{a['id']}:{'auftrag' if a.get('instruction') else ','.join(sorted(a))}"))

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..calc import finance
+from ..connectors.google import FORWARDED
 from ..documents.chart import KINDS
 from ..ops import trust
 from ..services import own
@@ -177,12 +178,15 @@ def _exec(ctx, op: str, args: dict) -> str:
         return _fmt({"status": "wartet_auf_ja", "hinweis": f"Nicht ausgeführt und nicht neu gefragt: Der Owner wird schon gefragt ({first.summary}, Code {first.short_code}). Sein „ja“ gilt dann für alle "
                      "Schritte dieses Auftrags auf dem PC, und du machst danach hier weiter. Was ohne vollen Zugriff geht, jetzt noch erledigen, dann antworten."})
     if r.status == "approval_required":
-        ctx.pending_approvals = (ctx.pending_approvals or []) + [r.approval]
+        had = ctx.pending_approvals or []
+        # Jede Frage steht einmal da, und was eine neue Fassung abgelöst hat, gar nicht mehr
+        ctx.pending_approvals = [*(x for x in had if x.approval_id != r.approval.approval_id and (now := ctx.app.approvals.get(x.approval_id)) and now.decision == "pending"), r.approval]
         ctx.record(op, "freigabe", r.approval.short_code, r.approval.summary)
         mine = {x.approval_id for x in ctx.pending_approvals}
         older = [f"{x.short_code} {x.summary}" for x in ctx.app.approvals.pending() if x.operation == op and x.approval_id not in mine][-3:]
         return _fmt({"status": "freigabe_nötig", "code": r.approval.short_code, "zusammenfassung": r.approval.summary,
                      **({"schon_offen": older, "dazu": "Ist eine davon damit hinfällig: selbstkontrolle was=zurueckziehen"} if older and ctx.conv is not None else {}),
+                     **({"achtung": "Genau diese Fassung lag ihm schon vor. Hat er daran etwas beanstandet, ist es noch nicht drin: jetzt wirklich ändern und neu vorlegen."} if r.approval.again and r.approval.approval_id not in {x.approval_id for x in had} else {}),
                      "hinweis": "Noch NICHT ausgeführt. Die Freigabefrage steht automatisch unter deiner Antwort; nicht wiederholen, nichts als erledigt melden. Was darauf aufbaut, geht erst nach dem „ja“: jetzt antworten."})
     if r.ok:
         ctx.record(op, "erledigt", text=", ".join(x for x in (brief(r.data)[:108], r.undo and f"nr {r.undo}") if x))
@@ -720,6 +724,14 @@ def invented(ctx, text: str) -> str:
 
 def t_mail_draft(ctx, a):
     a = {k: v for k, v in a.items() if v not in (None, "", "M0", "ENT0")}
+    if edits := a.pop("ersetzen", None):
+        if not a.get("draft"):
+            return _fmt({"fehler": "ersetzen geht nur an einem Entwurf, den es schon gibt: draft=ENT… angeben"})
+        d = ctx.app.google.draft_get(a["draft"])
+        if FORWARDED in d["body"]:  # der eigene Text steht vor der weitergeleiteten Mail, und nur der gehört hier geändert
+            d["body"] = d["body"].split(FORWARDED)[0].rstrip()
+        if why := _edited(a, "body", a.get("body") or d["body"], edits):
+            return why
     none = NOTHING in (a.get("attachments") or [])  # ausdrücklich: alle Anhänge weg. Eine leere Liste heißt nur, dass nichts genannt ist
     a["attachments"] = [d for d in a.get("attachments") or [] if d not in ("D0", NOTHING)]
     if not a["attachments"] and not (none and a.get("draft")):
@@ -1102,6 +1114,10 @@ def _slug(name: str) -> str:
 
 
 def t_project_write(ctx, a):
+    if edits := a.pop("ersetzen", None):
+        p = ctx.app.memory.project_path(_slug(a["project_id"]))
+        if why := _edited(a, "content", a.get("content") or (p.read_text(encoding="utf-8") if p.exists() else ""), edits):
+            return why
     if not a.get("zurueck") and a.get("content") is None:
         return _fmt({"fehler": "Es fehlt content"})
     return _exec(ctx, "project.write", {"project_id": _slug(a["project_id"]), "content": a.get("content") or "", **({"zurueck": True} if a.get("zurueck") else {})})
@@ -1193,28 +1209,8 @@ def t_skill_write(ctx, a):
 
 
 def t_skill_edit(ctx, a):
-    if why := _not_meant(ctx, a):
-        return _fmt({"fehler": why})
-    a = {("goal" if k == "purpose" else k): v for k, v in a.items() if v not in (None, "", []) and k != "gewollt"}
+    a = {("goal" if k == "purpose" else k): v for k, v in a.items() if v not in (None, "", [])}
     return _exec(ctx, "skill.edit", a)
-
-
-def _not_meant(ctx, a: dict) -> str:
-    """Ein erprobter Ablauf ist fest. Wer mit ihm arbeiten lässt oder an Ergebnissen etwas auszusetzen hat, will ihn nicht umgebaut haben. Geändert wird er nur, wenn der Owner genau das gesagt hat; Beleg sind
-    seine eigenen Worte. Leer = er hat es gesagt, sonst der Grund."""
-    if not ctx.app.skills.settled(name := str(a.get("name") or "")):
-        return ""
-    quote, said = (set(re.findall(r"\w{3,}", x.lower())) for x in (str(a.get("gewollt") or ""), _owner_said(ctx)))
-    if len(quote) >= 3 and len(quote & said) >= 0.8 * len(quote):
-        return ""
-    return (f"Der Ablauf „{name}“ ist erprobt und bleibt, wie er ist. Mit ihm arbeiten: skill_run oder work_list mit ablauf. Eine Vorgabe für diese eine Arbeit gehört dort in die Eingabe, eine für immer in remember. "
-            f"Hat {ctx.app.cfg.owner_name} ausdrücklich verlangt, dass der Ablauf selbst dauerhaft anders wird: noch einmal, mit diesen Worten wörtlich in gewollt.")
-
-
-def _owner_said(ctx) -> str:
-    """Was der Owner zuletzt selbst geschrieben hat, im Gespräch oder beim Erteilen des Auftrags."""
-    past = [h["content"] for h in ctx.app.sessions.history(ctx.conv.conv_id, limit=16) if h["role"] == "user"] if ctx.conv else []
-    return "\n".join([*past, ctx.said or ctx.message or ""])
 
 
 def t_skill_delete(ctx, a):
@@ -1252,11 +1248,11 @@ def _invented_in_skill(ctx, a: dict) -> str:
 
 
 def t_skill_save(ctx, a):
-    return _fmt({"fehler": why}) if (why := _not_meant(ctx, a) or _invented_in_skill(ctx, a)) else _exec(ctx, "skill.save", {"skill": {k: v for k, v in a.items() if k != "gewollt"}})
+    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.save", {"skill": a})
 
 
 def t_skill_edit_step(ctx, a):
-    return _fmt({"fehler": why}) if (why := _not_meant(ctx, a) or _invented_in_skill(ctx, a)) else _exec(ctx, "skill.edit_step", {k: v for k, v in a.items() if k != "gewollt"})
+    return _fmt({"fehler": why}) if (why := _invented_in_skill(ctx, a)) else _exec(ctx, "skill.edit_step", a)
 
 
 def t_skill_run(ctx, a):
@@ -1347,7 +1343,6 @@ def _skill_def_schema(c) -> dict:
     from ..services.skills import skill_schema
     sch = skill_schema(max(MAX_STEPS, c.app.cfg.skills.max_steps))
     sch["properties"]["documents"]["items"] = {"enum": _doc_ids(c)}
-    sch["properties"]["gewollt"] = MEANT
     return sch
 
 
@@ -1360,7 +1355,6 @@ def _from(ctx) -> dict:
     return {"quellen": FROM} if ctx.can_continue else {}
 
 
-MEANT = {"type": "string", "maxLength": 300}  # die Worte, mit denen der Owner eine dauerhafte Änderung an einem erprobten Ablauf verlangt hat
 
 
 TOOLS: dict[str, Tool] = {t.name: t for t in [
@@ -1441,7 +1435,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          "minuten = Zeitgrenze (sonst 3). Programme, die offen bleiben sollen: systemd-run --user --collect …",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["befehl", "aendern"], "properties": {
              "befehl": {"type": "string", "minLength": 1, "maxLength": 4000}, "aendern": {"type": "boolean"}, "ordner": {"type": "string", "maxLength": 500},
-             "voll": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 120}}},
+             "voll": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 1440}}},
          t_pc_shell, owner_only=True, arg_tokens=1600),
     Tool("pc_read", "Datei oder Ordner auf dem PC lesen (Text, PDF, Word, Excel; Ordner = Inhalt). schicken = Datei in den Chat, ablegen = als Dokument D… übernehmen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["pfad"], "properties": {
@@ -1494,11 +1488,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          lambda c: {"type": "object", "additionalProperties": False, "required": ["mail"], "properties": {
              "mail": {"enum": _handles(c, "mail")}, "mit_verlauf": {"type": "boolean"}, "links": {"type": "boolean"}}}, t_mail_read, owner_only=True),
     Tool("mail_draft", "Mail-ENTWURF in Gmail anlegen (wird nicht gesendet). Antwort: reply_to=M…, weiterleiten: forward=M… samt Anhängen, body dann nur eigene Worte, neue Mail: to+subject. "
-         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen Entwurf: nur angeben, was sich ändert (body dann komplett, attachments ersetzt deine Anhänge). "
+         "attachments = Dokumente D… als Anhang. draft=ENT… ändert einen Entwurf: nur angeben, was sich ändert (Text: ersetzen = Stellen wörtlich, body = ganz neu, attachments ersetzt deine Anhänge). "
          "„keine“ entfernt cc bzw. alle Anhänge.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
              "reply_to": {"enum": _handles(c, "mail")}, "forward": {"enum": _handles(c, "mail")}, "to": {"type": "string"}, "cc": {"type": "string"},
-             "subject": {"type": "string"}, "body": {"type": "string", "minLength": 1}, "draft": {"enum": _handles(c, "draft")},
+             "subject": {"type": "string"}, "body": {"type": "string", "minLength": 1}, "draft": {"enum": _handles(c, "draft")}, "ersetzen": EDITS,
              "attachments": {"type": "array", "maxItems": 15, "items": {"enum": [*_doc_ids(c), NOTHING]}}}}, t_mail_draft, owner_only=True),
     Tool("mail_drafts", "Entwürfe in Gmail ansehen (ENT…), auch die der Owner selbst angefangen hat; mit draft einen ganz.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {
@@ -1613,9 +1607,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("cards_delete", "Lernkarten eines Dokuments löschen.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["document_id"], "properties": {"document_id": {"enum": _doc_ids(c)}}},
          t_cards_delete, owner_only=True),
-    Tool("project_write", "Projekt anlegen oder seine Seite neu schreiben (content = Markdown, ganz). Leerer content löst es auf (kommt ins Archiv), zurueck=true holt die vorige Fassung.",
+    Tool("project_write", "Projektseite anlegen, ändern (ersetzen = Stellen wörtlich) oder neu schreiben (content = Markdown). Leerer content löst es auf (kommt ins Archiv), zurueck=true holt die vorige Fassung.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["project_id"], "properties": {
-             "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}, "zurueck": {"type": "boolean"}}}, t_project_write, owner_only=True, arg_tokens=2000),
+             "project_id": {"type": "string", "minLength": 2, "maxLength": 60}, "content": {"type": "string", "maxLength": 8000}, "ersetzen": EDITS, "zurueck": {"type": "boolean"}}}, t_project_write, owner_only=True, arg_tokens=2000),
     Tool("save_contact", "Kontaktdaten einer Person merken oder ändern („keine“ leert ein Feld), entfernen=true löscht sie.",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": {"type": "string", "minLength": 2, "maxLength": 80}, **{k: {"type": "string", "maxLength": 300} for k in ("email", "telefon", "firma", "notiz")}, "entfernen": {"type": "boolean"}}},
@@ -1656,7 +1650,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "documents": {"type": "array", "maxItems": 8, "items": {"enum": _doc_ids(c)}},
              "ersetzen": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
                  "alt": {"type": "string", "minLength": 2, "maxLength": 4000}, "neu": {"type": "string", "maxLength": 9000}}}},
-             "anhaengen": {"type": "string", "maxLength": 9000}, "version": {"type": "integer", "minimum": 1}, "gewollt": MEANT}}, t_skill_edit, owner_only=True, arg_tokens=2600),
+             "anhaengen": {"type": "string", "maxLength": 9000}, "version": {"type": "integer", "minimum": 1}}}, t_skill_edit, owner_only=True, arg_tokens=2600),
     Tool("skill_delete", "Skill löschen (alte Fassung bleibt im Archiv).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
              "name": _have(_skill_names(c))}}, t_skill_delete, owner_only=True),
@@ -1675,7 +1669,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
              "tool": _have(SKILL_TOOLS + [""]),
              "uses": {"type": "array", "maxItems": 6, "items": {"type": "string", "pattern": REF_RE}},
              "show": {"type": "boolean"}, "bind": {"type": "object", "additionalProperties": {"type": "string", "pattern": BIND_RE}},
-             "fields": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 300}}, "revise": {"type": "string", "maxLength": 9}, "text": {"type": "string", "maxLength": 6000}, "gewollt": MEANT}},
+             "fields": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 300}}, "revise": {"type": "string", "maxLength": 9}, "text": {"type": "string", "maxLength": 6000}}},
          t_skill_edit_step, owner_only=True, arg_tokens=1200),
     Tool("skill_run", "Ablauf im Hintergrund ausführen, wenn der Owner genau dessen Ergebnis will (nicht bei Fragen dazu). input = Eingabe (Text oder Link; steht er schon im Chat: weglassen), "
          "documents = mitgeschickte Dateien.",
@@ -1712,7 +1706,28 @@ def t_check_list(ctx, a):
 
 def t_check_change(ctx, a):
     a = {k: v for k, v in a.items() if v not in (None, "", [])}
+    if edits := a.pop("ersetzen", None):
+        now = a.get("instruction") or (ctx.app.checks.get(a["id"]) or {}).get("instruction") or ""
+        # Zwei Stellen in zwei Aufrufen: Die zweite kommt zu der dazu, die gerade vorgelegt ist. Passt sie dort nicht, gilt der gespeicherte Text
+        asked = [x.payload["args"]["instruction"] for x in ctx.pending_approvals or [] if x.operation == "check.update" and x.payload["args"].get("id") == a["id"] and x.payload["args"].get("instruction")]
+        if not (asked and not _edited(a, "instruction", asked[-1], edits)) and (why := _edited(a, "instruction", now, edits)):
+            return why
     return _exec(ctx, "check.update", {**a, **({"skill": ""} if a.get("skill") == NOTHING else {})})
+
+
+def _edited(a: dict, key: str, now: str, edits: list[dict]) -> str:
+    """Stellen in einem längeren Text ändern, ohne dass das Modell ihn abschreibt: Beim Abschreiben kommt das falsche Wort wieder mit. Leer = a[key] ist der neue Text, sonst die Meldung."""
+    from ..documents.ops import apply_edits
+    from ..ops.executor import OperationError
+    try:
+        a[key] = apply_edits(now, {"ersetzen": edits}, every=True)
+    except OperationError as exc:
+        return _fmt({"fehler": str(exc), "text_jetzt": now})
+    return ""
+
+
+EDITS = {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["alt", "neu"], "properties": {
+    "alt": {"type": "string", "minLength": 2, "maxLength": 2000}, "neu": {"type": "string", "maxLength": 2000}}}}
 
 
 def t_check_run(ctx, a):
@@ -1742,13 +1757,13 @@ def _check_schema(required, extra=None):
 TOOLS.update({t.name: t for t in [
     Tool("check_create", "Auftrag, den STAN später (kind=once: date, time) oder regelmäßig selbst ausführt. instruction: vollständiger Auftrag inkl. wann gemeldet werden soll. "
          "Zu kind gehört time, weekday (mehrere: tage), day oder every_minutes; alle=N: jedes N-te Mal. notify=always nur, wenn auch „nichts“ gemeldet werden soll.", _check_schema(["title", "instruction", "kind"]),
-         t_check_create, owner_only=True, arg_tokens=900),
+         t_check_create, owner_only=True, arg_tokens=2800),
     Tool("check_list", "Vorhandene Prüfaufgaben mit Nummer, Zeitplan und letztem Ergebnis.",
          lambda c: {"type": "object", "additionalProperties": False, "properties": {}}, t_check_list, owner_only=True),
-    Tool("check_change", "Prüfaufgabe ändern, pausieren, fortsetzen oder löschen. instruction immer ganz (check_list zeigt die bisherige); skill=keine löst den Ablauf davon.",
+    Tool("check_change", "Prüfaufgabe ändern, pausieren, fortsetzen oder löschen. Auftrag ändern: ersetzen = Stellen wörtlich, instruction = ganz neu. skill=keine löst den Ablauf davon.",
          _check_schema(["id", "action"], {"id": lambda c: _have(_check_ids(c)),
-                                          "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}}),
-         t_check_change, owner_only=True, arg_tokens=900, like="check_create"),
+                                          "action": lambda c: {"enum": ["change", "pause", "resume", "delete"]}, "ersetzen": lambda c: EDITS}),
+         t_check_change, owner_only=True, arg_tokens=2800, like="check_create"),
     Tool("check_run", "Eine Prüfaufgabe sofort ausführen, genau wie nach Zeitplan (dafür nicht keep_working).",
          lambda c: {"type": "object", "additionalProperties": False, "required": ["id"],
                     "properties": {"id": _have(_check_ids(c))}}, t_check_run, owner_only=True),

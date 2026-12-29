@@ -46,7 +46,7 @@ def rounds(e, tid, n):
 
 
 # ---------------- Im Auftrag ----------------
-def test_no_progress_changes_the_course_and_then_ends_honestly(e):
+def test_no_progress_changes_the_course_but_never_cuts_it_off(e):
     tid, seen = _job(e), []
     e.app.llm.verdicts = [{"voran": False, "grund": "Immer dieselbe Seite.", "anderer_weg": "Nimm die Datenbank."}] * 2
     steps = []
@@ -59,8 +59,10 @@ def test_no_progress_changes_the_course_and_then_ends_honestly(e):
     assert "Nimm die Datenbank" in seen[0]
     e.app.llm.steps = [x for i in range(3) for x in (_sum(60 + i), dict(GO_ON))]
     assert rounds(e, tid, 3).payload["stockt"] == 2
-    e.app.llm.steps = [done("Zwei von drei Teilen stehen.", ["Teil drei geht nicht"])]
-    assert rounds(e, tid, 1).status == "blocked" and "Teil drei geht nicht" in e.wa.texts[-1] and "Mach weiter" in e.wa.texts[-1]  # der Stand bleibt
+    e.app.llm.steps = [x for i in range(12) for x in (_sum(70 + i), dict(GO_ON))]
+    assert rounds(e, tid, 12).status == "ready"  # niemand bricht ihn ab: Wann Schluss ist, entscheidet das Modell oder der Owner
+    e.app.llm.steps = [done("Zwei von drei Teilen stehen.", ["Teil drei geht nicht"])] * 2
+    assert rounds(e, tid, 1).status == "done" and "Teil drei geht nicht" in e.wa.texts[-1]
 
 
 def test_progress_clears_the_hint(e):

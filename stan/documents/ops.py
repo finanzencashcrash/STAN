@@ -485,12 +485,12 @@ def _same_place(text: str, want: str) -> tuple[int, int] | None:
     return letters[k][1], letters[k + len(look) - 1][1] + 1
 
 
-def apply_edits(text: str, args: dict, gap: str = "\n\n") -> str:
-    """Stellen wörtlich ersetzen und anhängen. Passt eine Stelle nicht, wird gar nichts geändert."""
+def apply_edits(text: str, args: dict, gap: str = "\n\n", every: bool = False) -> str:
+    """Stellen wörtlich ersetzen und anhängen. Passt eine Stelle nicht, wird gar nichts geändert. every: überall, wo sie vorkommt, nicht nur beim ersten Mal."""
     missing = []
     for e in args.get("ersetzen") or []:
         if e["alt"] in text:
-            text = text.replace(e["alt"], e["neu"], 1)
+            text = text.replace(e["alt"], e["neu"], -1 if every else 1)
         elif at := _same_place(text, e["alt"]):
             text = text[:at[0]] + e["neu"] + text[at[1]:]
         else:

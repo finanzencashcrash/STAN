@@ -87,7 +87,7 @@ def test_repeated_tool_call_forces_answer(app):
     app.llm.answers = [lambda msgs: "A" if "Wiederholter Werkzeugaufruf" in last_user_content(msgs) else "B"]
     r = app.agent.handle(owner_conv(app), "Was steht im Skript zu Stakeholdern?")
     assert r.text == "A"
-    assert len(r.steps) == 1
+    assert len(r.steps) == 2  # nach dem Hinweis darf es noch einmal nachsehen, danach wird geantwortet
 
 
 def test_step_limit(app):

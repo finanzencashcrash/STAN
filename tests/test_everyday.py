@@ -150,9 +150,12 @@ def test_nothing_is_read_over_and_over(e):
     r = a_round()
     r._called("read_document", {"document_id": d})
     assert "Firma3 GmbH" in r.messages[-1]["content"] and not r.gained, "in der nächsten Runde einmal, aber das ist kein Fortschritt"
+    p["gesagt"] = {}
     r = a_round()
     r._called("read_document", {"document_id": d})
     assert "schon 2-mal ganz gelesen" in r.messages[-1]["content"]
+    r._called("read_document", {"document_id": d})
+    assert "Firma3 GmbH" in r.messages[-1]["content"], "ein Hinweis, keine Sperre"
     r._called("read_document", {"document_id": d, "finden": ["firma88 gmbh", "Nirgendwo AG"]})
     assert "Zeile 88" in r.messages[-1]["content"] and "„Nirgendwo AG“: kommt nicht vor" in r.messages[-1]["content"]
     r._called("edit_document", {"document_id": d, "anhaengen": "Neu"})
@@ -264,7 +267,7 @@ def test_an_approval_is_written_for_a_person(e):
     run_tool(k, "set_reminder", {"text": "Müll", "repeat": "weekly", "when": f"{datetime.now(BERLIN) + timedelta(days=1):%Y-%m-%d} 09:00"})
     run_tool(k, "lernkurs", {"was": "anlegen", "titel": "Spanisch"})
     texts = [approval_text(a) for a in k.pending_approvals]
-    assert len(texts) >= 2 and "werktags um 09:00" in texts[0] and "Such etwas im Netz" in texts[0] and "Wiederkehrende Aufgabe „Suche“ ändern" in texts[0]
+    assert len(texts) >= 2 and "werktags um 09:00" in texts[0] and "bisher täglich" in texts[0] and "Such etwas im Netz" not in texts[0] and "Wiederkehrende Aufgabe „Suche“ ändern" in texts[0]
     assert not any(x in t for t in texts for x in ("{", '"', "check.update", "learning.course", "every_minutes"))
 
 
@@ -339,7 +342,7 @@ def test_making_room_for_others_costs_nothing(e):
     st["round"] = 1
     r = Round(e.app, st, [], False, lambda: None, lambda: None, job.Kind(), others=lambda: True)
     r.until = 0
-    assert r.work() is None and not st["notes"] and st["ab"] == 1
+    assert r.work() is None and not st["notes"] and st["leer"] == 0
     _, got = go({"action": "fertig", "text": "Drei gelesen.", "offen": []}, {"action": "fertig", "text": "Drei gelesen.", "offen": []})
     assert all(f"Inhalt Nummer {i}" in "".join(m["content"] for m in got[0]) for i in (1, 2, 3))
 
@@ -415,3 +418,86 @@ def test_a_word_during_a_round_is_not_repeated_in_the_next(e):
     e.app.llm.steps = [lambda m: got.append("\n".join(x["content"] for x in m)) or done, done]
     Round(e.app, st, ["Nur die aus Kiel"], False, lambda: None, lambda: None, job.Kind()).work()
     assert got[0].count("Nur die aus Kiel") == 1
+
+
+# ---------------- Ein Wort streichen ----------------
+LONG = "Such neue Stellen.\n\n" + "\n".join(f"{i}. Schritt {i}: Portal {i} durchsehen, Treffer vergleichen und eintragen." for i in range(1, 5)) + \
+    "\n5. Für JEDE neue PASST-NICHT-Stelle den Ablauf anschreiben ausführen.\n6. Am Ende berichten."
+
+
+def check_with(e, text=LONG):
+    return e.app.checks.create({"title": "Suche", "instruction": text, "kind": "daily"})["id"]
+
+
+@pytest.mark.fragt
+def test_one_word_is_struck_from_a_long_order(e):
+    from stan.ops.approvals import approval_text
+    n = check_with(e)
+    k = ctx(e)
+    out = run_tool(k, "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "PASST-NICHT-Stelle", "neu": "PASST-Stelle"}]})
+    assert "freigabe_nötig" in out
+    ask, = k.pending_approvals
+    text = approval_text(ask)
+    assert "Bisher:" in text and "PASST-NICHT-Stelle" in text and "PASST-Stelle" in text and "Portal 1 " not in text, "nur die Stelle, nicht zwei Seiten"
+    e.app.approvals.decide(ask.approval_id, approve=True, actor_id="owner", channel="cli_local")
+    assert e.app.executor.run("check.update", {"id": n, "action": "change", "instruction": LONG.replace("PASST-NICHT", "PASST")}, role="runtime", approval_id=ask.approval_id).ok
+    assert e.app.checks.get(n)["instruction"] == LONG.replace("PASST-NICHT", "PASST")
+
+
+@pytest.mark.fragt
+def test_a_change_that_changes_nothing_is_never_asked(e):
+    n = check_with(e)
+    k = ctx(e)
+    out = run_tool(k, "check_change", {"id": n, "action": "change", "instruction": LONG})
+    assert "ändert sich nichts" in out and "PASST-NICHT-Stelle" in out and not k.pending_approvals and not e.app.approvals.pending()
+    out = run_tool(k, "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "steht nirgends", "neu": "x"}]})
+    assert "fehler" in out and "PASST-NICHT-Stelle" in out and not e.app.approvals.pending()
+
+
+@pytest.mark.fragt
+def test_the_same_question_stands_there_once_and_a_new_version_replaces_it(e):
+    n = check_with(e)
+    k = ctx(e)
+    for new in ("PASST", "PASST", "Passende"):
+        run_tool(k, "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "PASST-NICHT", "neu": new}]})
+    assert len(k.pending_approvals) == 1 == len(e.app.approvals.pending()) and "Passende-Stelle" in k.pending_approvals[0].preview
+    out = run_tool(ctx(e), "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "PASST-NICHT", "neu": "Passende"}]})
+    assert "lag ihm schon vor" in out
+
+
+@pytest.mark.fragt
+def test_two_spots_in_two_calls_are_one_question(e):
+    n = check_with(e)
+    k = ctx(e)
+    run_tool(k, "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "PASST-NICHT", "neu": "PASST"}]})
+    run_tool(k, "check_change", {"id": n, "action": "change", "ersetzen": [{"alt": "Am Ende berichten", "neu": "Kurz berichten"}]})
+    ask, = k.pending_approvals
+    assert "PASST-Stelle" in ask.payload["args"]["instruction"] and "Kurz berichten" in ask.payload["args"]["instruction"]
+
+
+def test_a_page_and_a_draft_change_at_one_spot(e):
+    run_tool(ctx(e), "project_write", {"project_id": "haus", "content": "# Haus\n\nDach neu, Keller nicht trocken."})
+    run_tool(ctx(e), "project_write", {"project_id": "haus", "ersetzen": [{"alt": "nicht trocken", "neu": "trocken"}]})
+    assert "Dach neu, Keller trocken." in e.app.memory.project_path("haus").read_text()
+    d = json.loads(run_tool(ctx(e), "mail_draft", {"to": "kim@beispiel.de", "subject": "Termin", "body": "Hallo Kim,\n\nMontag passt nicht.\n\nGruß"}))["ergebnis"]["entwurf"]
+    run_tool(ctx(e), "mail_draft", {"draft": d, "ersetzen": [{"alt": "passt nicht", "neu": "passt"}]})
+    assert "Montag passt." in e.app.google.draft_get(d)["body"] and "Hallo Kim" in e.app.google.draft_get(d)["body"]
+
+
+def test_no_count_and_no_round_ends_an_order(e):
+    from test_durable import _sum
+    st, go = a_job(e)
+    for i in range(45):
+        out, _ = go(_sum(i), {"action": "weiter", "ergebnisse": "", "offen": ""})
+        assert out is None
+    assert st["leer"] == 0
+    for i in range(25):
+        e.app.checks.create({"title": f"Aufgabe {i}", "instruction": "Nach etwas Bestimmtem sehen", "kind": "daily"})
+
+
+def test_a_workflow_is_shown_whole_and_changed_where_it_was_read(e):
+    long = "Lies die Anzeige. " * 40 + "Am Ende steht\ndie Grußformel."
+    e.app.skills.save({"name": "brief", "title": "Brief", "goal": "Brief schreiben", "input": "Thema", "steps": [{"title": "Text", "instruction": long, "uses": ["eingabe"]}]})
+    assert "die Grußformel." in run_tool(ctx(e), "skill_show", {"name": "brief"}), "wer das Ende nicht sieht, schreibt es beim Ändern weg"
+    run_tool(ctx(e), "skill_edit", {"name": "brief", "ersetzen": [{"alt": "Am Ende steht die Grußformel", "neu": "Zum Schluss der Gruß"}]})
+    assert e.app.skills.get("brief")["steps"][0]["instruction"].endswith("Lies die Anzeige. Zum Schluss der Gruß.")

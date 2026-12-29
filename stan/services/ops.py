@@ -206,7 +206,8 @@ def register_reminders(ex) -> None:
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}, "text": {"type": "string", "minLength": 1, "maxLength": 500},
                        "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, "time": {"type": "string", "pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
                        "in_minutes": {"type": "integer", "minimum": 1, "maximum": 525600}, "recur": {"enum": ["once", *RECUR]}, "alle": {"type": "integer", "minimum": 1, "maximum": 99}, "bis": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}}},
-        _reminder_change, roles={"owner", "runtime", "shared"}, approval=reviewed(recurring), side_effects=["Erinnerung ändern"]))
+        _reminder_change, roles={"owner", "runtime", "shared"}, approval=reviewed(recurring), side_effects=["Erinnerung ändern"],
+        about=lambda a: f"erinnerung:{a['id'].upper()}:{','.join(sorted(a))}"))
     ex.register(Operation("reminder.cancel", {
         "type": "object", "additionalProperties": False, "required": ["id"],
         "properties": {"id": {"type": "string", "pattern": r"^[Rr]\d{1,8}$"}}},

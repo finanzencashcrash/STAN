@@ -543,8 +543,8 @@ sagt er, welche.
 **Umbauen kann nichts kaputt machen.** Beim Speichern prüft STAN jeden Schritt: Gibt es das Werkzeug, passen die Angaben, fehlt eine nötige? Sonst wird die Änderung abgelehnt. Bleibt eine geänderte Fassung im Einsatz trotzdem
 stecken, bevor sie etwas bewirkt hat, läuft sofort die letzte, die nachweislich durchlief, und du liest es im Ergebnis. Ist die Datei eines Ablaufs beschädigt, gilt die letzte lesbare Fassung.
 
-**Ein erprobter Ablauf bleibt, wie er ist.** Lief er einmal ganz durch, ändert STAN ihn nicht mehr von sich aus. Ein Arbeitsauftrag („mach die 21 komplett neu“) oder eine Beschwerde über ein Ergebnis ist kein Umbau.
-Geändert wird er nur, wenn du genau das sagst („der Ablauf soll ab jetzt immer …“), belegt mit deinen eigenen Worten. Und auch dann fragt er erst: Ohne dein „ja“ bleibt der Ablauf, wie er war. Ein Textschritt, der nur davon redet, eine Datei anzulegen, wird gar nicht erst gespeichert.
+**Ein Ablauf ändert sich nur mit deinem „ja“.** Die Frage zeigt die geänderten Stellen (bisher → neu), nicht den ganzen Text. Ändert sich nichts, wird auch nicht gefragt.
+Ein Textschritt, der nur davon redet, eine Datei anzulegen, wird gar nicht erst gespeichert.
 Steckt so einer noch in einem alten Ablauf, holt STAN beim Update den heilen Schritt aus der letzten guten Fassung zurück. Die beschädigte bleibt im Verlauf liegen.
 
 So geht es im Chat:
@@ -898,7 +898,7 @@ War der PC da aus, beginnt er beim nächsten Start.
 
 **Immer wieder:** Wiederkehrende Aufträge, die STAN nach Zeitplan selbst ausführt, zum Beispiel „Prüf jeden Freitag um 16 Uhr, ob
 Mails unbeantwortet sind, und leg Entwürfe an“ oder „Schau täglich um 8 nach neuen Werkstudentenstellen in Kiel“.
-Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, jedes N-te Mal (alle 3 Tage, alle 6 Monate), Intervall (ab 30 Minuten, nachts Pause). Eine Aufgabe kann auch
+Zeitpläne: täglich, werktags, wöchentlich (auch mehrere Tage), alle zwei Wochen, monatlich, jedes N-te Mal (alle 3 Tage, alle 6 Monate), Intervall (ab 5 Minuten, nachts Pause). Eine Aufgabe kann auch
 ein behaltenes Programm starten. Ein Programm läuft ganz ohne Modell, also in Sekunden; gibt es nichts aus, bleibt STAN still. War der PC aus, werden verpasste Läufe zu einem nachgeholt.
 
 - **Mit einem Ablauf dabei** (zum Beispiel „bewerbung“): Der Auftrag führt, der Ablauf ist sein Werkzeug. STAN sucht zuerst und gibt dann das Gefundene gesammelt an den Ablauf.
@@ -911,9 +911,10 @@ in Worten ändern. Gemeldet wird nur, wenn es etwas Neues gibt („melde dich im
 weitere Prüfung vorschlagen; angelegt wird sie erst mit `/checks ja`.
 
 Eine Prüfung arbeitet mit denselben Werkzeugen und derselben Hintergrundmaschine wie ein Auftrag, so viele Runden wie nötig. Was eine Freigabe braucht
-(Mail senden, Mails löschen …), hängt sie an ihren Bericht an; nach deinem „ja“ geht es weiter. Selbst verschicken kann sie nichts, und Termine, Entwürfe oder Erinnerungen legt sie je Lauf nur in kleiner Zahl an. Nach dem Lesen
+(Mail senden, Mails löschen …), hängt sie an ihren Bericht an; nach deinem „ja“ geht es weiter. Selbst verschicken kann sie nichts.
+Am Auftrag einer Prüfung lässt sich eine einzelne Stelle ändern („streich in Aufgabe 6 das Wort …“); der Rest bleibt wörtlich stehen. Nach dem Lesen
 privater Daten öffnet sie nur noch Seiten aus Suchergebnissen oder solche, die du im Auftrag nennst. `/stop` hält auch die Prüfaufgaben an. Nach drei
-Fehlschlägen in Folge kommt eine Meldung. Einstellungen: `stan.yaml` → `checks:` (enabled, max_active).
+Fehlschlägen in Folge kommt eine Meldung. Einstellung: `stan.yaml` → `checks:` (enabled).
 
 ## Wer entscheidet
 
@@ -997,7 +998,8 @@ das nur du bedienen kannst, schlägt er an.
 
 **Und passt auf sich auf:**
 
-- **Im Auftrag:** Alle vier Runden prüft ein eigener Blick, ob es vorangeht. Wenn nicht, geht STAN anders vor; hilft auch das nicht, schließt er mit dem Vorhandenen ab und sagt, was fehlt.
+- **Im Auftrag:** Alle vier Runden prüft ein eigener Blick, ob es vorangeht. Wenn nicht, geht STAN anders vor. Abgebrochen wird er nicht: keine Grenze für Zeit, Runden, Schritte oder Stückzahlen. Er endet, wenn das Modell fertig ist oder du sagst, dass er anhalten soll.
+  Einzige Ausnahme: Drei Runden lang ließ sich gar kein Schritt ausführen. Dann hält er an, meldet sich, und „mach weiter“ setzt dort fort.
   Vor dem Bericht vergleicht er das Ergebnis einmal mit dem Auftrag und holt Fehlendes nach.
 - **Bricht ein Auftrag ab:** erst ein anderer Weg, dann ein Neuanfang mit schlankem Stand, erst danach eine Meldung an dich.
 - **Rundherum:** Steht die Arbeit seit zweieinhalb Stunden, startet er sich einmal selbst neu. Klappt ein Abruf seit drei Stunden nicht, wiederholt sich ein Programmfehler oder wird die

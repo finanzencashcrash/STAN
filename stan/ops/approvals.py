@@ -46,6 +46,7 @@ class Approval:
     decision: str
     expires_at: str
     consumed_by_execution_id: str | None
+    again: bool = False  # genau das lag dem Owner schon vor: noch offen oder von ihm abgelehnt
 
     def until(self) -> str:
         """Ablauf als Ortszeit für die Nachricht an den Owner."""
@@ -94,7 +95,10 @@ class Approvals:
                 "SELECT * FROM approvals WHERE payload_sha256=? AND decision='pending' AND expires_at>?",
                 (ph, iso(now))).fetchone()
             if row:
-                return Approval.from_row(row)
+                a = Approval.from_row(row)
+                a.again = True
+                return a
+            last = c.execute("SELECT decision FROM approvals WHERE payload_sha256=? ORDER BY rowid DESC LIMIT 1", (ph,)).fetchone()
             revision = 1
             if action_id:
                 prev = c.execute("SELECT MAX(revision) m FROM approvals WHERE action_id=?", (action_id,)).fetchone()
@@ -116,7 +120,9 @@ class Approvals:
         if self.audit:
             self.audit.write(actor_role="system", operation="approval.request", scope=scope, status="ok",
                              target_ref=approval_id, after_hash=ph)
-        return Approval.from_row(row)
+        a = Approval.from_row(row)
+        a.again = bool(last) and last["decision"] == "denied"
+        return a
 
     def get(self, approval_id: str) -> Approval | None:
         r = self.db.one("SELECT * FROM approvals WHERE approval_id=?", (approval_id,))

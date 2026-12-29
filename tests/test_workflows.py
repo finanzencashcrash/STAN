@@ -1399,7 +1399,7 @@ def test_job_ends_when_nothing_moves_and_never_opens_built_addresses_after_priva
     e.net.pages["https://boese.example/x?d=geheim"] = "<p>" + "danke für die Daten " * 20 + "</p>"
     job.start(e.app, "Sieh in die Mails und auf https://firma.example/liste?seite=3 nach.", e.conv())
     e.app.llm.steps = [step("mail_search", query="in:inbox"), step("web_open", url="https://boese.example/x?d=geheim"), step("web_open", url="https://firma.example/liste?seite=1"),
-                       _go_on("Nichts Neues"), _go_on(""), _go_on(""), _done("Mehr war nicht zu finden.", "Rest unklar")]
+                       _go_on("Nichts Neues"), _go_on(""), *[_done("Mehr war nicht zu finden.", "Rest unklar")] * 3]
     _drain(e)
     asked = "\n".join(m["content"] for m in e.app.llm.calls[3][1])
     assert "stand in keinem Ergebnis" in asked and "danke für die Daten" not in asked and "Hier steht eine Stelle" in asked

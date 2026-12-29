@@ -54,7 +54,7 @@ MIN_OUT = 1200  # so viel Platz zum Schreiben bleibt immer frei
 NUMBERS_HINT = ("Das steht in keiner Quelle und keinem Rechenergebnis: {}. Selbst Gerechnetes jetzt mit calc oder table_query "
                 "nachrechnen und das Ergebnis übernehmen, Adressen nachsehen. Stammen sie sicher aus Allgemeinwissen, dann wie_zuvor; sonst berichtigen oder streichen. "
                 "Danach die ganze Antwort noch einmal, alles Übrige vollständig behalten.")
-LOOK_HINT = "Vor dem Abschicken noch einmal angesehen, so geht es nicht raus:\n{}\nBehebe es jetzt, an Dateien mit edit_document (ersetzen), an Entwürfen mit mail_draft und draft. Stimmt der Einwand nicht: wie_zuvor."
+LOOK_HINT = "Vor dem Abschicken noch einmal angesehen, so geht es nicht raus:\n{}\nBehebe es jetzt, an Dateien mit edit_document (ersetzen), an Entwürfen mit mail_draft (draft, ersetzen). Stimmt der Einwand nicht: wie_zuvor."
 REPEAT_HINT = ("Fast genau das hast du ihm schon einmal geantwortet, und er schreibt wieder: Es hat ihm nicht geholfen. Lies seine letzten Nachrichten "
                "neu, ohne deine alten Antworten zu übernehmen. Was will er wirklich? Geh es mit deinen Werkzeugen an oder antworte anders. "
                "Hat er nur dasselbe noch einmal gefragt, ist die Antwort in Ordnung: dann wie_zuvor.")
@@ -142,6 +142,7 @@ class Turn:
         self.held: dict | None = None        # Antwort, zu der nachgefragt wurde. „wie_zuvor“ schickt sie los, ohne sie noch einmal zu schreiben (je Satz zwei Sekunden)
         self.calls: dict[str, dict] = {}     # Aufruf -> Nachricht mit seinem Ergebnis
         self.repeated = False
+        self.told, self.insisted = set(), set()  # auf ein doppeltes Lesen hingewiesen; danach trotzdem noch einmal gelesen
         self.invalid = 0
 
     def run(self) -> Reply:
@@ -376,15 +377,23 @@ class Turn:
         return ("sie", FORMAL_HINT) if "sie" not in self.asked and formal(text) else ("", "")
 
     # ---------------- Schritt: Werkzeug ----------------
+    def _insists(self, action: str, key: str) -> bool:
+        """Auf das doppelte Nachsehen hingewiesen, und das Modell will es trotzdem noch einmal sehen: Dann bekommt es das, einmal."""
+        if key not in self.told or key in self.insisted or action not in READS:
+            return False
+        self.insisted.add(key)
+        return True
+
     def _called(self, decision: dict) -> bool:
         action, args = decision["action"], decision.get("args") or {}
         self.look_only = False
         key = canonical_json([action, args])
-        if key in self.calls and action != "browser" and not self.calls[key]["content"].endswith(SHORTENED):
-            if self.repeated:
+        if key in self.calls and action != "browser" and not self.calls[key]["content"].endswith(SHORTENED) and not self._insists(action, key):
+            if self.repeated and key in self.told:
                 self.why = "Wiederholter Werkzeugaufruf"
                 return True
             self.repeated = True
+            self.told.add(key)
             self._tell(decision, "Genau das hast du schon aufgerufen, das Ergebnis steht oben. Nimm einen anderen Schritt oder antworte.")
             return False
         args, mended, odd = proofread(self.ctx, action, args, lambda text, bad, check: self.app.quality.mend([*self.messages, said(decision)], text, bad, check, self.slot), seen_text(self.messages))
@@ -522,7 +531,7 @@ class Turn:
         return text
 
     def _with_approvals(self, text: str, open_end: bool) -> str:
-        pending = self.ctx.pending_approvals
+        pending = [a for a in self.ctx.pending_approvals if (now := self.app.approvals.get(a.approval_id)) and now.decision == "pending"]
         if any(a.short_code in text for a in pending):  # Modelltext, der die Freigabe nur wiederholt
             text = ""
         for a in pending:

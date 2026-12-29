@@ -168,7 +168,7 @@ def test_every_file_compiles_with_the_python_on_the_pc():
 # ---------------- Lädt, tut aber nicht mehr, was es soll ----------------
 @pytest.mark.parametrize("file, old, new", [
     ("learning/course.py", "        return self.shown(c, u)\n", "        return self.shown(c, unit)\n"),
-    ("agent/turn.py", "        pending = self.ctx.pending_approvals\n", "        pending = self.ctx.pending_aprovals\n"),
+    ("agent/turn.py", "        pending = [a for a in self.ctx.pending_approvals", "        pending = [a for a in self.ctx.pending_aprovals"),
     ("documents/make.py", "    look = rules(css)\n    for kind", "    look = ruls(css)\n    for kind")])
 def test_a_change_that_loads_but_breaks_daily_work_is_undone(tmp_path, file, old, new):
     folder = tmp_path / "repo"

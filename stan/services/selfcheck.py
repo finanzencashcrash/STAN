@@ -161,8 +161,6 @@ class SelfCheck:
         p["stockt"] = p.get("stockt", 0) + 1
         p["hinweis"] = f"{d['grund']} {d['anderer_weg']}".strip()
         log.info("Kein Fortschritt in Runde %d, anderer Weg", p["round"])
-        if p["stockt"] >= 2:
-            p["idle"] = 99  # die nächste Runde schreibt den Bericht mit dem, was da ist
 
     def rescue(self, task, lease, error: str) -> bool:
         """Ein Auftrag ist endgültig gescheitert. True: STAN versucht es selbst auf anderem Weg weiter, der Owner muss nichts wissen."""

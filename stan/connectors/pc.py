@@ -368,7 +368,7 @@ def register(ex) -> None:
     ex.register(Operation("pc.shell", {
         "type": "object", "additionalProperties": False, "required": ["befehl"], "properties": {
             "befehl": {"type": "string", "minLength": 1, "maxLength": 8000}, "ordner": {"type": ["string", "null"], "maxLength": 1000}, "aendern": {"type": "boolean"},
-            "bereich": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 120}}},
+            "bereich": {"type": "boolean"}, "minuten": {"type": "integer", "minimum": 1, "maximum": 1440}}},
         _shell, roles={"owner", "runtime"}, approval=lambda app, a, scope, role: bool(a.get("aendern")) and not a.get("bereich") and not _unasked(app), external=True,
         describe=_shell_describe, side_effects=["Befehl auf dem PC"]))
     ex.register(Operation("pc.write", {

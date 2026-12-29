@@ -179,7 +179,7 @@ def render(skill: dict) -> str:
         return (f"Anleitung „{skill['name']}“ (v{skill.get('version', 1)}): {skill['title']}\nZweck: {skill['goal'][:500]}\n"
                 f"Quelle: {src.get('repo', 'selbst geschrieben')} {src.get('path', '')}\n"
                 + (f"Fehlt hier: {'; '.join(skill['missing'])}\n" if skill.get("missing") else "")
-                + f"\n{skill['text'][:1500]}" + ("\n…" if len(skill["text"]) > 1500 else ""))
+                + f"\n{skill['text']}")
     if skill.get("kind") == "programm":
         return f"Programm „{skill['name']}“ (v{skill.get('version', 1)})\nZweck: {skill['goal']}\nAngaben (args): {skill['input']}\n\n{skill['text']}"
     lines = [f"Skill „{skill['name']}“ (v{skill.get('version', 1)}): {skill['title']}", f"Ziel: {skill['goal']}",
@@ -203,8 +203,20 @@ def render(skill: dict) -> str:
         if st.get("show"):
             extra.append("wird gezeigt")
         lines.append(f"{i}. {st['title']}" + (f" ({'; '.join(extra)})" if extra else ""))
-        lines += [f"   {x[:400]}" for x in (st.get("instruction"), st.get("text"), "; ".join(f"{k}: {v}" for k, v in (st.get("fields") or {}).items())) if x]
+        # ungekürzt: Wer einen Schritt ändert, ohne sein Ende zu kennen, schreibt es weg
+        lines += [f"   {x}" for x in (st.get("instruction"), st.get("text"), "; ".join(f"{k}: {v}" for k, v in (st.get("fields") or {}).items())) if x]
     return "\n".join(lines)
+
+
+def in_full(sk: dict) -> str:
+    """Der ganze Skill zum Lesen, nichts gekürzt."""
+    lines = [f"Titel: {sk.get('title', '')}", f"Zweck: {sk.get('goal', '')}", f"Eingabe: {sk.get('input', '')}", f"Wann: {sk['trigger']}" if sk.get("trigger") else "",
+             f"Dokumente: {', '.join(sk['documents'])}" if sk.get("documents") else "", sk.get("text", "")]
+    for i, st in enumerate(sk.get("steps") or [], 1):
+        lines.append(f"{i}. {st.get('title', '')}" + (f" (mit {st['tool']})" if st.get("tool") else ""))
+        lines += [x for x in (st.get("instruction"), st.get("text"), "; ".join(f"{k}: {v}" for k, v in (st.get("fields") or {}).items()), f"Benutzt: {', '.join(st['uses'])}" if st.get("uses") else "",
+                              "Fest: " + ", ".join(f"{k} = {str(v).lstrip('=')}" for k, v in st["bind"].items()) if st.get("bind") else "", f"Überarbeitet {st['revise']}" if st.get("revise") else "") if x]
+    return "\n".join(x for x in lines if x)
 
 
 PROGRAM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["name", "title", "goal", "input", "text"], "properties": {
@@ -267,11 +279,6 @@ class SkillStore:
             return None
         sk = read_skill(was[n])
         return sk if sk and not sk.get("kind") and not any(pretends(s) for s in sk["steps"]) else None
-
-    def settled(self, name: str) -> bool:
-        """Ein Ablauf, der schon einmal ganz durchlief oder fertig mitkam. An ihm ändert STAN nichts mehr von sich aus."""
-        sk = self.get(name) if re.match(NAME_RE, name or "") else None
-        return bool(sk and not sk.get("kind") and (self._fate(name).get("gut") or self._fate(name).get("fest")))
 
     def usable(self, name: str) -> dict | None:
         """Womit gearbeitet wird: die heutige Fassung, es sei denn, sie blieb schon hängen und eine frühere lief durch."""
@@ -360,8 +367,8 @@ class SkillStore:
                 done.append(sk["name"])
         return done
 
-    def edit(self, name: str, a: dict) -> dict:
-        """Einen Skill beider Arten ändern, ohne ihn neu zu schreiben: umbenennen, Texte, Eckdaten, frühere Fassung zurückholen."""
+    def edited(self, name: str, a: dict) -> dict:
+        """Wie ein Skill beider Arten nach einer Änderung aussähe (umbenennen, Texte, Eckdaten, frühere Fassung). Gespeichert wird hier nichts."""
         old, new_name = self.get(name), a.get("neuer_name") or name
         sk = self._version(name, a.get("version"))
         kind = sk.get("kind")  # Anleitung und Programm bestehen aus einem Text, ein Ablauf aus Schritten
@@ -373,7 +380,13 @@ class SkillStore:
             raise SkillError(f"{new_name} gibt es schon")
         sk["name"] = new_name
         if old and new_name == name and all(sk.get(k) == old.get(k) for k in ("title", "goal", "input", "trigger", "documents", "text", "steps", "kind")):
-            raise SkillError("Keine Änderung angegeben")
+            raise SkillError("Damit ändert sich nichts, genau so steht es schon da")
+        return sk
+
+    def edit(self, name: str, a: dict) -> dict:
+        """Einen Skill ändern, ohne ihn neu zu schreiben."""
+        old, sk = self.get(name), self.edited(name, a)
+        new_name = sk["name"]
         out = self._saved(sk, renamed=new_name != name)
         if new_name != name and old:
             self.delete(name)
@@ -393,7 +406,7 @@ class SkillStore:
     @staticmethod
     def _rewrite(sk: dict, a: dict) -> None:
         """Textstellen ersetzen oder etwas anhängen."""
-        from ..documents.ops import apply_edits
+        from ..documents.ops import _same_place, apply_edits
         if sk.get("kind"):
             sk["text"] = apply_edits(sk["text"], a)
             return
@@ -402,11 +415,12 @@ class SkillStore:
         sk["steps"] = [dict(st) for st in sk["steps"]]
         places = [(sk, k) for k in ("title", "goal", "input")] + [(st, k) for st in sk["steps"] for k in ("title", "instruction", "text")]
         for e in a["ersetzen"]:
-            spots = [(d, k) for d, k in places if e["alt"] in d.get(k, "")]
+            spots = [(d, k, e["alt"]) for d, k in places if e["alt"] in d.get(k, "")] or \
+                [(d, k, d[k][at[0]:at[1]]) for d, k in places if d.get(k) and (at := _same_place(d[k], e["alt"]))]  # nur anders umbrochen oder ausgezeichnet
             if not spots:
                 raise SkillError(f"Nichts geändert. Diese Stelle steht so nicht in {sk['name']}: {e['alt'][:120]}. Erst skill_show, dann wörtlich abschreiben")
-            for d, k in spots:
-                d[k] = d[k].replace(e["alt"], e["neu"])
+            for d, k, alt in spots:
+                d[k] = d[k].replace(alt, e["neu"])
 
     def _saved(self, sk: dict, renamed: bool) -> dict:
         if not sk.get("kind"):
@@ -422,6 +436,10 @@ class SkillStore:
         return self._store(sk)
 
     def edit_step(self, name: str, step: int, action: str, fields: dict) -> dict:
+        return self.save(self.stepped(name, step, action, fields))
+
+    def stepped(self, name: str, step: int, action: str, fields: dict) -> dict:
+        """Wie der Ablauf mit diesem geänderten, neuen oder gelöschten Schritt aussähe."""
         sk = self.get(name)
         if not sk:
             raise SkillError(f"Skill {name} gibt es nicht")
@@ -446,14 +464,15 @@ class SkillStore:
             steps[step - 1] = cur
         if not steps:
             raise SkillError("Ein Skill braucht mindestens einen Schritt")
-        new = dict(sk)
-        new["steps"] = steps
-        return self.save(new)
+        if steps == sk["steps"]:
+            raise SkillError(f"Damit ändert sich nichts, Schritt {step} ist schon genau so")
+        return {**sk, "steps": steps}
 
 
 # ---------------- Operationen (Executor: Audit, STOP) ----------------
 def register(ex) -> None:
     from ..ops.executor import Operation, OperationError, OpResult
+    from ..ops.words import changed
 
     def told(change, **more):
         """Speichert über den SkillStore und meldet Name und Fassung; was nicht geht, wird zur Meldung."""
@@ -466,14 +485,17 @@ def register(ex) -> None:
         return run
 
     _save = told(lambda skills, a: skills.save(a["skill"]))
-    _edit = told(lambda skills, a: skills.edit_step(a["name"], a["step"], a.get("action", "replace"), {k: a[k] for k in ("title", "instruction", "tool", "uses", "bind", "show", "fields", "revise", "text") if k in a}))
+
+    def step_of(a: dict) -> tuple:
+        return a["name"], a["step"], a.get("action", "replace"), {k: a[k] for k in ("title", "instruction", "tool", "uses", "bind", "show", "fields", "revise", "text") if k in a}
+    _edit = told(lambda skills, a: skills.edit_step(*step_of(a)))
     _change = told(lambda skills, a: skills.edit(a["name"], a))
     _save_guide = told(lambda skills, a: skills.save_guide(a["guide"]), nutzen="Sag mir einfach die Aufgabe, ich lade die Anleitung dann selbst.")
     _save_program = told(lambda skills, a: skills.save_program(a["program"]))
 
     ex.register(Operation("skill.save_program", {"type": "object", "additionalProperties": False, "required": ["program"], "properties": {"program": {"type": "object"}}},
                           _save_program, roles={"owner", "runtime"}, approval=reviewed(), about=lambda a: f"skill:{a['program'].get('name')}",
-                          describe=lambda app, a, scope: (f"Programm „{a['program']['name']}“ behalten", f"Zweck: {a['program']['goal']}\n\n{a['program']['text'][:1500]}"),
+                          describe=lambda app, a, scope: (f"Programm „{a['program']['name']}“ behalten", f"Zweck: {a['program']['goal']}\n\n{a['program']['text']}"),
                           side_effects=["Skill-Datei (versioniert)"]))
 
     def _guide_describe(app, a, scope):
@@ -512,9 +534,19 @@ def register(ex) -> None:
                                            "properties": {"name": {"type": "string", "pattern": NAME_RE}}},
                           _delete, roles={"owner", "runtime"}, approval=reviewed(), side_effects=["Skill-Datei ins Archiv"]))
     def asked(app, a, scope):
-        new = a.get("skill") or a
-        where = f", Schritt {a['step']}" if a.get("step") else ""
-        return f"Ablauf „{new.get('name')}“{where} speichern", json.dumps({k: v for k, v in new.items() if k != "name"}, ensure_ascii=False, indent=1)[:1500]
+        """Der Ablauf, wie er danach aussieht, in ganzen Worten; bei einem vorhandenen nur, was anders wird. Was nicht geht oder nichts ändert, fällt hier auf und nicht erst nach dem „ja“."""
+        skills = app.skills
+        new = {k: v for k, v in (a["skill"] if "skill" in a else skills.stepped(*step_of(a)) if "step" in a else skills.edited(a["name"], a)).items() if k not in ("version", "updated_at", "created_at")}
+        if not new.get("kind"):
+            new = check(new, app, max(MAX_STEPS, app.cfg.skills.max_steps))
+        name, old = a.get("name") or new["name"], skills.get(a.get("name") or new["name"])
+        what = {"anleitung": "Anleitung", "programm": "Programm"}.get(new.get("kind"), "Ablauf")
+        if not old:
+            return f"{what} „{name}“ speichern", in_full(new)
+        diff = changed(in_full(old), in_full(new))
+        if not diff and new["name"] == old["name"] and new.get("steps") == old.get("steps"):
+            raise OperationError(f"Damit ändert sich nichts, „{name}“ ist schon genau so")
+        return f"{what} „{name}“ ändern", "\n".join(x for x in (f"Neuer Name: {new['name']}" if new["name"] != name else "", diff or "Einzelheiten, wie die Schritte zusammenhängen", "Alles andere bleibt, wie es ist.") if x)
 
     ex.register(Operation("skill.save", {"type": "object", "additionalProperties": False, "required": ["skill"],
                                          "properties": {"skill": {"type": "object"}}},
@@ -536,4 +568,4 @@ def register(ex) -> None:
                        "title": {"type": "string", "maxLength": 80}, "instruction": {"type": "string", "maxLength": 2500},
                        "tool": {"enum": SKILL_TOOLS + [""]}, "uses": ss["uses"], "bind": ss["bind"], "show": ss["show"],
                        "fields": {k: v for k, v in ss["fields"].items() if k != "minProperties"}, "revise": {"type": "string", "pattern": r"^(schritt[1-9]\d?)?$"}, "text": {"type": "string", "maxLength": 6000}}},
-        _edit, roles={"owner", "runtime"}, approval=reviewed(), describe=asked, side_effects=["Skill-Datei (versioniert)"]))
+        _edit, roles={"owner", "runtime"}, approval=reviewed(), describe=asked, about=lambda a: f"skill:{a['name']}:{a['step']}:{','.join(sorted(a))}" if a.get("action", "replace") == "replace" else None, side_effects=["Skill-Datei (versioniert)"]))

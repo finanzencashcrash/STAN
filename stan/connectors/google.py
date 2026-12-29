@@ -50,6 +50,7 @@ log = logging.getLogger("stan.google")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
+FORWARDED = "---------- Weitergeleitete Nachricht ----------"  # darunter steht in einem Entwurf die fremde Mail
 CAL = "https://www.googleapis.com/calendar/v3"
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
           "https://www.googleapis.com/auth/gmail.compose",
@@ -716,7 +717,7 @@ class Google:
         old = message_from_bytes(_unb64url(self._req("GET", f"{GMAIL}/messages/{mid}", params={"format": "raw"})["raw"]), policy=policy.default)
         plain, rich = old.get_body(("plain",)), old.get_body(("html",))
         head = [f"{label}: {old[k]}" for label, k in (("Von", "From"), ("Datum", "Date"), ("Betreff", "Subject"), ("An", "To"), ("Cc", "Cc")) if old[k]]
-        own, line = msg.get_content().strip(), "---------- Weitergeleitete Nachricht ----------"
+        own, line = msg.get_content().strip(), FORWARDED
         said = _readable(plain) if plain else _html_to_text(_readable(rich)) if rich else ""
         text = "\n".join([*([own, ""] if own else []), line, *head, "", said])
         msg.set_content(text)

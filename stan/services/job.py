@@ -30,7 +30,8 @@ from .round import Kind, NotYet, Round, urls_in
 log = logging.getLogger("stan.job")
 
 MANY_FILES = 6  # mehr einzelne PDFs auf einmal liest niemand auf dem Handy
-IDLE_ROUNDS = 2  # so viele Runden ohne etwas Neues, dann hält der Auftrag an und sagt, woran es hängt. Eine Zeitgrenze gibt es nicht: Wer vorankommt, arbeitet weiter
+# Es gibt keine Grenze für Zeit, Runden oder Schritte. Angehalten wird nur, wenn so viele Runden lang kein einziger Schritt ausgeführt werden konnte: Dann steht die Arbeit ohnehin
+NOTHING_WORKS, IDLE_ROUNDS = 3, 2  # IDLE_ROUNDS: Ein Listeneintrag ohne Fortschritt macht dem nächsten Platz und kommt später noch einmal dran
 
 
 def new_state(goal: str, *, talk: str = "", private: bool = False, foreign: bool = False, **more) -> dict:
@@ -82,7 +83,7 @@ def _again(app, task_id: str, ids: list[str], text: str) -> bool:
             app.ledger.resolve([task_id], "retry")
         return True
     p = task.payload
-    p.update(ab=p["round"], idle=0, checked=False, remarks=0, ansagen_da=0, approvals=[i for i in p.get("approvals") or [] if i not in ids], started=time.time(), said_n=0)
+    p.update(idle=0, leer=0, checked=False, remarks=0, ansagen_da=0, approvals=[i for i in p.get("approvals") or [] if i not in ids], started=time.time(), said_n=0)
     for k in ("gegengeprüft", "gerügt", "said"):
         p.pop(k, None)
     with app.db.tx() as c:  # neuer Lauf, neue Ansage und die übrigen Freigaben dazu: ganz oder gar nicht
@@ -113,7 +114,8 @@ def _still_here(app, p: dict) -> None:
         return  # mittendrin läuft eine Liste, die meldet sich selbst, mit „x von y“ und echter Restzeit
     p["said"], p["said_n"] = time.time(), n + 1
     made = [f"{k} {one if k == 1 else many}" for k, one, many in ((len(p["docs"]), "Datei", "Dateien"), (len(drafts_of(p)), "Mailentwurf", "Mailentwürfe")) if k]
-    app.channels.notify_owner(f"Zwischenstand zu „{title(p)}“: Ich arbeite noch daran, " + (f"bisher {' und '.join(made)} angelegt oder geändert." if made else f"bisher {len(p['log'])} Schritte." + (f"\nNoch offen: {clip(p['todo'], 300, '')}" if p["todo"] else "")), remember=False)
+    app.channels.notify_owner(f"Zwischenstand zu „{title(p)}“: Ich arbeite noch daran, " + (f"bisher {' und '.join(made)} angelegt oder geändert." if made else f"bisher {len(p['log'])} Schritte." + (f"\nNoch offen: {clip(p['todo'], 300, '')}" if p["todo"] else ""))
+                              + (f"\nSeit {p['idle']} Runden kommt allerdings nichts Neues dazu. Ich versuche es weiter anders. Soll ich aufhören, sag „halt den Auftrag an“." if p.get("idle", 0) >= 4 else ""), remember=False)
 
 
 def drafts_of(p: dict) -> list[str]:
@@ -190,7 +192,7 @@ def step(app, task, lease) -> str:
 
 def _paused(app, lease, p: dict) -> str:
     """Beim Weitermachen zählen Runden und Leerlauf von vorn."""
-    p.update(ab=p["round"], idle=0, checked=False)
+    p.update(idle=0, leer=0, checked=False)
     app.ledger.save_payload(lease, p)
     return "pause"
 
@@ -201,11 +203,11 @@ def round_(app, p: dict, kind: Kind, heartbeat, save, remarks: list[str] = (), n
         raise LLMUnavailable("Sprachmodell nicht bereit")
     p["round"] += 1
     log.info("Runde %d, bisher %d Schritte: %s", p["round"], len(p["log"]), title(p))
-    last, began = p["round"] - p.get("ab", 0) >= kind.rounds or p.get("idle", 0) >= IDLE_ROUNDS, time.monotonic()
+    last, began = p.get("leer", 0) >= NOTHING_WORKS or kind.moves_on and p.get("idle", 0) >= IDLE_ROUNDS, time.monotonic()
     try:
         d = Round(app, p, list(remarks), last, heartbeat, save, kind, news, others).work()
     except NotYet:  # hat nur für anderes Platz gemacht
-        p["ab"], d = p.get("ab", 0) + 1, None
+        d = None
     except (Exception, Later):  # Modell belegt oder weg: Diese Runde zählt nicht, was sie herausgefunden hat, bleibt
         p["round"] -= 1
         p["worked"] = p.get("worked", 0) + int(time.monotonic() - began)
